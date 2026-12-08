@@ -32,7 +32,7 @@ class AWApp : public CefApp {
 
 @implementation AWCEFRuntime
 
-+ (BOOL)startWithRootCachePath:(NSString *)path {
++ (BOOL)startWithRootCachePath:(NSString *)path remoteDebuggingPort:(int)port {
   libraryLoader = new CefScopedLibraryLoader();
   if (!libraryLoader->LoadInMain()) {
     return NO;
@@ -46,6 +46,9 @@ class AWApp : public CefApp {
   CefString(&settings.root_cache_path) = path.UTF8String;
   CefString(&settings.log_file) = [path stringByAppendingPathComponent:@"cef.log"].UTF8String;
   settings.log_severity = LOGSEVERITY_WARNING;
+  if (port > 0) {
+    settings.remote_debugging_port = port;
+  }
   CefRefPtr<CefApp> app = new AWApp();
   return CefInitialize(mainArgs, settings, app, nullptr) ? YES : NO;
 }

@@ -11,7 +11,9 @@ NS_ASSUME_NONNULL_BEGIN
 @interface AWCEFRuntime : NSObject
 
 // Loads the CEF framework and initializes CEF. Returns NO if either step fails.
-+ (BOOL)startWithRootCachePath:(NSString *)path NS_SWIFT_NAME(start(rootCachePath:));
+// Pass remoteDebuggingPort 0 to keep raw CDP disabled.
++ (BOOL)startWithRootCachePath:(NSString *)path
+           remoteDebuggingPort:(int)port NS_SWIFT_NAME(start(rootCachePath:remoteDebuggingPort:));
 
 // Runs until the last browser closes.
 + (void)runMessageLoop;

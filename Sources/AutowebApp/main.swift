@@ -12,8 +12,10 @@ let defaultRoot = FileManager.default.homeDirectoryForCurrentUser
 let root = ProcessInfo.processInfo.environment["AUTOWEB_ROOT"].flatMap { $0.isEmpty ? nil : URL(filePath: $0) }
     ?? defaultRoot
 
+let isTestBundle = Bundle.main.bundleIdentifier?.hasSuffix(".test") == true
+
 // A test build sharing the default root would read and write the person's real profile.
-if Bundle.main.bundleIdentifier?.hasSuffix(".test") == true,
+if isTestBundle,
    root.resolvingSymlinksInPath().standardizedFileURL == defaultRoot.resolvingSymlinksInPath().standardizedFileURL {
     FileHandle.standardError.write(Data("autoweb: test builds need AUTOWEB_ROOT\n".utf8))
     exit(1)
@@ -27,7 +29,12 @@ do {
     exit(1)
 }
 
-guard AWCEFRuntime.start(rootCachePath: root.appending(path: "cef").path) else {
+// Production will expose CDP through its own proxy later, so a raw debugging port must never open outside .test builds.
+let cdpPort: Int32 = isTestBundle
+    ? (ProcessInfo.processInfo.environment["AUTOWEB_TEST_CDP_PORT"].flatMap(Int32.init) ?? 0)
+    : 0
+
+guard AWCEFRuntime.start(rootCachePath: root.appending(path: "cef").path, remoteDebuggingPort: cdpPort) else {
     FileHandle.standardError.write(Data("autoweb: CEF failed to start\n".utf8))
     exit(1)
 }
@@ -45,5 +52,15 @@ AWCEFRuntime.createBrowser(in: window.contentView!, url: "https://example.com")
 // orderBack shows the window without making it key or activating the app, so the person keeps their focus.
 window.orderBack(nil)
 
+// autoweb quit, pkill, and logout must close browsers and run CefShutdown instead of killing CEF mid-write.
+signal(SIGTERM, SIG_IGN)
+let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+sigtermSource.setEventHandler {
+    NSApp.terminate(nil)
+}
+sigtermSource.resume()
+
 AWCEFRuntime.runMessageLoop()
+sigtermSource.cancel()
 AWCEFRuntime.shutdown()
+FileHandle.standardError.write(Data("autoweb: shutdown\n".utf8))

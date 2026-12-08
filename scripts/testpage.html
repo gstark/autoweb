@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Autoweb Selftest</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 40px; }
+  .row { margin: 16px 0; }
+  #hover {
+    display: inline-block;
+    width: 180px;
+    height: 48px;
+    line-height: 48px;
+    text-align: center;
+    background: #e0e8f5;
+    border: 1px solid #88a;
+    user-select: none;
+  }
+  button, input { font-size: 16px; padding: 6px 12px; margin-right: 8px; }
+</style>
+</head>
+<body>
+  <div class="row"><div id="hover">waiting</div></div>
+  <div class="row"><button id="button" type="button">click me</button></div>
+  <div class="row"><input id="text" type="text" placeholder="text"></div>
+  <div class="row"><input id="password" type="password" placeholder="password"></div>
+  <div class="row">
+    <button id="alert" type="button">alert</button>
+    <button id="confirm" type="button">confirm</button>
+    <button id="prompt" type="button">prompt</button>
+  </div>
+  <div class="row"><input id="file" type="file"></div>
+  <script>
+    window.events = [];
+    window.dialogResults = {};
+
+    function record(el, type) {
+      el.addEventListener(type, (e) => {
+        window.events.push({ type: e.type, target: el.id, isTrusted: e.isTrusted });
+      });
+    }
+
+    const hover = document.getElementById('hover');
+    record(hover, 'mouseover');
+    record(hover, 'mouseenter');
+    record(hover, 'mousemove');
+    hover.addEventListener('mouseenter', () => { hover.textContent = 'hovered'; });
+
+    const button = document.getElementById('button');
+    record(button, 'click');
+    button.addEventListener('click', () => { button.textContent = 'clicked'; });
+
+    const text = document.getElementById('text');
+    record(text, 'keydown');
+    record(text, 'input');
+
+    const password = document.getElementById('password');
+    record(password, 'keydown');
+    record(password, 'input');
+
+    document.getElementById('alert').addEventListener('click', () => {
+      window.dialogResults.alert = alert('a');
+    });
+    document.getElementById('confirm').addEventListener('click', () => {
+      window.dialogResults.confirm = confirm('c');
+    });
+    document.getElementById('prompt').addEventListener('click', () => {
+      window.dialogResults.prompt = prompt('p');
+    });
+  </script>
+</body>
+</html>
