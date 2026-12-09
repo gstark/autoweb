@@ -104,6 +104,24 @@ public struct DOMLoginSignals: Codable, Sendable, Equatable {
     }
 }
 
+extension DOMLoginSignals {
+    /// These signals joined with those of an iframe. A code or passkey prompt always counts. A sign-up or
+    /// password-change frame (a newsletter or "create an account" embed) adds nothing else, so it cannot hide the
+    /// page's own login form or add one. Whether the page has much content of its own stays the main frame's.
+    public func merging(iframe inner: DOMLoginSignals) -> DOMLoginSignals {
+        var merged = self
+        merged.hasOTPInput = hasOTPInput || inner.hasOTPInput
+        merged.hasWebAuthnInput = hasWebAuthnInput || inner.hasWebAuthnInput
+        guard !inner.isSignupOrPasswordChange, !inner.hasNewPasswordAutocomplete else { return merged }
+        merged.hasVisiblePasswordInput = hasVisiblePasswordInput || inner.hasVisiblePasswordInput
+        merged.hasCurrentPasswordAutocomplete = hasCurrentPasswordAutocomplete || inner.hasCurrentPasswordAutocomplete
+        merged.hasTwoStepEmailForm = hasTwoStepEmailForm || inner.hasTwoStepEmailForm
+        merged.hasSSOWall = hasSSOWall || inner.hasSSOWall
+        merged.hasLoginModal = hasLoginModal || inner.hasLoginModal
+        return merged
+    }
+}
+
 /// Evaluates navigation URLs, HTTP status codes, and DOM signals to detect login/MFA/SSO walls with low false positives.
 public enum LoginDetector {
     private static let exactIdPHosts: Set<String> = [
@@ -121,51 +139,42 @@ public enum LoginDetector {
         "duosecurity.com",
     ]
 
-    private static let exactAuthPaths: Set<String> = [
-        "/login",
-        "/signin",
-        "/sign-in",
-        "/sign_in",
-        "/log-in",
-        "/log_in",
-        "/auth",
-        "/oauth/authorize",
-        "/oauth2/authorize",
-        "/saml",
-        "/sso",
-        "/session/new",
-        "/u/login",
+    /// One sign-in path. `path` itself always matches. `prefix`: `path/...` matches too. `suffix`: `.../path` matches
+    /// too, outside a content section, though without a redirect only with a return parameter. `isSSO`: the path, or
+    /// one under it, is an SSO or OAuth step.
+    private struct AuthPathRule {
+        let path: String
+        var prefix = false
+        var suffix = false
+        var isSSO = false
+
+        func matchesDirectly(_ candidate: String) -> Bool {
+            candidate == path || (prefix && candidate.hasPrefix(path + "/"))
+        }
+    }
+
+    private static let authPathRules: [AuthPathRule] = [
+        AuthPathRule(path: "/login", prefix: true, suffix: true),
+        AuthPathRule(path: "/signin", prefix: true, suffix: true),
+        AuthPathRule(path: "/sign-in", prefix: true, suffix: true),
+        AuthPathRule(path: "/sign_in", prefix: true, suffix: true),
+        AuthPathRule(path: "/log-in"),
+        AuthPathRule(path: "/log_in"),
+        AuthPathRule(path: "/auth", prefix: true),
+        AuthPathRule(path: "/oauth/authorize", prefix: true, suffix: true, isSSO: true),
+        AuthPathRule(path: "/oauth2/authorize", prefix: true, suffix: true, isSSO: true),
+        AuthPathRule(path: "/saml", prefix: true, isSSO: true),
+        AuthPathRule(path: "/sso", prefix: true, isSSO: true),
+        AuthPathRule(path: "/session/new", suffix: true),
+        AuthPathRule(path: "/u/login", prefix: true),
     ]
 
-    private static let authPathPrefixes: [String] = [
-        "/login/",
-        "/signin/",
-        "/sign-in/",
-        "/sign_in/",
-        "/auth/",
-        "/oauth/authorize/",
-        "/oauth2/authorize/",
-        "/saml/",
-        "/sso/",
-        "/u/login/",
-    ]
-
-    private static let authPathSuffixes: [String] = [
-        "/login",
-        "/signin",
-        "/sign-in",
-        "/sign_in",
-        "/session/new",
-        "/oauth/authorize",
-        "/oauth2/authorize",
-    ]
-
-    private static let ssoAuthPathPrefixes: [String] = [
-        "/sso",
-        "/saml",
-        "/oauth/authorize",
-        "/oauth2/authorize",
-    ]
+    /// A sign-in path in a URL: `direct` when a rule's path or a path under it matched, not only its suffix.
+    private struct AuthPathMatch {
+        let path: String
+        let direct: Bool
+        let isSSO: Bool
+    }
 
     private static let contentPrefixes: Set<String> = [
         "docs", "doc", "blog", "blogs", "help", "wiki", "articles", "article",
@@ -193,10 +202,17 @@ public enum LoginDetector {
             return LoginVerdict(kind: .login, reason: "HTTP \(status)")
         }
 
-        let isSignupOrChange = dom.isSignupOrPasswordChange || dom.hasNewPasswordAutocomplete
-        if isSignupOrChange {
-            return .none
+        // 1. Explicit MFA / WebAuthn prompts. A sign-up flow can ask for a code too, and that code is a wall.
+        if dom.hasOTPInput {
+            return LoginVerdict(kind: .mfa, reason: "OTP / verification code input")
         }
+        if dom.hasWebAuthnInput {
+            return LoginVerdict(kind: .mfa, reason: "WebAuthn / passkey prompt")
+        }
+
+        // A sign-up or password-change page has password and email forms that are not a sign-in wall. A known
+        // identity provider, an SSO wall or GitHub's login still are.
+        let isSignupOrChange = dom.isSignupOrPasswordChange || dom.hasNewPasswordAutocomplete
 
         let finalParsed = parseURL(finalURL)
         let requestedParsed = requestedURL.flatMap(parseURL)
@@ -207,17 +223,9 @@ public enum LoginDetector {
         let authPath = finalParsed.flatMap(matchedAuthPath)
         let returnParam = finalParsed.flatMap(matchedReturnParam)
 
-        // 1. Explicit MFA / WebAuthn prompts
-        if dom.hasOTPInput {
-            return LoginVerdict(kind: .mfa, reason: "OTP / verification code input")
-        }
-        if dom.hasWebAuthnInput {
-            return LoginVerdict(kind: .mfa, reason: "WebAuthn / passkey prompt")
-        }
-
         // 2. Visible password login form
-        if dom.hasVisiblePasswordInput || dom.hasCurrentPasswordAutocomplete {
-            if redirected, let target = idpHost ?? (isGitHubLogin ? "github.com/login" : nil) ?? authPath {
+        if !isSignupOrChange, dom.hasVisiblePasswordInput || dom.hasCurrentPasswordAutocomplete {
+            if redirected, let target = idpHost ?? (isGitHubLogin ? "github.com/login" : nil) ?? authPath?.path {
                 return LoginVerdict(kind: .login, reason: "redirected to \(target) with password form")
             }
             if dom.hasVisiblePasswordInput {
@@ -227,8 +235,8 @@ public enum LoginDetector {
         }
 
         // 3. Two-step email/username login form
-        if dom.hasTwoStepEmailForm {
-            if redirected, let target = idpHost ?? authPath {
+        if !isSignupOrChange, dom.hasTwoStepEmailForm {
+            if redirected, let target = idpHost ?? authPath?.path {
                 return LoginVerdict(kind: .login, reason: "redirected to \(target) with sign-in form")
             }
             return LoginVerdict(kind: .login, reason: "two-step email sign-in form")
@@ -246,7 +254,7 @@ public enum LoginDetector {
         }
 
         // 5. Blocking login modal
-        if dom.hasLoginModal {
+        if !isSignupOrChange, dom.hasLoginModal {
             return LoginVerdict(kind: .login, reason: "blocking login modal")
         }
 
@@ -257,26 +265,24 @@ public enum LoginDetector {
             }
             return LoginVerdict(kind: .login, reason: redirected ? "redirected to github.com/login" : "github.com/login")
         }
+        guard !isSignupOrChange else { return .none }
 
         // 7. Auth path / return-URL redirect signals
         if redirected {
-            if let path = authPath {
-                if isSSOAuthPath(path) {
-                    return LoginVerdict(kind: .sso, reason: "redirected to \(path)")
-                }
-                return LoginVerdict(kind: .login, reason: "redirected to \(path)")
+            if let match = authPath {
+                return LoginVerdict(kind: match.isSSO ? .sso : .login, reason: "redirected to \(match.path)")
             }
             if let param = returnParam,
                !dom.hasSubstantialContent,
                pathOrHostChanged(from: requestedParsed, to: finalParsed) {
                 return LoginVerdict(kind: .login, reason: "redirected with \(param) parameter")
             }
-        } else if !dom.hasSubstantialContent, let path = authPath {
-            if isSSOAuthPath(path) {
-                return LoginVerdict(kind: .sso, reason: "auth path \(path)")
+        } else if !dom.hasSubstantialContent, let match = authPath {
+            if match.isSSO {
+                return LoginVerdict(kind: .sso, reason: "auth path \(match.path)")
             }
-            if returnParam != nil || exactAuthPaths.contains(path) || authPathPrefixes.contains(where: { path.hasPrefix($0) }) {
-                return LoginVerdict(kind: .login, reason: "auth path \(path)")
+            if returnParam != nil || match.direct {
+                return LoginVerdict(kind: .login, reason: "auth path \(match.path)")
             }
         }
 
@@ -347,28 +353,19 @@ public enum LoginDetector {
             || url.normalizedPath.hasPrefix("/sessions/two-factor/")
     }
 
-    private static func matchedAuthPath(_ url: ParsedURL) -> String? {
+    private static func matchedAuthPath(_ url: ParsedURL) -> AuthPathMatch? {
         let path = url.normalizedPath
-        if exactAuthPaths.contains(path) {
-            return path
+        let isSSO = authPathRules.contains { $0.isSSO && $0.matchesDirectly(path) }
+        if authPathRules.contains(where: { $0.matchesDirectly(path) }) {
+            return AuthPathMatch(path: path, direct: true, isSSO: isSSO)
         }
-        if authPathPrefixes.contains(where: { path.hasPrefix($0) }) {
-            return path
-        }
-        let segments = path.split(separator: "/").map(String.init)
-        if let first = segments.first, contentPrefixes.contains(first) {
+        if let first = path.split(separator: "/").first, contentPrefixes.contains(String(first)) {
             return nil
         }
-        if authPathSuffixes.contains(where: { path.hasSuffix($0) }) {
-            return path
+        if authPathRules.contains(where: { $0.suffix && path.hasSuffix($0.path) }) {
+            return AuthPathMatch(path: path, direct: false, isSSO: isSSO)
         }
         return nil
-    }
-
-    private static func isSSOAuthPath(_ path: String) -> Bool {
-        ssoAuthPathPrefixes.contains { prefix in
-            path == prefix || path.hasPrefix(prefix + "/")
-        }
     }
 
     private static func matchedReturnParam(_ url: ParsedURL) -> String? {
@@ -469,6 +466,9 @@ public enum LoginDetector {
       const emailHintRe = /\\b(e-?mail|username|user[-_ ]?id|login|account|identifier)\\b/i;
       const newsletterRe = /\\b(newsletter|subscribe|mailing\\s*list|weekly\\s*digest|search)\\b/i;
       const loginSubmitRe = /^\\s*(next|continue|sign\\s*in|log\\s*in|proceed|verify)\\b/i;
+      // A heading or a button that names signing in, as opposed to a step that could belong to a sign-up too.
+      const signInRe = /^\\s*(sign\\s*in|log\\s*in)\\b/i;
+      const signInHeadingRe = /\\b(sign\\s*in|log\\s*in)\\b/i;
       const ssoButtonRe = /\\b(continue|sign\\s*in|log\\s*in)\\s+with\\s+(google|microsoft|apple|github|okta|sso|saml|azure|onelogin|slack|facebook|linkedin|enterprise)\\b|\\bsingle\\s*sign[- ]?on\\b|\\bsign\\s*in\\s+with\\s+sso\\b/i;
       const loginModalTextRe = /\\b(sign\\s*in|log\\s*in|session\\s*expired|authentication\\s*required|please\\s*sign\\s*in|please\\s*log\\s*in)\\b/i;
 
@@ -481,6 +481,8 @@ public enum LoginDetector {
       let singleDigitInputs = 0;
       const visibleEmailInputs = [];
       const passwordForms = new Set();
+      // Visible password inputs by enclosing form; those outside any form share one group.
+      const passwordGroups = new Map();
 
       const buttonText = (el) => {
         const tag = (el.tagName || '').toUpperCase();
@@ -527,6 +529,9 @@ public enum LoginDetector {
           if (confirmPassRe.test(meta)) hasConfirmPasswordField = true;
           const form = enclosingForm(el);
           if (form) passwordForms.add(form);
+          const group = form || document;
+          if (!passwordGroups.has(group)) passwordGroups.set(group, []);
+          passwordGroups.get(group).push(el);
         } else if (['text', 'tel', 'number'].includes(type)) {
           const maxLen = parseInt(attr(el, 'maxlength'), 10);
           const inputMode = attr(el, 'inputmode').toLowerCase();
@@ -562,9 +567,31 @@ public enum LoginDetector {
         }
       }
 
-      if (!isSignupOrPasswordChange && (hasVisiblePasswordInput || visibleEmailInputs.length > 0)) {
+      const submitButtons = (scope) => [...scope.querySelectorAll('*')]
+        .filter((b) => isActionableButton(b) && isVisible(b) && !hasAncestorTag(b, navTags));
+
+      // A login password form: one password field that is not a new or confirm field, and no sign-up button.
+      // Ungrouped fields have no form whose buttons could say.
+      let hasLoginPasswordForm = false;
+      for (const [group, inputs] of passwordGroups) {
+        if (inputs.length !== 1) continue;
+        const input = inputs[0];
+        const meta = [attr(input, 'name'), attr(input, 'id'), attr(input, 'placeholder'), attr(input, 'aria-label')].join(' ');
+        if (tokens(attr(input, 'autocomplete')).includes('new-password') || confirmPassRe.test(meta)) continue;
+        if (group !== document && submitButtons(group).some((b) => signupTextRe.test(buttonText(b)))) continue;
+        hasLoginPasswordForm = true;
+      }
+
+      // A sign-up heading marks the page only when nothing on it says sign-in: a login form, a current-password
+      // field, a sign-in heading, or a sign-in button by the fields. A login page often has a "Create an account"
+      // section too.
+      if (!isSignupOrPasswordChange && !hasLoginPasswordForm && !hasCurrentPasswordAutocomplete
+          && (hasVisiblePasswordInput || visibleEmailInputs.length > 0)) {
         const headings = elements.filter((el) => /^H[1-2]$/.test((el.tagName || '').toUpperCase()) && isVisible(el));
-        if (headings.some((h) => signupTextRe.test(textOf(h)))) {
+        const fieldScopes = new Set([...passwordForms, ...visibleEmailInputs.map((el) => enclosingForm(el) || document)]);
+        const hasSignInButton = [...fieldScopes].some((scope) => submitButtons(scope).some((b) => signInRe.test(buttonText(b))));
+        const hasSignInHeading = headings.some((h) => signInHeadingRe.test(textOf(h)));
+        if (!hasSignInButton && !hasSignInHeading && headings.some((h) => signupTextRe.test(textOf(h)))) {
           isSignupOrPasswordChange = true;
         }
       }

@@ -480,3 +480,142 @@ private func runProbe(_ bodyElementsJS: String) throws -> DOMLoginSignals {
     #expect(pwChange.isSignupOrPasswordChange)
     #expect(LoginDetector.evaluate(requestedURL: nil, finalURL: "https://example.com/settings/password", httpStatus: 200, dom: pwChange) == .none)
 }
+
+// MARK: - Sign-up headings next to a login form
+
+@Test func probeScriptKeepsALoginPageWithASecondaryCreateAccountHeading() throws {
+    for secondary in ["Create an account", "New here? Create an account"] {
+        let signals = try runProbe("""
+        [
+          makeEl('h1', {}, [makeText('Sign in')]),
+          makeEl('form', {}, [
+            makeEl('input', { type: 'email', autocomplete: 'username' }),
+            makeEl('input', { type: 'password', autocomplete: 'current-password' }),
+            makeEl('button', { type: 'submit' }, [makeText('Sign in')]),
+          ]),
+          makeEl('h2', {}, [makeText(\(PageScripts.jsString(secondary)))]),
+          makeEl('a', { href: '/signup' }, [makeText('Sign up')]),
+        ]
+        """)
+        #expect(!signals.isSignupOrPasswordChange, "\(secondary)")
+        #expect(LoginDetector.evaluate(requestedURL: nil, finalURL: "https://example.com/login", httpStatus: 200,
+                                       dom: signals).kind == .login)
+    }
+
+    // A two-step email page under a "Log in" heading, with a sign-up section below.
+    let twoStep = try runProbe("""
+    [
+      makeEl('h1', {}, [makeText('Log in to Example')]),
+      makeEl('form', {}, [
+        makeEl('input', { type: 'email', name: 'email' }),
+        makeEl('button', { type: 'submit' }, [makeText('Continue')]),
+      ]),
+      makeEl('h2', {}, [makeText('Create an account')]),
+    ]
+    """)
+    #expect(!twoStep.isSignupOrPasswordChange)
+    #expect(twoStep.hasTwoStepEmailForm)
+}
+
+@Test func probeScriptStillFlagsASignupPageWithAContinueButton() throws {
+    let signals = try runProbe("""
+    [
+      makeEl('h1', {}, [makeText('Create an account')]),
+      makeEl('form', {}, [
+        makeEl('input', { type: 'email', name: 'email' }),
+        makeEl('button', { type: 'submit' }, [makeText('Continue')]),
+      ]),
+    ]
+    """)
+    #expect(signals.isSignupOrPasswordChange)
+    #expect(LoginDetector.evaluate(requestedURL: nil, finalURL: "https://example.com/join", httpStatus: 200, dom: signals) == .none)
+}
+
+// MARK: - Signals a sign-up page must not hide
+
+@Test func signupSignalsDoNotHideMFAOrIdentityProviders() {
+    let signup = DOMLoginSignals(hasNewPasswordAutocomplete: true, isSignupOrPasswordChange: true)
+    var otp = signup
+    otp.hasOTPInput = true
+    #expect(LoginDetector.evaluate(requestedURL: nil, finalURL: "https://example.com/verify", httpStatus: 200, dom: otp).kind == .mfa)
+    var passkey = signup
+    passkey.hasWebAuthnInput = true
+    #expect(LoginDetector.evaluate(requestedURL: nil, finalURL: "https://example.com/verify", httpStatus: 200, dom: passkey).kind == .mfa)
+    #expect(LoginDetector.evaluate(requestedURL: "https://app.example.com/", finalURL: "https://acme.okta.com/signin",
+                                   httpStatus: 200, dom: signup).kind == .sso)
+    var wall = signup
+    wall.hasSSOWall = true
+    #expect(LoginDetector.evaluate(requestedURL: nil, finalURL: "https://example.com/access", httpStatus: 200, dom: wall).kind == .sso)
+    #expect(LoginDetector.evaluate(requestedURL: nil, finalURL: "https://github.com/login", httpStatus: 200, dom: signup).kind == .login)
+
+    // Password, two-step, modal and auth-path signals still give way to a sign-up page.
+    var form = signup
+    form.hasVisiblePasswordInput = true
+    form.hasTwoStepEmailForm = true
+    form.hasLoginModal = true
+    #expect(LoginDetector.evaluate(requestedURL: "https://example.com/app", finalURL: "https://example.com/login",
+                                   httpStatus: 200, dom: form) == .none)
+}
+
+// MARK: - Iframe signals
+
+@Test func signupIframeDoesNotPoisonTheMainFrame() {
+    let main = DOMLoginSignals(hasVisiblePasswordInput: true, hasCurrentPasswordAutocomplete: true, hasSubstantialContent: true)
+    let newsletter = DOMLoginSignals(hasVisiblePasswordInput: true, hasNewPasswordAutocomplete: true, hasTwoStepEmailForm: true,
+                                     hasSSOWall: true, hasLoginModal: true, isSignupOrPasswordChange: true)
+    let merged = main.merging(iframe: newsletter)
+    #expect(merged == main)
+    #expect(LoginDetector.evaluate(requestedURL: nil, finalURL: "https://example.com/", httpStatus: 200, dom: merged).kind == .login)
+
+    // A sign-up frame's code prompt still counts.
+    var verify = newsletter
+    verify.hasOTPInput = true
+    #expect(DOMLoginSignals().merging(iframe: verify) == DOMLoginSignals(hasOTPInput: true))
+}
+
+@Test func loginIframeSignalsJoinTheMainFrame() {
+    let main = DOMLoginSignals(hasSubstantialContent: false)
+    let frame = DOMLoginSignals(hasVisiblePasswordInput: true, hasCurrentPasswordAutocomplete: true, hasWebAuthnInput: true,
+                                hasTwoStepEmailForm: true, hasSSOWall: true, hasLoginModal: true, hasSubstantialContent: true)
+    let merged = main.merging(iframe: frame)
+    #expect(merged == DOMLoginSignals(hasVisiblePasswordInput: true, hasCurrentPasswordAutocomplete: true, hasWebAuthnInput: true,
+                                      hasTwoStepEmailForm: true, hasSSOWall: true, hasLoginModal: true,
+                                      hasSubstantialContent: false))
+}
+
+// MARK: - Auth path table
+
+@Test func authPathRulesKeepTheirURLMatching() {
+    func verdict(_ path: String, requested: String? = nil, content: Bool = false) -> LoginVerdict {
+        LoginDetector.evaluate(requestedURL: requested.map { "https://example.com\($0)" }, finalURL: "https://example.com\(path)",
+                               httpStatus: 200, dom: DOMLoginSignals(hasSubstantialContent: content))
+    }
+    // Without a redirect: exact paths and their sub-paths.
+    let direct: [(String, LoginKind)] = [
+        ("/login", .login), ("/signin", .login), ("/sign-in", .login), ("/sign_in", .login), ("/log-in", .login),
+        ("/log_in", .login), ("/auth", .login), ("/session/new", .login), ("/u/login", .login), ("/Login/", .login),
+        ("/login/password", .login), ("/auth/callback", .login), ("/u/login/identifier", .login),
+        ("/sso", .sso), ("/saml", .sso), ("/oauth/authorize", .sso), ("/oauth2/authorize", .sso),
+        ("/sso/start", .sso), ("/saml/acs", .sso), ("/oauth2/authorize/x", .sso),
+        // Not matched as a sub-path, and a suffix alone needs a return parameter.
+        ("/log-in/x", .none), ("/session/new/x", .none), ("/account/login", .none), ("/foo/oauth/authorize", .none),
+        ("/blog/login", .none), ("/loginhelp", .none), ("/", .none),
+    ]
+    for (path, kind) in direct {
+        #expect(verdict(path).kind == kind, "\(path)")
+    }
+    #expect(verdict("/account/login?next=/x").kind == .login)
+    #expect(verdict("/account/session/new?next=/x").kind == .login)
+    #expect(verdict("/docs/login?next=/x").kind == .none)
+    #expect(verdict("/login", content: true) == .none)
+
+    // After a redirect: suffixes count too, outside content sections; SSO paths say so.
+    #expect(verdict("/account/login", requested: "/home") == LoginVerdict(kind: .login, reason: "redirected to /account/login"))
+    #expect(verdict("/x/sign_in", requested: "/home").kind == .login)
+    #expect(verdict("/x/session/new", requested: "/home").kind == .login)
+    #expect(verdict("/foo/oauth/authorize", requested: "/home") == LoginVerdict(kind: .login, reason: "redirected to /foo/oauth/authorize"))
+    #expect(verdict("/sso/start", requested: "/home") == LoginVerdict(kind: .sso, reason: "redirected to /sso/start"))
+    #expect(verdict("/help/login", requested: "/home") == .none)
+    #expect(verdict("/x/log-in", requested: "/home") == .none)
+    #expect(verdict("/login", requested: "/home", content: true).kind == .login)
+}

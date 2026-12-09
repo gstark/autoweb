@@ -25,16 +25,21 @@ extension Browser {
         guard Self.loginProbeCommands.contains(request.command)
             || (Self.loginProbeOnMove.contains(request.command) && moved) else { return response }
 
-        let requested: String?
+        var requested: String?
         if ["open", "goto", "tab new"].contains(request.command) {
             requested = request.args.first.flatMap { try? Address.url($0).absoluteString }
         } else {
             requested = before?.tab === tab ? before?.url : nil
         }
+        // A command that stays on the page an earlier command was redirected to keeps that redirect.
+        if requested.map({ Self.sameURL($0, tab.url) }) ?? true, let saved = savedRequest(tab, for: tab.url) {
+            requested = saved
+        }
         // This probe knows the requested URL, so it replaces a pending probe after a load.
         tab.loginProbe?.cancel()
         let dom = await loginSignals(tab)
         tab.loginVerdict = LoginDetector.evaluate(requestedURL: requested, finalURL: tab.url, httpStatus: tab.httpStatus, dom: dom)
+        if let requested { tab.loginRequestedURL = (requested, tab.url) }
 
         // Match by prefix: a probe after a load can change the verdict between the Page section and now.
         var response = response
@@ -56,12 +61,19 @@ extension Browser {
             let url = tab.url
             let dom = await self.loginSignals(tab)
             guard !Task.isCancelled, !tab.isLoading, tab.url == url else { return }
-            tab.loginVerdict = LoginDetector.evaluate(requestedURL: nil, finalURL: url, httpStatus: tab.httpStatus, dom: dom)
+            tab.loginVerdict = LoginDetector.evaluate(requestedURL: self.savedRequest(tab, for: url), finalURL: url,
+                                                      httpStatus: tab.httpStatus, dom: dom)
         }
     }
 
+    /// The address an agent command asked for when it ended on `url`, so a redirect to a login page stays one.
+    private func savedRequest(_ tab: Tab, for url: String) -> String? {
+        guard let saved = tab.loginRequestedURL, Self.sameURL(saved.finalURL, url) else { return nil }
+        return saved.requested
+    }
+
     /// The probe's signals from the main frame, joined with those of each frame big enough to hold a login form
-    /// (an embedded sign-in iframe). The main frame alone says whether the page has much content of its own.
+    /// (an embedded sign-in iframe), as `DOMLoginSignals.merging(iframe:)` says.
     private func loginSignals(_ tab: Tab) async -> DOMLoginSignals {
         func probe(_ frame: FrameHandle?) async -> DOMLoginSignals? {
             let script = frame == nil ? LoginDetector.probeScript
@@ -74,15 +86,7 @@ extension Browser {
         let frames = (try? await tab.cdp.frames()) ?? []
         for frame in frames.prefix(10) {
             guard let inner = await probe(frame) else { continue }
-            signals.hasVisiblePasswordInput = signals.hasVisiblePasswordInput || inner.hasVisiblePasswordInput
-            signals.hasCurrentPasswordAutocomplete = signals.hasCurrentPasswordAutocomplete || inner.hasCurrentPasswordAutocomplete
-            signals.hasNewPasswordAutocomplete = signals.hasNewPasswordAutocomplete || inner.hasNewPasswordAutocomplete
-            signals.hasOTPInput = signals.hasOTPInput || inner.hasOTPInput
-            signals.hasWebAuthnInput = signals.hasWebAuthnInput || inner.hasWebAuthnInput
-            signals.hasTwoStepEmailForm = signals.hasTwoStepEmailForm || inner.hasTwoStepEmailForm
-            signals.hasSSOWall = signals.hasSSOWall || inner.hasSSOWall
-            signals.hasLoginModal = signals.hasLoginModal || inner.hasLoginModal
-            signals.isSignupOrPasswordChange = signals.isSignupOrPasswordChange || inner.isSignupOrPasswordChange
+            signals = signals.merging(iframe: inner)
         }
         return signals
     }

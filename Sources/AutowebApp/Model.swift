@@ -212,8 +212,11 @@ final class Tab {
     /// Whether the page asks for a sign-in, from the last probe after a load, an in-page move or a page command;
     /// cleared when a load starts. The sidebar's 1Password button shows it.
     var loginVerdict = LoginVerdict.none
-    /// The pending probe after a load or an in-page move; a newer one replaces it.
+    /// The pending probe after a load or an in-page move; a newer one replaces it, and a new load drops it.
     @ObservationIgnored var loginProbe: Task<Void, Never>?
+    /// The address an agent command asked for and the one the tab ended on, while the tab stays on that page. A later
+    /// probe of the same page keeps the redirect in its verdict.
+    @ObservationIgnored var loginRequestedURL: (requested: String, finalURL: String)?
     /// Called when a load finishes or the URL changes without a load, so the page can be probed for a sign-in.
     @ObservationIgnored var onPageSettled: ((Tab) -> Void)?
     /// The main frame's HTTP status from its last finished load; nil before one or after a load starts.
@@ -335,6 +338,7 @@ final class Tab {
         targetID = nil
         frameRefs = [:]
         snapshots = [:]
+        forgetLoginProbe()
         loginVerdict = .none
         httpStatus = nil
         pointer = nil
@@ -462,6 +466,7 @@ final class Tab {
         guard !isClosed else { return }
         isClosed = true
         isLoading = false
+        forgetLoginProbe()
         view?.removeFromSuperview()
         if askMessage != nil {
             askMessage = nil
@@ -488,6 +493,7 @@ final class Tab {
         self.canGoForward = canGoForward
         if isLoading {
             sawLoadingStart = true
+            forgetLoginProbe()
             loginVerdict = .none
             httpStatus = nil
             loadStarted.fire(())
@@ -517,6 +523,23 @@ final class Tab {
         // A sign-in flow such as Google's moves from the email step to the password step without a load.
         if !isLoading { onPageSettled?(self) }
     }
+    /// A new page starts loading. The old page's probe and verdict no longer apply, and the page has not settled, so
+    /// nothing probes it yet.
+    fileprivate func didStartLoadingURL(_ url: String) {
+        self.url = url
+        forgetLoginProbe()
+        loginVerdict = .none
+        httpStatus = nil
+        onChange?()
+    }
+
+    /// Drops a pending probe and the redirect context of the page the tab leaves.
+    private func forgetLoginProbe() {
+        loginProbe?.cancel()
+        loginProbe = nil
+        loginRequestedURL = nil
+    }
+
     fileprivate func didFinishLoadingURL(_ url: String, status: Int) {
         self.url = url
         httpStatus = status > 0 ? status : nil
@@ -597,7 +620,7 @@ private final class TabDelegate: NSObject, AWBrowserViewDelegate {
     }
 
     func browserView(_ view: AWBrowserView, didStartLoadingURL url: String) {
-        _ = onTab { $0.urlChanged(url) }
+        _ = onTab { $0.didStartLoadingURL(url) }
     }
 
     func browserView(_ view: AWBrowserView, didFinishLoadingURL url: String, httpStatusCode statusCode: Int) {

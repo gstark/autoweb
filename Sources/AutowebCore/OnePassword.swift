@@ -249,25 +249,36 @@ public enum OnePasswordMatcher {
     /// With an empty query: the items that match the page (best first), then the rest in their order. With a query:
     /// the items whose title, username, vault or a URL fuzzy-match it, best first; equal scores put page matches first.
     public static func search(items: [OnePasswordItem], query: String, pageURL: String?) -> [OnePasswordItem] {
+        searchRanked(items: items, query: query, pageURL: pageURL).map(\.item)
+    }
+
+    /// `search` with each item's rank for the page. The picker calls it on every keystroke, so each item is ranked once.
+    public static func searchRanked(items: [OnePasswordItem], query: String, pageURL: String?)
+        -> [(item: OnePasswordItem, rank: OnePasswordMatchRank)]
+    {
         let ranks = items.map { item in pageURL.map { rank(item: item, forPageURL: $0) } ?? OnePasswordMatchRank.none }
-        guard query.contains(where: { !$0.isWhitespace }) else {
-            guard let pageURL else { return items }
-            let matched = matchedItems(from: items, forPageURL: pageURL).map(\.item)
-            return matched + items.indices.filter { ranks[$0] == OnePasswordMatchRank.none }.map { items[$0] }
+        let indices: [Int]
+        if query.contains(where: { !$0.isWhitespace }) {
+            indices = items.indices.compactMap { index -> (Int, Int)? in
+                let item = items[index]
+                let texts = [item.title, item.username, item.vault] + item.urls
+                    + [([item.title, item.username, item.vault] + item.urls).joined(separator: " ")]
+                return texts.compactMap { Fuzzy.score(query, $0) }.max().map { (index, $0) }
+            }
+            .sorted { a, b in
+                if a.1 != b.1 { return a.1 > b.1 }
+                if ranks[a.0] != ranks[b.0] { return ranks[a.0] > ranks[b.0] }
+                return a.0 < b.0
+            }
+            .map(\.0)
+        } else {
+            let matched = items.indices.filter { ranks[$0] != OnePasswordMatchRank.none }.sorted { a, b in
+                if ranks[a] != ranks[b] { return ranks[a] > ranks[b] }
+                return items[a].title.localizedCaseInsensitiveCompare(items[b].title) == .orderedAscending
+            }
+            indices = matched + items.indices.filter { ranks[$0] == OnePasswordMatchRank.none }
         }
-        return items.indices.compactMap { index -> (Int, Int)? in
-            let item = items[index]
-            let texts = [item.title, item.username, item.vault] + item.urls
-                + [([item.title, item.username, item.vault] + item.urls).joined(separator: " ")]
-            let best = texts.compactMap { Fuzzy.score(query, $0) }.max()
-            return best.map { (index, $0) }
-        }
-        .sorted { a, b in
-            if a.1 != b.1 { return a.1 > b.1 }
-            if ranks[a.0] != ranks[b.0] { return ranks[a.0] > ranks[b.0] }
-            return a.0 < b.0
-        }
-        .map { items[$0.0] }
+        return indices.map { (item: items[$0], rank: ranks[$0]) }
     }
 
     static func rank(itemHost: String, pageHost: String) -> OnePasswordMatchRank {
@@ -302,5 +313,326 @@ public enum OnePasswordMatcher {
 
     static func isAddress(_ host: String) -> Bool {
         host.contains(":") || (!host.isEmpty && host.allSatisfy { $0.isNumber || $0 == "." })
+    }
+}
+
+// MARK: - Autofill policy
+
+/// Where a picked login may go. `op` can wait on Touch ID for many seconds, and the page can move meanwhile, so the
+/// fill checks the page again against the address the person saw when they opened the picker.
+public enum OnePasswordAutofillPolicy {
+    /// `scheme://host:port` with the scheme's default port filled in. nil for anything but an http or https address
+    /// with a host (`about:blank`, `file:`, `data:`, a blank tab), which never matches.
+    public static func origin(of url: String) -> String? {
+        parse(url).map { "\($0.scheme)://\($0.host):\($0.port)" }
+    }
+
+    public static func sameOrigin(_ a: String, _ b: String) -> Bool {
+        guard let a = origin(of: a) else { return false }
+        return a == origin(of: b)
+    }
+
+    /// A login iframe may take the login on the page's own site, an equivalent one, or a site of the item. An https
+    /// page never hands it to a plain-http frame.
+    public static func mayFill(frameURL: String, pageURL: String, item: OnePasswordItem?) -> Bool {
+        guard let frame = parse(frameURL) else { return false }
+        if parse(pageURL)?.scheme == "https", frame.scheme != "https" { return false }
+        let probe = OnePasswordItem(id: "", title: "", vault: "", username: "", urls: [pageURL] + (item?.urls ?? []))
+        return OnePasswordMatcher.rank(item: probe, forPageURL: frameURL) != .none
+    }
+
+    /// After the username step a page may move to its password step: on the same origin, or on another host of the
+    /// same site or of the item (an SSO subdomain). Another site is refused.
+    public static func mayContinue(currentURL: String, expectedURL: String, item: OnePasswordItem?) -> Bool {
+        sameOrigin(currentURL, expectedURL) || mayFill(frameURL: currentURL, pageURL: expectedURL, item: item)
+    }
+
+    private static func parse(_ url: String) -> (scheme: String, host: String, port: Int)? {
+        guard let parts = URLComponents(string: url.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = parts.host.map(OnePasswordMatcher.normalize), !host.isEmpty else { return nil }
+        return (scheme, host, parts.port ?? (scheme == "https" ? 443 : 80))
+    }
+}
+
+// MARK: - Autofill page scripts
+
+/// The scripts the autofill runs in a frame. `scan` keeps the fields it found under a registry symbol on the frame's
+/// global, so later calls reach them without marking the page's DOM; `cleanup` removes it. No script on the normal
+/// path holds a password or a code: `Input.insertText` carries the value and `afterInsert` checks only its length.
+public enum OnePasswordAutofillScripts {
+    static let store = "globalThis[Symbol.for('autoweb.onepassword')]"
+
+    /// Finds visible username, password and code fields in the document and its open shadow roots.
+    public static let scan = """
+        (() => {
+          const inputs = [];
+          const walk = (root) => {
+            for (const el of root.querySelectorAll('*')) {
+              if (el instanceof HTMLInputElement) inputs.push(el);
+              if (el.shadowRoot) walk(el.shadowRoot);
+            }
+          };
+          walk(document);
+          const visible = (el) => {
+            if (el.disabled || el.readOnly) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) return false;
+            const s = getComputedStyle(el);
+            return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0.05;
+          };
+          const text = (el) => [el.name, el.id, el.getAttribute('autocomplete'), el.placeholder,
+            el.getAttribute('aria-label'), el.className].filter(Boolean).join(' ').toLowerCase();
+          const shown = inputs.filter(visible);
+          const passwords = shown.filter((el) => el.type === 'password');
+          const password = passwords.find((el) => !/new-password/.test(el.autocomplete)) || passwords[0];
+          const textual = shown.filter((el) => ['text', 'email', 'tel', ''].includes(el.type) || el.type === 'search' && /user|email|login/.test(text(el)));
+          const isCode = (el) => el.autocomplete === 'one-time-code'
+            || /\\b(otp|totp|2fa|mfa|one[-_ ]?time|verification|security[-_ ]?code|auth(entication)?[-_ ]?code|passcode|token)\\b/.test(text(el))
+            || (/code/.test(text(el)) && (el.inputMode === 'numeric' || el.maxLength > 0 && el.maxLength <= 8));
+          const boxes = shown.filter((el) => el.maxLength === 1 && ['text', 'tel', 'number', ''].includes(el.type));
+          let otp = [];
+          if (boxes.length >= 4 && boxes.length <= 8) otp = boxes;
+          else { const one = textual.find(isCode) || shown.find((el) => el.type === 'number' && isCode(el)); if (one) otp = [one]; }
+          const looksLikeUser = (el) => /username|email/.test(el.autocomplete)
+            || el.type === 'email' || /user|login|email|account|identifier|e-mail|signin/.test(text(el));
+          const before = (el) => !password || (el.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING);
+          const candidates = textual.filter((el) => !otp.includes(el) && !isCode(el));
+          const username = candidates.find((el) => looksLikeUser(el) && before(el))
+            || (password ? candidates.filter(before).pop() : undefined);
+          \(store) = { username, password, otp };
+          const score = (password ? 4 : 0) + (username ? 2 : 0) + (otp.length ? 1 : 0);
+          return JSON.stringify({ username: !!username, password: !!password, otp: otp.length, url: location.href, score });
+        })()
+        """
+
+    /// Focuses the scanned field and selects its text, so the inserted value replaces it.
+    public static func focus(_ field: String, index: Int) -> String {
+        """
+        (() => {
+          \(element(field, index: index))
+          if (!el || !el.isConnected) return 'false';
+          el.scrollIntoView({ block: 'center', inline: 'nearest' });
+          el.focus();
+          try { el.select(); } catch {}
+          let active = document.activeElement;
+          while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+          return String(active === el);
+        })()
+        """
+    }
+
+    /// After `Input.insertText`: 'ok' when the field holds `expectedLength` UTF-16 units (JavaScript's length), then
+    /// marks a secret field for reply redaction and fires `change`. 'mismatch' when a framework threw the text away,
+    /// 'missing' when the field left the page.
+    public static func afterInsert(_ field: String, index: Int, expectedLength: Int, isSecret: Bool) -> String {
+        """
+        (() => {
+          \(element(field, index: index))
+          if (!el || !el.isConnected) return 'missing';
+          if (el.value.length !== \(expectedLength) || (\(expectedLength) > 0 && el.value.length === 0)) return 'mismatch';
+          \(isSecret ? markSecret : "")
+          el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+          return 'ok';
+        })()
+        """
+    }
+
+    /// Only after `afterInsert` said 'mismatch': sets the value through the native setter and fires `input` and
+    /// `change`, so a controlled input's state follows. This one script holds the value.
+    public static func fallbackSet(_ field: String, index: Int, value: String, isSecret: Bool) -> String {
+        """
+        (() => {
+          \(element(field, index: index))
+          if (!el || !el.isConnected) return 'false';
+          const want = \(PageScripts.jsString(value));
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, want);
+          \(isSecret ? markSecret : "")
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: want }));
+          el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+          return String(el.value === want);
+        })()
+        """
+    }
+
+    /// Drops the scan's references to the page's fields.
+    public static let cleanup = "(() => { delete \(store); return 'true'; })()"
+
+    private static func element(_ field: String, index: Int) -> String {
+        let name = PageScripts.jsString(field)
+        return "const found = \(store) || {}; const el = \(name) === 'otp' ? (found.otp || [])[\(index)] : found[\(name)];"
+    }
+
+    /// The `window.__autoweb` registry of `PageScripts.core`, created in its shape when no command made it yet.
+    /// Snapshot and eval replies hide the value of an element in `secrets`.
+    private static let markSecret = """
+        const w = window.__autoweb || (window.__autoweb = { refs: new Map(), ids: new WeakMap(), next: 0, doc: Math.random().toString(36).slice(2) });
+        (w.secrets || (w.secrets = new WeakSet())).add(el);
+        """
+}
+
+// MARK: - Running op
+
+public enum OnePasswordProcessError: Error, Equatable, Sendable {
+    /// The process did not exit within the timeout, in whole seconds.
+    case timedOut(seconds: Int)
+    case launchFailed(String)
+}
+
+/// Runs one child process for `op`. `op` can wait on Touch ID, start helpers that keep its output pipes open, or
+/// ignore SIGTERM, so every wait here is bounded: a timeout or the caller's cancellation sends SIGTERM, then SIGKILL
+/// after `killGrace`, and `run` returns once the child is gone without waiting on its pipes for more than a moment.
+public enum OnePasswordProcess {
+    public struct Result: Sendable {
+        public let status: Int32
+        public let stdout: Data
+        public let stderr: Data
+    }
+
+    /// How long output may keep arriving after the child exits. A grandchild that inherited the pipes keeps them
+    /// open, and its output is not the child's.
+    static let drainAfterExit: Duration = .milliseconds(200)
+
+    public static func run(_ binary: URL, _ arguments: [String], timeout: Duration,
+                           killGrace: Duration = .seconds(2)) async throws -> Result {
+        let child = Child(binary: binary, arguments: arguments, timeout: timeout, killGrace: killGrace)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { child.start($0) }
+        } onCancel: {
+            child.stop(CancellationError())
+        }
+    }
+
+    /// One run's state. Pipe callbacks, the termination handler, the timers and cancellation arrive on different
+    /// threads, so everything they share is behind `lock`, and the continuation resumes exactly once.
+    private final class Child: @unchecked Sendable {
+        private let lock = NSLock()
+        private let process = Process()
+        private let out = Pipe(), err = Pipe()
+        private let timeout: Duration, killGrace: Duration
+        private var continuation: CheckedContinuation<Result, Error>?
+        private var stdout = Data(), stderr = Data()
+        private var openPipes = 2
+        private var launched = false, exited = false, finished = false
+        /// Why the run stops early: a timeout or a cancellation.
+        private var stopReason: Error?
+
+        init(binary: URL, arguments: [String], timeout: Duration, killGrace: Duration) {
+            (self.timeout, self.killGrace) = (timeout, killGrace)
+            process.executableURL = binary
+            process.arguments = arguments
+            process.standardOutput = out
+            process.standardError = err
+            process.standardInput = FileHandle.nullDevice
+        }
+
+        func start(_ continuation: CheckedContinuation<Result, Error>) {
+            lock.lock()
+            self.continuation = continuation
+            let cancelled = stopReason != nil
+            lock.unlock()
+            if cancelled { return finish() }
+
+            for (pipe, isOut) in [(out, true), (err, false)] {
+                pipe.fileHandleForReading.readabilityHandler = { [self] handle in received(handle.availableData, isOut: isOut) }
+            }
+            process.terminationHandler = { [self] _ in didExit() }
+            do {
+                try process.run()
+            } catch {
+                lock.lock()
+                stopReason = OnePasswordProcessError.launchFailed(error.localizedDescription)
+                exited = true
+                lock.unlock()
+                return finish()
+            }
+            // The parent must not hold the write ends, or the pipes never reach end-of-file.
+            try? out.fileHandleForWriting.close()
+            try? err.fileHandleForWriting.close()
+
+            lock.lock()
+            launched = true
+            let early = stopReason
+            lock.unlock()
+            if let early {
+                stop(early, force: true)
+            } else {
+                let seconds = Int(Self.seconds(timeout).rounded())
+                DispatchQueue.global().asyncAfter(deadline: .now() + Self.seconds(timeout)) { [weak self] in
+                    self?.stop(OnePasswordProcessError.timedOut(seconds: seconds))
+                }
+            }
+        }
+
+        /// Ends the run early: SIGTERM now, SIGKILL after `killGrace` if the child is still there. `run` throws
+        /// `reason` once the child has exited.
+        func stop(_ reason: Error, force: Bool = false) {
+            lock.lock()
+            if !force {
+                guard stopReason == nil, !exited else { return lock.unlock() }
+                stopReason = reason
+            }
+            let running = launched && !exited
+            lock.unlock()
+            guard running else { return }
+            process.terminate()
+            let pid = process.processIdentifier
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.seconds(killGrace)) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let stillRunning = !self.exited
+                self.lock.unlock()
+                if stillRunning { kill(pid, SIGKILL) }
+            }
+        }
+
+        private func received(_ data: Data, isOut: Bool) {
+            lock.lock()
+            if data.isEmpty {
+                (isOut ? out : err).fileHandleForReading.readabilityHandler = nil
+                openPipes -= 1
+            } else if isOut {
+                stdout.append(data)
+            } else {
+                stderr.append(data)
+            }
+            let done = exited && openPipes == 0
+            lock.unlock()
+            if done { finish() }
+        }
+
+        private func didExit() {
+            lock.lock()
+            exited = true
+            let done = openPipes == 0
+            lock.unlock()
+            if done { return finish() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.seconds(OnePasswordProcess.drainAfterExit)) { [self] in
+                finish()
+            }
+        }
+
+        private func finish() {
+            lock.lock()
+            guard !finished, let continuation else { return lock.unlock() }
+            finished = true
+            self.continuation = nil
+            let reason = stopReason
+            let result = Result(status: launched ? process.terminationStatus : -1, stdout: stdout, stderr: stderr)
+            lock.unlock()
+            // The read ends close when this run is freed. Closing them here could race a handler that is reading.
+            for pipe in [out, err] { pipe.fileHandleForReading.readabilityHandler = nil }
+            process.terminationHandler = nil
+            if let reason {
+                continuation.resume(throwing: reason)
+            } else {
+                continuation.resume(returning: result)
+            }
+        }
+
+        private static func seconds(_ duration: Duration) -> Double {
+            let parts = duration.components
+            return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        }
     }
 }

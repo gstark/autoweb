@@ -27,53 +27,70 @@ final class OnePasswordPicker {
     var query = "" { didSet { if query != oldValue { refilter() } } }
     private(set) var items: [OnePasswordItem] = []
     private(set) var rows: [Row] = []
+    /// The rows that match the page, counted when the rows change rather than on every redraw.
+    private(set) var matchCount = 0
     var selectedID: String?
     private(set) var state: State = .loading
-    /// The person picked a row (click or Return). The caller reads the secret and fills the page.
-    @ObservationIgnored let choose: (OnePasswordItem) -> Void
-    /// Esc, a click outside, or the panel losing key status.
-    @ObservationIgnored let cancel: () -> Void
+    /// Reads the picked item's secret and fills the page. The picker owns the task, so closing it stops the fill.
+    @ObservationIgnored private let onPick: (OnePasswordItem) async throws -> Void
+    /// The pick went into the page.
+    @ObservationIgnored private let onComplete: () -> Void
+    /// Esc, ⌘W, a click outside, or the panel losing key status.
+    @ObservationIgnored private let onCancel: () -> Void
+    /// Called when a load ends, so the panel can take the keyboard back after a Touch ID prompt.
+    @ObservationIgnored var onLoaded: (() -> Void)?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var fillTask: Task<Void, Never>?
 
-    init(runner: OnePasswordRunner, pageURL: String?, choose: @escaping (OnePasswordItem) -> Void,
-         cancel: @escaping () -> Void) {
-        (self.runner, self.pageURL, self.choose, self.cancel) = (runner, pageURL, choose, cancel)
+    init(runner: OnePasswordRunner, pageURL: String?, onPick: @escaping (OnePasswordItem) async throws -> Void,
+         onComplete: @escaping () -> Void, onCancel: @escaping () -> Void) {
+        (self.runner, self.pageURL, self.onPick, self.onComplete, self.onCancel) = (runner, pageURL, onPick, onComplete, onCancel)
     }
 
     /// Reads the list (from memory while it is fresh).
-    func load() async {
-        await read { try await $0.items() }
+    func load() {
+        read { try await $0.items() }
     }
 
     /// Reads the list from `op` again.
-    func refresh() async {
-        await read { try await $0.refresh() }
+    func refresh() {
+        read { try await $0.refresh() }
     }
 
-    private func read(_ fetch: (OnePasswordRunner) async throws -> [OnePasswordItem]) async {
+    /// Starts a read in place of any earlier one. A pick going into the page is left alone.
+    private func read(_ fetch: @escaping @MainActor (OnePasswordRunner) async throws -> [OnePasswordItem]) {
+        if case .filling = state { return }
+        loadTask?.cancel()
         state = .loading
-        do {
-            items = try await fetch(runner)
-            state = .ready
-        } catch let problem as OnePasswordProblem {
-            items = []
-            state = .problem(problem)
-        } catch {
-            items = []
-            state = .problem(.failed(String(describing: error)))
+        let runner = runner
+        loadTask = Task { [weak self] in
+            let items: [OnePasswordItem]
+            let state: State
+            do {
+                (items, state) = (try await fetch(runner), .ready)
+            } catch is CancellationError {
+                return
+            } catch let problem as OnePasswordProblem {
+                (items, state) = ([], .problem(problem))
+            } catch {
+                (items, state) = ([], .problem(.failed(String(describing: error))))
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.items = items
+            self.state = state
+            self.loadTask = nil
+            self.refilter()
+            self.onLoaded?()
         }
-        refilter()
     }
 
-    /// The rows that match the page lead; typing searches every login, best first.
+    /// The rows that match the page lead; typing searches every login, best first. Each item is ranked once.
     private func refilter() {
-        let found = OnePasswordMatcher.search(items: items, query: query, pageURL: pageURL)
-        rows = found.map { item in
-            Row(item: item, rank: pageURL.map { OnePasswordMatcher.rank(item: item, forPageURL: $0) } ?? .none)
-        }
+        rows = OnePasswordMatcher.searchRanked(items: items, query: query, pageURL: pageURL)
+            .map { Row(item: $0.item, rank: $0.rank) }
+        matchCount = rows.reduce(0) { $0 + ($1.rank == .none ? 0 : 1) }
         selectedID = rows.first?.id
     }
-
-    var matchCount: Int { rows.filter { $0.rank != .none }.count }
 
     func step(_ by: Int) {
         guard !rows.isEmpty else { return }
@@ -81,16 +98,53 @@ final class OnePasswordPicker {
         selectedID = rows[Fuzzy.step(index, by: by, count: rows.count)].id
     }
 
-    /// The pick could not go into the page; the panel shows why.
-    func fail(_ problem: OnePasswordProblem) {
-        state = .problem(problem)
-    }
-
-    /// Return or a click: picks the selected row.
+    /// Return or a click: fills the page with the selected row. A failure shows in the panel.
     func commit() {
         guard state == .ready, let row = rows.first(where: { $0.id == selectedID }) else { return }
         state = .filling(row.item.title)
-        choose(row.item)
+        fillTask?.cancel()
+        let item = row.item, onPick = onPick
+        fillTask = Task { [weak self] in
+            let problem: OnePasswordProblem
+            do {
+                try await onPick(item)
+                guard let self, !Task.isCancelled else { return }
+                self.fillTask = nil
+                self.onComplete()
+                return
+            } catch is CancellationError {
+                return
+            } catch let error as OnePasswordProblem {
+                problem = error
+            } catch {
+                problem = .failed("\(error)")
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.fillTask = nil
+            self.state = .problem(problem)
+        }
+    }
+
+    /// Esc and the other ways out: stops any read or fill, then closes.
+    func cancel() {
+        cancelTasks()
+        onCancel()
+    }
+
+    /// Stops the read and the fill without closing; closing the panel calls this, so no login goes into the page
+    /// after the panel is gone.
+    func cancelTasks() {
+        loadTask?.cancel()
+        loadTask = nil
+        fillTask?.cancel()
+        fillTask = nil
+    }
+
+    var isBusy: Bool {
+        switch state {
+        case .loading, .filling: return true
+        case .ready, .problem: return false
+        }
     }
 }
 
@@ -100,7 +154,7 @@ final class OnePasswordPicker {
 /// under it. Up, Down, Return and Esc reach the picker before the field.
 final class OnePasswordPickerPanel: NSPanel {
     static let size = NSSize(width: 520, height: 420)
-    private let picker: OnePasswordPicker
+    let picker: OnePasswordPicker
 
     init(picker: OnePasswordPicker) {
         self.picker = picker
@@ -109,7 +163,9 @@ final class OnePasswordPickerPanel: NSPanel {
         isFloatingPanel = true
         level = .floating
         becomesKeyOnlyIfNeeded = false
-        hidesOnDeactivate = true
+        // Touch ID and 1Password's own prompt activate another app while `op` waits; hiding then would lose the
+        // pick. `resignKey` closes the panel when nothing is waiting.
+        hidesOnDeactivate = false
         isReleasedWhenClosed = false
         backgroundColor = .clear
         isOpaque = false
@@ -119,6 +175,14 @@ final class OnePasswordPickerPanel: NSPanel {
         let host = NSHostingView(rootView: OnePasswordPickerView(picker: picker))
         host.safeAreaRegions = []
         contentView = host
+        picker.onLoaded = { [weak self] in self?.loaded() }
+    }
+
+    /// After Touch ID, the keyboard comes back to the search field, but only while Autoweb is the active app: the
+    /// panel never pulls the person out of another app.
+    private func loaded() {
+        guard isVisible, NSApp.isActive else { return }
+        makeKey()
     }
 
     override var canBecomeKey: Bool { true }
@@ -136,9 +200,22 @@ final class OnePasswordPickerPanel: NSPanel {
 
     override func resignKey() {
         super.resignKey()
-        // A click elsewhere ends the pick; one already going into the page carries on.
-        if case .filling = picker.state { return }
+        // A click elsewhere ends the pick. A read or a fill waiting on Touch ID carries on: the prompt took the key.
+        if picker.isBusy { return }
         picker.cancel()
+    }
+
+    /// The search field takes login names and addresses: a smart quote or an autocorrected word breaks them.
+    override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
+        let editor = super.fieldEditor(createFlag, for: object)
+        if let editor = editor as? NSTextView {
+            editor.isAutomaticQuoteSubstitutionEnabled = false
+            editor.isAutomaticDashSubstitutionEnabled = false
+            editor.isAutomaticTextReplacementEnabled = false
+            editor.isAutomaticSpellingCorrectionEnabled = false
+            editor.isContinuousSpellCheckingEnabled = false
+        }
+        return editor
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -155,8 +232,10 @@ final class OnePasswordPickerPanel: NSPanel {
         case 36, 76: picker.commit()                             // Return, Enter
         case 125: picker.step(1)                                 // ↓
         case 126: picker.step(-1)                                // ↑
+        case 13 where flags == .command: picker.cancel()         // ⌘W
         case 15 where flags == .command:                         // ⌘R
-            Task { await picker.refresh() }
+            if case .filling = picker.state { break }
+            picker.refresh()
         default: return false
         }
         return true
@@ -185,7 +264,6 @@ struct OnePasswordPickerView: View {
         .shadow(color: .black.opacity(0.3), radius: 16, y: 6)
         .padding(Self.margin)
         .frame(width: OnePasswordPickerPanel.size.width, height: OnePasswordPickerPanel.size.height)
-        .task { await picker.load() }
         .onAppear { fieldFocused = true }
     }
 
@@ -197,13 +275,13 @@ struct OnePasswordPickerView: View {
                 .font(.system(size: 16))
                 .focused($fieldFocused)
             Button {
-                Task { await picker.refresh() }
+                picker.refresh()
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.borderless)
             .help("Refresh the list from 1Password (⌘R)")
-            .disabled(picker.state == .loading)
+            .disabled(picker.isBusy)
         }
         .padding(.horizontal, 14).padding(.vertical, 11)
     }
