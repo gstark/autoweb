@@ -42,8 +42,75 @@ extension Tab {
     }
 }
 
-/// `cookie` (`list`, `get`, `set`, `delete`, `clear`) and `state` (`save`, `load`).
+/// `storage`, `cookie` (each `list`, `get`, `set`, `delete`, `clear`) and `state` (`save`, `load`).
 extension Browser {
+    /// The current tab's origin's localStorage or sessionStorage (`--scope`).
+    func storage(_ request: Request) async throws -> Response {
+        let scope = try StorageScope.parse(request.options["scope"])
+        let (workspace, tab) = try currentTab(request)
+        guard let origin = Tab.webOrigin(of: tab.url) else {
+            throw Failure("storage needs an http or https page; tab \(tab.id) is on \(tab.url)")
+        }
+        let session = try tab.loadedSession()
+        let area = "window.\(scope.global)"
+        let place = "\(scope.global) of \(origin)"
+
+        let result: Section
+        switch request.command {
+        case "storage list":
+            let items = try await readStorage(scope, of: session)
+            let body = items.isEmpty ? "(empty)" : items.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
+            result = Section("Storage", body, format: .lines)
+
+        case "storage get":
+            let key = request.args[0]
+            let value = try await session.cdp.evaluate(
+                "JSON.stringify(\(area).getItem(\(JSLiteral.string(key))))", as: String?.self, timeout: .seconds(10))
+            guard let value else { throw Failure("no item named \(key) in \(place)") }
+            result = .result(value)
+
+        case "storage set":
+            let key = request.args[0]
+            _ = try await session.cdp.evaluate(
+                "\(area).setItem(\(JSLiteral.string(key)), \(JSLiteral.string(request.args[1])))", timeout: .seconds(10))
+            result = .result("set \(key) in \(place)")
+
+        case "storage delete":
+            let key = request.args[0]
+            let existed = try await session.cdp.evaluate("""
+                (() => { const had = \(area).getItem(\(JSLiteral.string(key))) !== null; \(area).removeItem(\(JSLiteral.string(key))); return had; })()
+                """, timeout: .seconds(10)) == "true"
+            result = .result(existed ? "deleted \(key) from \(place)" : "\(key) was not in \(place)")
+
+        case "storage clear":
+            let count = try await session.cdp.evaluate(
+                "(() => { const n = \(area).length; \(area).clear(); return n; })()", timeout: .seconds(10))
+            result = .result("cleared \(Self.itemCount(Int(count) ?? 0)) from \(place)")
+
+        default:
+            throw Failure("unknown storage command '\(request.command)'")
+        }
+        return await tabReply([result], tab: tab, in: workspace)
+    }
+
+    /// Every item of the page's localStorage or sessionStorage, sorted by key.
+    func readStorage(_ scope: StorageScope, of session: TabSession) async throws -> [(key: String, value: String)] {
+        let pairs = try await session.cdp.evaluate("""
+            (() => {
+              const store = window.\(scope.global);
+              const items = [];
+              for (let i = 0; i < store.length; i++) {
+                const k = store.key(i);
+                if (k !== null) items.push([k, store.getItem(k) ?? ""]);
+              }
+              return JSON.stringify(items);
+            })()
+            """, as: [[String]].self, timeout: .seconds(10))
+        return pairs.compactMap { $0.count == 2 ? ($0[0], $0[1]) : nil }.sorted { $0.key < $1.key }
+    }
+
+    static func itemCount(_ n: Int) -> String { "\(n) item\(n == 1 ? "" : "s")" }
+
     func cookie(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
         let session = try tab.loadedSession()

@@ -137,7 +137,7 @@ public enum CLIRunner {
         if let secret {
             secrets.insert(secret)
             switch invocation.command {
-            case "fill":
+            case "fill", "storage set":
                 invocation.args.append(secret)
                 invocation.options["secret"] = ""
             case "open", "goto": invocation.options["basic-auth-password"] = secret

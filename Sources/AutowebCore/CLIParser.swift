@@ -187,6 +187,7 @@ public enum CLIParser {
            MediaKind(rawValue: kind) == nil {
             throw Failure("--kind must be pattern, video, audio or both, not '\(kind)'")
         }
+        _ = try StorageScope.parse(invocation.options["scope"])
         if spec.name == "install skill", let agent = invocation.args.first, !LinkInstall.agents.contains(agent) {
             throw Failure("install skill takes \(LinkInstall.agents.dropLast().joined(separator: ", ")) or all, not '\(agent)'")
         }
@@ -201,9 +202,15 @@ public enum CLIParser {
         }
 
         var minArgs = spec.minArgs, maxArgs = spec.maxArgs
-        // The secret takes the place of fill's text.
+        // The secret takes the place of fill's text and of storage set's value.
         if spec.name == "fill", hasSecret {
             guard invocation.args.count == 1 else { throw Failure("use: autoweb fill <target> --secret-cmd CMD | --secret-file PATH (no text)") }
+            (minArgs, maxArgs) = (1, 1)
+        }
+        if spec.name == "storage set", hasSecret {
+            guard invocation.args.count == 1 else {
+                throw Failure("use: autoweb storage set <key> --secret-cmd CMD | --secret-file PATH (no value)")
+            }
             (minArgs, maxArgs) = (1, 1)
         }
         guard invocation.args.count >= minArgs, maxArgs.map({ invocation.args.count <= $0 }) ?? true else {
@@ -239,4 +246,19 @@ public enum CLIParser {
             invocation.options["basic-auth-user"] = rawAuth
         }
     }
+}
+
+/// The Web Storage area a `storage` command reads or changes.
+public enum StorageScope: String, Sendable {
+    case local, session
+
+    /// `--scope`, or local when it is absent.
+    public static func parse(_ raw: String?) throws -> StorageScope {
+        guard let raw else { return .local }
+        guard let scope = StorageScope(rawValue: raw) else { throw Failure("--scope must be local or session, not '\(raw)'") }
+        return scope
+    }
+
+    /// The page's global that holds this area.
+    public var global: String { self == .local ? "localStorage" : "sessionStorage" }
 }

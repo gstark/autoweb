@@ -25,6 +25,33 @@ extension Browser {
         return await pageResponse(tab, in: workspace, request, waitForLoad: false)
     }
 
+    /// A new tab after the current one, at its URL, with its sessionStorage put in place before the page's scripts run.
+    /// Cookies and localStorage come along anyway: the tab is in the same workspace and profile.
+    func cloneTab(_ request: Request) async throws -> Response {
+        let (workspace, source) = try currentTab(request)
+        let url = source.url
+        let origin = Tab.webOrigin(of: url)
+        let items = origin == nil ? [] : try await readStorage(.session, of: try source.loadedSession())
+        let tab = openBlankTab(in: workspace, after: source)
+        display(tab)
+        let answer = [Section.result("cloned tab \(source.id) into tab \(tab.id) with \(Self.itemCount(items.count)) of sessionStorage")]
+        guard url != "about:blank", !url.isEmpty else {
+            return await pageResponse(tab, in: workspace, request, waitForLoad: false, answer: answer)
+        }
+        let session = try await bootstrapTab(tab)
+        if let origin, !items.isEmpty {
+            let script = SavedWorkspacesStore.sessionStorageRestoreScript(Dictionary(items, uniquingKeysWith: { $1 }), origin: origin)
+            try await session.cdp.scripts.set(key: Self.clonedSessionStorageScript, source: script)
+        }
+        tab.load(url)
+        let response = await pageResponse(tab, in: workspace, request, waitForLoad: true, answer: answer)
+        // The copy is for this first load alone; left in, it would bring back what the page later removes.
+        _ = await session.cdp.scripts.remove(key: Self.clonedSessionStorageScript)
+        return response
+    }
+
+    static let clonedSessionStorageScript = "cloned-session-storage"
+
     func selectTab(_ request: Request) async throws -> Response {
         let workspace = try existingWorkspace(request)
         let tab = try findTab(request.args[0], in: workspace)
@@ -59,9 +86,9 @@ extension Browser {
         return tab
     }
 
-    /// Creates a new blank tab and selects it as `workspace`'s current tab.
-    func openBlankTab(in workspace: Workspace) -> Tab {
-        let tab = makeTab(in: workspace, url: "about:blank")
+    /// Creates a new blank tab, after `opener` or last, and selects it as `workspace`'s current tab.
+    func openBlankTab(in workspace: Workspace, after opener: Tab? = nil) -> Tab {
+        let tab = makeTab(in: workspace, url: "about:blank", after: opener)
         workspace.currentTabID = tab.id
         return tab
     }
@@ -82,8 +109,8 @@ extension Browser {
         return session
     }
 
-    func makeTab(in workspace: Workspace, url: String) -> Tab {
-        let tab = add(newView(in: workspace, url: url), url: url, to: workspace, after: nil)
+    func makeTab(in workspace: Workspace, url: String, after opener: Tab? = nil) -> Tab {
+        let tab = add(newView(in: workspace, url: url), url: url, to: workspace, after: opener)
         tab.isMuted = !effectiveConfig(for: workspace).backgroundAudio
         tab.beginLoadWait()
         scheduleSave()

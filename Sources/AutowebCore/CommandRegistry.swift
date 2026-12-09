@@ -25,6 +25,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
     case accuracy, kind, rp, dest
     case port, service, token, allowUser = "allow-user"
     case baseline, diffOut = "diff-out"
+    case scope
 
     /// The switch has no default, so a new key without help text does not compile.
     public var spec: OptionSpec {
@@ -86,6 +87,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
         case .allowUser: OptionSpec(self, value: "logins", "comma-separated Tailscale-User-Login values allowed to execute commands")
         case .baseline: OptionSpec(self, value: "path", "compare the screenshot against this baseline PNG/JPEG and report pixel diff")
         case .diffOut: OptionSpec(self, value: "path", "write a highlighted diff PNG when --baseline is given")
+        case .scope: OptionSpec(self, value: "local|session", "which Web Storage area to use: local (default) or session")
         }
     }
 }
@@ -204,6 +206,7 @@ public enum CommandRegistry {
         CommandSpec("tab new", "[url]", "open a tab", args: 0...1),
         CommandSpec("tab select", "<index>", "switch to a tab", args: 1...1),
         CommandSpec("tab close", "[index]", "close a tab (default: the current one)", args: 0...1),
+        CommandSpec("tab clone", "open a new tab at the current URL with a copy of its sessionStorage"),
         CommandSpec("ws list", "the open workspaces"),
         CommandSpec("ws status", "[name]", "health overview of one or all open workspaces (URL, errors, ask, unloaded tabs)", args: 0...1),
         CommandSpec("ws close", "<name>", "close a workspace", args: 1...1),
@@ -238,6 +241,12 @@ public enum CommandRegistry {
                     options: [.domain, .path, .expires, .httpOnly, .secure, .sameSite]),
         CommandSpec("cookie delete", "<name>", "delete a cookie", args: 1...1, options: [.domain, .path]),
         CommandSpec("cookie clear", "delete cookies", options: [.domain]),
+        CommandSpec("storage list", "the current origin's storage items", options: [.scope]),
+        CommandSpec("storage get", "<key>", "get one storage item", args: 1...1, options: [.scope]),
+        CommandSpec("storage set", "<key> <value>", "set a storage item; --secret-cmd or --secret-file instead of value",
+                    args: 2...2, options: [.scope] + secretOptions),
+        CommandSpec("storage delete", "<key>", "delete a storage item", args: 1...1, options: [.scope]),
+        CommandSpec("storage clear", "delete every storage item of the current origin", options: [.scope]),
         CommandSpec("state save", "[file]", "save cookies and localStorage as Playwright storage state", args: 0...1),
         CommandSpec("state load", "<file>", "load Playwright storage state", args: 1...1),
         CommandSpec("dialog accept", "[text]", "accept the open dialog, answering a prompt with text", args: 0...1),
@@ -297,6 +306,7 @@ public enum CommandRegistry {
         "net": "recorded network requests",
         "console": "recorded console messages",
         "cookie": "the profile's cookies",
+        "storage": "the current origin's localStorage and sessionStorage",
         "state": "Playwright storage state",
         "dialog": "JavaScript dialogs",
         "viewport": "the tab's viewport",

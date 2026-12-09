@@ -139,7 +139,8 @@ final class Browser {
     /// Every secret the request carries is hidden from this workspace's replies from now on.
     private func noteSecrets(_ request: Request) {
         var found: [String] = []
-        if request.command == "fill", request.options["secret"] != nil, request.args.count >= 2 {
+        if request.command == "fill" || request.command == "storage set", request.options["secret"] != nil,
+           request.args.count >= 2 {
             found.append(request.args[1])
         }
         if let password = request.options["basic-auth-password"], !password.isEmpty {
@@ -247,6 +248,8 @@ final class Browser {
             return try await network(request)
         case "cookie list", "cookie get", "cookie set", "cookie delete", "cookie clear":
             return try await cookie(request)
+        case "storage list", "storage get", "storage set", "storage delete", "storage clear":
+            return try await storage(request)
         case "state save", "state load": return try await state(request)
         case "screenshot": return try await screenshot(request)
         case "pdf": return try await pdf(request)
@@ -254,6 +257,7 @@ final class Browser {
             return try await viewport(request)
         case "ask": return try await ask(request)
         case "tab new": return try await newTab(request)
+        case "tab clone": return try await cloneTab(request)
         case "tab list":
             let workspace = try existingWorkspace(request)
             return Response(ok: true, sections: [Section("Tabs", tabLines(workspace), format: .lines)])

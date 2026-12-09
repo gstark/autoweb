@@ -131,6 +131,11 @@ enum CommandDescriptors {
         "cookie set": page(),
         "cookie delete": page(),
         "cookie clear": page(),
+        "storage list": page(),
+        "storage get": page(),
+        "storage set": page(),
+        "storage delete": page(),
+        "storage clear": page(),
         "state save": page(),
         "state load": page(),
         "cdp call": page(syncPasskeys: true),
@@ -143,6 +148,8 @@ enum CommandDescriptors {
 
         // Tabs and the window
         "tab new": workspace(recordUse: true, probe: .always),
+        // The current tab loads first: its sessionStorage is what the new tab gets.
+        "tab clone": page(probe: .always),
         "tab list": workspace(),
         "tab select": workspace(recordUse: true),
         "tab close": workspace(recordUse: true),

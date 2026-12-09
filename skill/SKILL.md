@@ -100,6 +100,7 @@ autoweb -w t --json eval "document.title"                           # structured
 autoweb -w t click e7                                               # if confirm()/prompt() opens, Events report it
 autoweb -w t dialog status && autoweb -w t dialog accept "answer"   # or dialog dismiss
 autoweb -w t tab list                                               # tab select <id> / tab close [id]
+autoweb -w t tab clone                                              # new tab at this URL, with a copy of its sessionStorage
 autoweb -w t upload e7 ./report.pdf                                 # sets files with no NSOpenPanel
 autoweb -w t download e8 -o out.csv                                 # clicks and saves with no Save panel
 ```
@@ -119,6 +120,8 @@ autoweb -w t pdf page.pdf --format A4 --single-page
 autoweb -w t viewport emulate --device iphone --color-scheme dark   # real Chromium mobile + touch emulation
 autoweb -w t viewport emulate --device off --color-scheme auto
 autoweb -w t cookie list --domain example.com
+autoweb -w t storage list                                           # this origin's localStorage; --scope session for sessionStorage
+autoweb -w t storage set token --secret-cmd 'pass show api' --scope session   # also get <key>, delete <key>, clear
 autoweb -w t state save state.json && autoweb -w other state load state.json
 ```
 
@@ -207,4 +210,4 @@ autoweb remote status
 - `no visible element matches ...`: wait for it (`wait <target>`), check its text (`find <text>`), or inspect a fresh `snapshot`.
 - Click blocked by overlay: inspect the named occluding element, dismiss it, or pass `--force`.
 - Stale snapshot after navigation: `wait --load` or `wait` for a known element, then run `snapshot`.
-- Logged out in a new workspace on the same `-p` profile: the site stores its token in `sessionStorage` (tab-scoped, not profile-scoped).
+- Logged out in a new workspace on the same `-p` profile: the site stores its token in `sessionStorage` (tab-scoped, not profile-scoped). Use `tab clone` for a second tab with that session, or `storage list --scope session` to see it.

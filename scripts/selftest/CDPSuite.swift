@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 // End-to-end verification of CDP-backed commands through the real autoweb CLI:
-// console, net (list/show/export/clear/mock/mocks/unmock), cookie, state (save/load across workspaces),
+// console, net (list/show/export/clear/mock/mocks/unmock), cookie, state (save/load across workspaces), storage, tab clone,
 // screenshot (viewport, element, full-page, 2x, --baseline diff), pdf (A4, single-page), viewport (resize, emulate),
 // and ask (non-activating AskBar resolved by page condition).
 func runCDPSuite(_ args: SuiteArgs) {
@@ -305,6 +305,93 @@ func runCDPSuite(_ args: SuiteArgs) {
         return nil
     }())
     sample("after-state")
+
+    // 5b. Web Storage: localStorage and sessionStorage CRUD, a redacted secret value, and the http(s)-only rule.
+    check("cdp-storage", {
+        func storage(_ words: String...) -> ProcessResult { cli.run(["-w", "st", "--raw", "storage"] + words) }
+        func out(_ r: ProcessResult) -> String { r.stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard cli.run("-w", "st", "open", at("/page")).status == 0 else { return "st open failed" }
+
+        for scope in ["local", "session"] {
+            let area = scope == "local" ? "localStorage" : "sessionStorage"
+            let empty = storage("list", "--scope", scope)
+            guard empty.status == 0, out(empty) == "(empty)" else { return "\(scope) list before set: \(empty.stdout) \(empty.stderr)" }
+            guard storage("set", "b", "two words", "--scope", scope).status == 0,
+                  storage("set", "a", "1", "--scope", scope).status == 0 else { return "\(scope) set failed" }
+            let listed = storage("list", "--scope", scope)
+            guard out(listed) == "a=1\nb=two words" else { return "\(scope) list: '\(listed.stdout)' \(listed.stderr)" }
+            let got = storage("get", "b", "--scope", scope)
+            guard got.status == 0, out(got) == "two words" else { return "\(scope) get: \(got.stdout) \(got.stderr)" }
+            guard evalRaw("\(area).getItem('a')", workspace: "st") == "1" else { return "\(scope) set did not reach \(area)" }
+            guard storage("delete", "a", "--scope", scope).status == 0 else { return "\(scope) delete failed" }
+            let gone = storage("get", "a", "--scope", scope)
+            guard gone.status != 0, gone.stderr.contains("no item named a") else {
+                return "\(scope) get after delete: \(gone.status) \(gone.stdout) \(gone.stderr)"
+            }
+            let cleared = storage("clear", "--scope", scope)
+            guard cleared.status == 0, out(cleared).contains("cleared 1 item"),
+                  out(storage("list", "--scope", scope)) == "(empty)" else { return "\(scope) clear: \(cleared.stdout)" }
+        }
+
+        // The scopes are apart: a session item is not in localStorage.
+        _ = storage("set", "only-session", "x", "--scope", "session")
+        guard storage("get", "only-session").status != 0 else { return "a session item showed up in localStorage" }
+        guard storage("list", "--scope", "cookies").status != 0 else { return "--scope cookies was accepted" }
+
+        // A secret value reaches the page but never a reply.
+        let secret = "hunter2-storage-secret"
+        let secretPath = "\(tempBase)/storage-secret.txt"
+        guard FileManager.default.createFile(atPath: secretPath, contents: Data((secret + "\n").utf8)) else {
+            return "could not write \(secretPath)"
+        }
+        let setSecret = storage("set", "token", "--secret-file", secretPath)
+        guard setSecret.status == 0 else { return "storage set --secret-file: \(setSecret.stderr)" }
+        guard evalRaw("String(localStorage.getItem('token').length)", workspace: "st") == String(secret.count) else {
+            return "the secret did not reach localStorage"
+        }
+        let listedSecret = storage("list")
+        let gotSecret = storage("get", "token")
+        guard listedSecret.status == 0, listedSecret.stdout.contains("token="), gotSecret.status == 0,
+              !(listedSecret.stdout + listedSecret.stderr + gotSecret.stdout + gotSecret.stderr).contains(secret) else {
+            return "the secret was not hidden: \(listedSecret.stdout) / \(gotSecret.stdout)"
+        }
+
+        // A page without an http(s) origin has no storage to name.
+        guard cli.run("-w", "st-blank", "open").status == 0 else { return "st-blank open failed" }
+        let blank = cli.run("-w", "st-blank", "storage", "list")
+        guard blank.status != 0, blank.stderr.contains("http or https") else {
+            return "storage on about:blank: \(blank.status) \(blank.stdout) \(blank.stderr)"
+        }
+        _ = cli.run("ws", "close", "st-blank")
+        return nil
+    }())
+    sample("after-storage")
+
+    // 5c. tab clone: a new tab after the current one, same URL, with a one-time copy of its sessionStorage.
+    check("cdp-tab-clone", {
+        guard cli.run("-w", "st", "storage", "set", "cart", "3 items", "--scope", "session").status == 0 else {
+            return "seed sessionStorage failed"
+        }
+        let sourceTab = evalRaw("location.href", workspace: "st")
+        let cloned = cli.run("-w", "st", "tab", "clone")
+        guard cloned.status == 0, cloned.stdout.contains("cloned tab"), cloned.stdout.contains("item") else {
+            return "tab clone: \(cloned.status) \(cloned.stdout) \(cloned.stderr)"
+        }
+        guard evalRaw("location.href", workspace: "st") == sourceTab else { return "the clone is not at \(sourceTab)" }
+        guard evalRaw("sessionStorage.getItem('cart')", workspace: "st") == "3 items" else {
+            return "the clone lacks the sessionStorage item: '\(evalRaw("JSON.stringify(sessionStorage)", workspace: "st"))'"
+        }
+        // The copy is for the first load only: a removed item stays removed after a reload.
+        _ = evalRaw("sessionStorage.removeItem('cart')", workspace: "st")
+        guard cli.run("-w", "st", "reload").status == 0 else { return "reload of the clone failed" }
+        let afterReload = evalRaw("String(sessionStorage.getItem('cart'))", workspace: "st")
+        guard afterReload == "null" else { return "the clone script ran again after reload: '\(afterReload)'" }
+        let tabs = cli.run("-w", "st", "--raw", "tab", "list").stdout
+        guard tabs.split(separator: "\n").count == 2 else { return "expected 2 tabs after clone: \(tabs)" }
+        _ = cli.run("ws", "close", "st")
+        return nil
+    }())
+    sample("after-tab-clone")
 
     // 6. Screenshot: viewport PNG, element target PNG, --full-page PNG, --2x PNG (width == 2 * 1x width).
     check("cdp-screenshot", {

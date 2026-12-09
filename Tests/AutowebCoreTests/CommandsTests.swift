@@ -99,8 +99,8 @@ private func expectError(_ argv: String..., contains needles: [String], sourceLo
 @Test func unknownCommandsFailWithoutGuessing() {
     #expect(error("nonexistent-verb") == "unknown command 'nonexistent-verb'; run autoweb help")
     #expect(error("gotoo", "x") == "unknown command 'gotoo'; run autoweb help")
-    #expect(error("tab") == "tab needs a command: list, new, select, close; run autoweb help tab")
-    #expect(error("tab", "neww") == "unknown tab command 'neww'; tab takes list, new, select, close")
+    #expect(error("tab") == "tab needs a command: list, new, select, close, clone; run autoweb help tab")
+    #expect(error("tab", "neww") == "unknown tab command 'neww'; tab takes list, new, select, close, clone")
 }
 
 @Test func argumentCountsAreChecked() {
