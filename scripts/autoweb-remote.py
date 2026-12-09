@@ -27,6 +27,7 @@ VALUE_FLAGS = {
     "--port", "--service", "--token", "--allow-user",
     "--baseline", "--diff-out", "--scope",
     "--timezone", "--locale", "--reduced-motion", "--user-agent", "--origin",
+    "--response", "--fn", "--console",
 }
 # LinkInstall.skillFiles
 SKILL_PATHS = {

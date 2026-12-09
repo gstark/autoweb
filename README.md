@@ -112,7 +112,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | **Reading** | `snapshot`, `find`, `markdown`, `forms`, `tables`, `links`, `eval` (`js`), `screenshot` (`--annotate`, `--baseline`, `--diff-out`), `pdf` |
 | **Interaction** | `click`, `check`, `uncheck`, `hover`, `drag`, `fill`, `select`, `type`, `press`, `scroll`, `highlight`, `mouse`, `key` |
 | **Sequences** | `batch [file]` (JSON array or JSONL, from a file or stdin; not available to remote clients) |
-| **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`), `ask`, `dialog accept\|dismiss\|status` |
+| **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`, `--response` `[--status]`, `--fn`, `--console`), `ask`, `dialog accept\|dismiss\|status` |
 | **Files & state** | `upload`, `download`, `cookie`, `storage list\|get\|set\|delete\|clear` (`--scope local\|session`), `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
 | **Debugging & CDP** | `log`, `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
 | **Emulation & media** | `viewport get\|resize\|emulate`, `permissions grant\|reset`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |

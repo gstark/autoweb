@@ -1,6 +1,12 @@
 import AutowebCore
 import Foundation
 
+struct NetworkWaitBookmark {
+    let startID: Int
+    let inflightWithoutResponse: Set<Int>
+    let inflightFinishing: Set<Int>
+}
+
 struct NetworkEntry {
     let id: Int
     let cdpRequestID: String
@@ -153,6 +159,41 @@ extension TabSession {
 
     func networkEntry(forID id: Int) -> NetworkEntry? {
         networkIndex(forID: id).map { networkRequests[$0] }
+    }
+
+    func networkWaitBookmark() -> NetworkWaitBookmark {
+        var withoutResponse: Set<Int> = []
+        var finishing: Set<Int> = []
+        for entry in networkRequests where !entry.finished {
+            if entry.status == nil {
+                withoutResponse.insert(entry.id)
+            } else {
+                finishing.insert(entry.id)
+            }
+        }
+        return NetworkWaitBookmark(
+            startID: nextNetworkID,
+            inflightWithoutResponse: withoutResponse,
+            inflightFinishing: finishing
+        )
+    }
+
+    func hasMatchingResponse(since bookmark: NetworkWaitBookmark, matchesURL: (String) -> Bool, expectedStatus: Int?) -> Bool {
+        for entry in networkRequests {
+            guard let status = entry.status, entry.errorText == nil else { continue }
+            let eligible: Bool
+            if entry.id >= bookmark.startID || bookmark.inflightWithoutResponse.contains(entry.id) {
+                eligible = true
+            } else if bookmark.inflightFinishing.contains(entry.id) {
+                eligible = entry.finished
+            } else {
+                eligible = false
+            }
+            guard eligible else { continue }
+            if let expectedStatus, status != expectedStatus { continue }
+            if matchesURL(entry.url) { return true }
+        }
+        return false
     }
 
     func clearNetworkLog() {

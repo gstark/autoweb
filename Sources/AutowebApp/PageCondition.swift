@@ -131,16 +131,69 @@ extension Browser {
         return json == "true"
     }
 
+    func evaluatePredicate(_ tab: Tab, _ expression: String) async throws -> Bool {
+        let script = """
+        (async () => {
+          let __v = (
+        \(expression)
+          );
+          if (typeof __v === 'function') __v = await __v();
+          else __v = await __v;
+          return Boolean(__v) ? 'true' : 'false';
+        })()
+        """
+        do {
+            return try await run(tab, script, in: nil, ref: nil) == "true"
+        } catch let failure as Failure where failure.description.contains("SyntaxError") {
+            throw Failure(failure.description + "; --fn takes one expression or function: put statements in \"() => { ...; return value }\"")
+        }
+    }
+
     /// A page often finishes in a tab it opens (a login popup, a share page): any tab of the workspace counts.
     func matchingURLTab(from tab: Tab, in workspace: Workspace, containing part: String) -> Tab? {
         if tab.url.contains(part) { return tab }
         return workspace.tabs.first { $0 !== tab && !$0.isClosed && $0.url.contains(part) }
     }
 
-    func waitCondition(for request: Request, tab: Tab, in workspace: Workspace) throws -> PageCondition {
+    func waitCondition(for request: Request, tab: Tab, in workspace: Workspace) async throws -> PageCondition {
         let options = request.options
-        if let target = request.args.first {
-            let mode: PageCondition.TargetMode = options["gone"] != nil ? .gone : options["enabled"] != nil ? .enabled : .visible
+        let target = request.args.first
+        let hasGone = options["gone"] != nil
+        let hasEnabled = options["enabled"] != nil
+
+        if hasGone && hasEnabled {
+            throw Failure("use --gone or --enabled, not both")
+        }
+        if (hasGone || hasEnabled) && target == nil {
+            throw Failure("--gone and --enabled require a target")
+        }
+
+        var expectedStatus: Int?
+        if let rawStatus = options["status"] {
+            guard options["response"] != nil else {
+                throw Failure("--status can only be used with --response")
+            }
+            guard let code = Int(rawStatus), (100...599).contains(code) else {
+                throw Failure("--status must be an HTTP status code between 100 and 599")
+            }
+            expectedStatus = code
+        }
+
+        var modes: [String] = []
+        if target != nil { modes.append("a target") }
+        if options["text"] != nil { modes.append("--text") }
+        if options["url"] != nil { modes.append("--url") }
+        if options["load"] != nil { modes.append("--load") }
+        if options["response"] != nil { modes.append("--response") }
+        if options["fn"] != nil { modes.append("--fn") }
+        if options["console"] != nil { modes.append("--console") }
+
+        if modes.count > 1 {
+            throw Failure("choose only one wait condition (got \(modes.joined(separator: ", ")))")
+        }
+
+        if let target {
+            let mode: PageCondition.TargetMode = hasGone ? .gone : hasEnabled ? .enabled : .visible
             let what: String
             switch mode {
             case .gone: what = "\(target) to go"
@@ -175,7 +228,45 @@ extension Browser {
                 return since.duration(to: .now) >= .milliseconds(500) ? tab : nil
             }
         }
-        throw Failure("use: autoweb wait <ms> | <target> [--gone | --enabled] | --text <text> | --url <text> | --load")
+        if let pattern = options["response"] {
+            guard !pattern.isEmpty else {
+                throw Failure("--response pattern cannot be empty")
+            }
+            let session = try tab.loadedSession()
+            try await session.cdp.start()
+            let bookmark = session.networkWaitBookmark()
+            let matchesURL: (String) -> Bool
+            if pattern.contains("*") {
+                let mock = NetworkMock(pattern: pattern)
+                matchesURL = { mock.matches($0) }
+            } else {
+                matchesURL = { $0.contains(pattern) }
+            }
+            let what = expectedStatus.map { "a \($0) response matching \(pattern)" } ?? "a response matching \(pattern)"
+            return PageCondition(what: what) {
+                session.hasMatchingResponse(since: bookmark, matchesURL: matchesURL, expectedStatus: expectedStatus) ? tab : nil
+            }
+        }
+        if let expr = options["fn"] {
+            guard !expr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw Failure("--fn expression cannot be empty")
+            }
+            return PageCondition(what: "expression \(expr.debugDescription)") {
+                try await self.evaluatePredicate(tab, expr) ? tab : nil
+            }
+        }
+        if let text = options["console"] {
+            guard !text.isEmpty else {
+                throw Failure("--console text cannot be empty")
+            }
+            let session = try tab.loadedSession()
+            try await session.cdp.start()
+            let startID = session.nextConsoleID
+            return PageCondition(what: "console message containing \(text.debugDescription)") {
+                session.hasConsoleMessage(since: startID, containing: text) ? tab : nil
+            }
+        }
+        throw Failure("use: autoweb wait <ms> | <target> [--gone | --enabled] | --text <text> | --url <text> | --load | --response <pattern> [--status <code>] | --fn <expr> | --console <text>")
     }
 
     func askCondition(tab: Tab, in workspace: Workspace, target: String?, text: String?, urlPart: String?) -> PageCondition? {

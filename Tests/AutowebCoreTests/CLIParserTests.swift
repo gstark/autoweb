@@ -121,3 +121,67 @@ private func expectError(_ argv: String..., contains needles: [String], sourceLo
     #expect(help.contains("--annotate"))
     #expect(help.contains("overlay [eN] snapshot ref badges on visible elements before capturing"))
 }
+
+private func parseWait(_ argv: String...) throws -> Invocation {
+    guard case .run(let invocation) = try CLIParser.parse(argv) else {
+        Issue.record("expected a command for \(argv)")
+        return Invocation(command: "")
+    }
+    return invocation
+}
+
+private func parseWaitError(_ argv: String...) -> String? {
+    do {
+        _ = try CLIParser.parse(argv)
+        return nil
+    } catch {
+        return "\(error)"
+    }
+}
+
+@Test func waitParsesResponseAndStatusOptions() throws {
+    let basic = try parseWait("wait", "--response", "/api/users")
+    #expect(basic.command == "wait")
+    #expect(basic.args.isEmpty)
+    #expect(basic.options == ["response": "/api/users"])
+
+    let withStatus = try parseWait("wait", "--response", "*/api/*", "--status", "201", "--timeout", "15")
+    #expect(withStatus.command == "wait")
+    #expect(withStatus.options == ["response": "*/api/*", "status": "201"])
+    #expect(withStatus.timeout == 15)
+
+    #expect(parseWaitError("wait", "--response") == "--response needs a value")
+    #expect(parseWaitError("wait", "--status") == "--status needs a value")
+    #expect(parseWaitError("click", "e1", "--response", "/api") == "click does not take --response; run autoweb help click")
+}
+
+@Test func waitParsesFnOption() throws {
+    let expr = try parseWait("wait", "--fn", "window.ready === true")
+    #expect(expr.command == "wait")
+    #expect(expr.args.isEmpty)
+    #expect(expr.options == ["fn": "window.ready === true"])
+
+    let arrow = try parseWait("wait", "--fn=() => document.querySelectorAll('.row').length > 0")
+    #expect(arrow.options == ["fn": "() => document.querySelectorAll('.row').length > 0"])
+
+    #expect(parseWaitError("wait", "--fn") == "--fn needs a value")
+    #expect(parseWaitError("goto", "https://example.com", "--fn", "true") == "goto does not take --fn; run autoweb help goto")
+}
+
+@Test func waitParsesConsoleOption() throws {
+    let console = try parseWait("wait", "--console", "App initialized")
+    #expect(console.command == "wait")
+    #expect(console.args.isEmpty)
+    #expect(console.options == ["console": "App initialized"])
+
+    #expect(parseWaitError("wait", "--console") == "--console needs a value")
+    #expect(parseWaitError("back", "--console", "hi") == "back does not take --console; run autoweb help back")
+}
+
+@Test func waitHelpListsNewOptions() throws {
+    let help = try CommandRegistry.help(["wait"])
+    #expect(help.contains("--response <pattern>"))
+    #expect(help.contains("--status <code>"))
+    #expect(help.contains("--fn <expr>"))
+    #expect(help.contains("--console <text>"))
+}

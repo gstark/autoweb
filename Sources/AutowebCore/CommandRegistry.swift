@@ -17,7 +17,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
     case secretCmd = "secret-cmd", secretFile = "secret-file"
     case header, basicAuth = "basic-auth", all, submit, force, diff
     case maxResults = "max-results", fullPage = "full-page"
-    case text, url, gone, enabled, load
+    case text, url, gone, enabled, load, response, fn, console
     case filter, domain, path, expires, httpOnly = "http-only", secure, sameSite = "same-site", clear, type
     case reqHeaders = "req-headers", reqBody = "req-body", resHeaders = "res-headers", resBody = "res-body"
     case status, body, contentType = "content-type", removeHeader = "remove-header"
@@ -54,6 +54,9 @@ public enum OptionKey: String, CaseIterable, Sendable {
         case .gone: OptionSpec(self, "wait until the target disappears")
         case .enabled: OptionSpec(self, "wait until the target is visible and enabled")
         case .load: OptionSpec(self, "wait until the page finishes loading")
+        case .response: OptionSpec(self, value: "pattern", "wait until a network response URL matches this pattern or substring")
+        case .fn: OptionSpec(self, value: "expr", "wait until a JavaScript expression evaluates to a truthy value")
+        case .console: OptionSpec(self, value: "text", "wait until a console message contains this text")
         case .filter: OptionSpec(self, value: "text", "only requests whose URL contains this text")
         case .domain: OptionSpec(self, value: "domain", "only this domain and its subdomains")
         case .path: OptionSpec(self, value: "path", "the cookie path")
@@ -67,7 +70,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
         case .reqBody: OptionSpec(self, "show only the request body")
         case .resHeaders: OptionSpec(self, "show only response headers")
         case .resBody: OptionSpec(self, "show only the response body")
-        case .status: OptionSpec(self, value: "code", "HTTP status code for the mocked response")
+        case .status: OptionSpec(self, value: "code", "HTTP status code (for net mock or wait --response)")
         case .body: OptionSpec(self, value: "text", "response body for the mocked response")
         case .contentType: OptionSpec(self, value: "mime", "Content-Type header for the mocked response")
         case .removeHeader: OptionSpec(self, value: "name", repeatable: true, "remove a response header (repeatable)")
@@ -182,8 +185,8 @@ public enum CommandRegistry {
         CommandSpec("press", "<key>", "press a key or chord, such as Enter or Meta+a", args: 1...1),
         CommandSpec("scroll", "<target> | <dx> <dy>", "scroll an element into view, or the page by pixels", args: 1...2),
         CommandSpec("highlight", "<target>", "outline an element so a person can see it", args: 1...1),
-        CommandSpec("wait", "[target | ms]", "wait for an element, a pause, or --text, --url, --gone, --enabled, --load", args: 0...1,
-                    options: [.text, .url, .gone, .enabled, .load]),
+        CommandSpec("wait", "[target | ms]", "wait for an element, a pause, or --text, --url, --gone, --enabled, --load, --response, --fn, --console", args: 0...1,
+                    options: [.text, .url, .gone, .enabled, .load, .response, .status, .fn, .console]),
         CommandSpec("upload", "<target> <file>...", "set files on a file input", atLeast: 2),
         CommandSpec("download", "<target>", "click a link and save what it downloads (-o names the file)", args: 1...1),
         CommandSpec("screenshot", "[target]", "save a PNG or JPEG of the page or one element (-o names the file)", args: 0...1,

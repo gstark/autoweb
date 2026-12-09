@@ -323,6 +323,77 @@ func runInputSuite(_ args: SuiteArgs) {
         return js("document.querySelector('img').complete") == "true" ? nil : "wait --load returned before the image loaded"
     }())
     _ = cli.run("goto", at("/input"))
+    check("input-wait-response", {
+        let statusOnly = cli.run("wait", "--status", "200")
+        guard statusOnly.status != 0, statusOnly.stderr.contains("--status can only be used with --response") else {
+            return "wait --status alone: \(statusOnly.status) \(statusOnly.stderr)"
+        }
+        let badStatus = cli.run("wait", "--response", "/api/ping", "--status", "999")
+        guard badStatus.status != 0, badStatus.stderr.contains("100 and 599") else {
+            return "wait bad --status: \(badStatus.status) \(badStatus.stderr)"
+        }
+        let conflict = cli.run("wait", "--response", "/api/ping", "--text", "Input")
+        guard conflict.status != 0, conflict.stderr.contains("only one wait condition") else {
+            return "wait conflicting flags: \(conflict.status) \(conflict.stderr)"
+        }
+        let msConflict = cli.run("wait", "500", "--response", "/api/ping")
+        guard msConflict.status != 0, msConflict.stderr.contains("only one wait condition") else {
+            return "wait ms + --response: \(msConflict.status) \(msConflict.stderr)"
+        }
+        // Substring match for a response arriving after wait starts.
+        _ = js("(setTimeout(() => fetch('/api/ping'), 400), true)")
+        let plain = cli.run("--raw", "wait", "--response", "/api/ping")
+        guard plain.status == 0, plain.stdout.contains("a response matching /api/ping") else {
+            return "wait --response: \(plain.stdout) \(plain.stderr)"
+        }
+        // Glob match + --status skips a 200 and matches the 201.
+        _ = js("(setTimeout(() => fetch('/api/ping'), 200), setTimeout(() => fetch('/api/ping?status=201'), 500), true)")
+        let globStatus = cli.run("--raw", "wait", "--response", "*/api/p*", "--status", "201")
+        guard globStatus.status == 0, globStatus.stdout.contains("a 201 response matching */api/p*") else {
+            return "wait --response glob --status: \(globStatus.stdout) \(globStatus.stderr)"
+        }
+        // An already in-flight request triggered right before wait completes and matches.
+        _ = js("(fetch('/api/slow'), true)")
+        let inflight = cli.run("--raw", "wait", "--response", "/api/slow", "--status", "200")
+        guard inflight.status == 0, inflight.stdout.contains("a 200 response matching /api/slow") else {
+            return "wait --response inflight: \(inflight.stdout) \(inflight.stderr)"
+        }
+        // Already-finished earlier responses do not satisfy a fresh wait; it times out.
+        let timeout = cli.run("wait", "--response", "/api/ping", "--status", "201", "--timeout", "2")
+        return timeout.status != 0 && timeout.stderr.contains("timed out") ? nil : "wait --response timeout: \(timeout.status) \(timeout.stderr)"
+    }())
+    check("input-wait-fn", {
+        _ = js("(window.fnReady = false, setTimeout(() => window.fnReady = true, 400), true)")
+        let expr = cli.run("--raw", "wait", "--fn", "window.fnReady === true")
+        guard expr.status == 0, expr.stdout.hasPrefix("waited"), expr.stdout.contains("expression") else {
+            return "wait --fn expr: \(expr.stdout) \(expr.stderr)"
+        }
+        _ = js("(window.fnCount = 0, setTimeout(() => window.fnCount = 3, 400), true)")
+        let arrow = cli.run("--raw", "wait", "--fn", "() => window.fnCount >= 3")
+        guard arrow.status == 0, arrow.stdout.hasPrefix("waited") else {
+            return "wait --fn arrow: \(arrow.stdout) \(arrow.stderr)"
+        }
+        let syntax = cli.run("wait", "--fn", "(((bad", "--timeout", "5")
+        guard syntax.status != 0, syntax.stderr.contains("SyntaxError") else {
+            return "wait --fn syntax: \(syntax.status) \(syntax.stderr)"
+        }
+        let timeout = cli.run("wait", "--fn", "false", "--timeout", "2")
+        return timeout.status != 0 && timeout.stderr.contains("timed out") ? nil : "wait --fn timeout: \(timeout.status) \(timeout.stderr)"
+    }())
+    check("input-wait-console", {
+        _ = js("(console.log('prior-console-msg'), true)")
+        let stale = cli.run("wait", "--console", "prior-console-msg", "--timeout", "2")
+        guard stale.status != 0, stale.stderr.contains("timed out") else {
+            return "wait --console matched prior message: \(stale.status) \(stale.stdout) \(stale.stderr)"
+        }
+        _ = js("(setTimeout(() => console.warn('delayed-console-ready'), 400), true)")
+        let matched = cli.run("--raw", "wait", "--console", "delayed-console-ready")
+        guard matched.status == 0, matched.stdout.hasPrefix("waited"), matched.stdout.contains("console message containing") else {
+            return "wait --console: \(matched.stdout) \(matched.stderr)"
+        }
+        let timeout = cli.run("wait", "--console", "never-logged", "--timeout", "2")
+        return timeout.status != 0 && timeout.stderr.contains("timed out") ? nil : "wait --console timeout: \(timeout.status) \(timeout.stderr)"
+    }())
     sample("after-wait")
 
     // MARK: Dialogs.
@@ -448,22 +519,35 @@ private func makeInputServer() throws -> TestHTTPServer {
         document.querySelector('#pdst').addEventListener('mouseup', () => { if (pressed) document.querySelector('#pdst').textContent = 'pointer dropped'; pressed = false; });
         </script>
         """
-    let server = try TestHTTPServer(name: "input-pages", delay: { $0.contains("/slow.png") ? 1.0 : 0 }, respondWithHeaders: { line, _ in
-        let (path, query) = requestTarget(line)
-        let id = query["b"] ?? ""
-        switch path {
-        case "/input":
-            return ("200 OK", input, htmlType)
-        case "/slow":
-            return ("200 OK", "<!doctype html><title>slow</title><img src=\"/slow.png\" alt=\"slow\">", htmlType)
-        case "/slow.png":
-            return ("200 OK", "", "image/png")
-        case "/report.csv":
-            return ("200 OK", "a,b\n1,2\n", "text/csv")
-        default:
-            return ("200 OK", "<!doctype html><title>page \(id)</title><p>page \(id)</p>", htmlType)
+    let server = try TestHTTPServer(
+        name: "input-pages",
+        delay: { line in
+            if line.contains("/slow.png") { return 1.0 }
+            if line.contains("/api/slow") { return 0.8 }
+            return 0
+        },
+        respondWithHeaders: { line, _ in
+            let (path, query) = requestTarget(line)
+            let id = query["b"] ?? ""
+            switch path {
+            case "/input":
+                return ("200 OK", input, htmlType)
+            case "/slow":
+                return ("200 OK", "<!doctype html><title>slow</title><img src=\"/slow.png\" alt=\"slow\">", htmlType)
+            case "/slow.png":
+                return ("200 OK", "", "image/png")
+            case "/api/ping":
+                let status = query["status"] == "201" ? "201 Created" : "200 OK"
+                return (status, "{\"ok\":true}", "application/json")
+            case "/api/slow":
+                return ("200 OK", "{\"slow\":true}", "application/json")
+            case "/report.csv":
+                return ("200 OK", "a,b\n1,2\n", "text/csv")
+            default:
+                return ("200 OK", "<!doctype html><title>page \(id)</title><p>page \(id)</p>", htmlType)
+            }
         }
-    })
+    )
     server.extraHeaders = { line in
         line.contains("/report.csv") ? ["Content-Disposition: attachment; filename=\"report.csv\""] : []
     }

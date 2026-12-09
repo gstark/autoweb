@@ -1,15 +1,19 @@
 import AutowebCore
 import Foundation
 
-/// `wait`: a pause, an element (shown, gone or enabled), text, a URL, or a finished load with a quiet network.
+/// `wait`: a pause, an element (shown, gone or enabled), text, a URL, a finished load with a quiet network,
+/// a network response, a JS predicate, or a console message.
 extension Browser {
+    private static let waitConditionOptionKeys = ["gone", "enabled", "text", "url", "load", "response", "status", "fn", "console"]
+
     func wait(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
         let options = request.options
         let seconds = Double(request.timeout.map { max(1, $0 - 1) } ?? Self.defaultLoadSeconds)
         let arg = request.args.first
+        let hasConditionOption = Self.waitConditionOptionKeys.contains { options[$0] != nil }
 
-        if let arg, let ms = Double(arg), options["gone"] == nil, options["enabled"] == nil {
+        if let arg, let ms = Double(arg), !hasConditionOption {
             guard ms >= 0, ms / 1000 <= seconds else {
                 throw Failure("wait \(Self.number(ms)) ms is longer than the timeout; give --timeout \(Int(ms / 1000) + 2) or more")
             }
@@ -17,12 +21,15 @@ extension Browser {
             return await tabReply("waited \(Self.number(ms)) ms", tab: tab, in: workspace)
         }
 
-        let condition = try waitCondition(for: request, tab: tab, in: workspace)
-        let started = ContinuousClock.Instant.now
-        let deadline = started.advanced(by: .seconds(seconds))
+        let condition: PageCondition
+        let started: ContinuousClock.Instant
         var matched: Tab?
         do {
+            condition = try await waitCondition(for: request, tab: tab, in: workspace)
+            started = ContinuousClock.Instant.now
+            let deadline = started.advanced(by: .seconds(seconds))
             while true {
+                if tab.session?.dialog != nil { throw DialogOpened() }
                 do {
                     if let found = try await condition.check() {
                         matched = found
@@ -31,6 +38,7 @@ extension Browser {
                 } catch let error as PageError where error.isTransient {
                     // Mid-navigation context reloads resolve once the new document settles.
                 }
+                if tab.session?.dialog != nil { throw DialogOpened() }
                 if tab.isClosed { throw Failure("tab \(tab.id) closed while waiting for \(condition.what)") }
                 if ContinuousClock.Instant.now > deadline {
                     throw Failure("timed out after \(Self.number(seconds)) s waiting for \(condition.what)")

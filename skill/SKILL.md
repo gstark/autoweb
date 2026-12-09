@@ -80,6 +80,9 @@ autoweb -w t check e5 && autoweb -w t click 'role=button[name="Save"]'
 autoweb -w t wait --text "Saved" && autoweb -w t console list error
 autoweb -w t wait "#spinner" --gone
 autoweb -w t wait --load                                            # loaded + 0.5 s network quiet
+autoweb -w t wait --response "*/api/save" --status 200              # matching response URL (glob or substring)
+autoweb -w t wait --fn "window.ready === true"                      # JS expression or () => ... returning truthy
+autoweb -w t wait --console "Hydration complete"                    # new console message containing text
 ```
 
 ```sh

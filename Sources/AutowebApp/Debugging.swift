@@ -3,9 +3,21 @@ import CoreFoundation
 import Foundation
 
 struct ConsoleEntry {
+    @MainActor private(set) static var nextID = 1
+
+    let id: Int
     let level: String
     let text: String
     let source: String?
+
+    @MainActor
+    init(level: String, text: String, source: String?) {
+        self.id = Self.nextID
+        Self.nextID += 1
+        self.level = level
+        self.text = text
+        self.source = source
+    }
 
     var formatted: String {
         if let source, !source.isEmpty {
@@ -68,6 +80,16 @@ extension TabSession {
         if entry.level == "error" {
             unreadConsoleErrors += 1
         }
+    }
+
+    var nextConsoleID: Int { ConsoleEntry.nextID }
+
+    func hasConsoleMessage(since startID: Int, containing text: String) -> Bool {
+        for entry in consoleMessages.reversed() {
+            if entry.id < startID { return false }
+            if entry.formatted.contains(text) { return true }
+        }
+        return false
     }
 
     private static func normalizeConsoleLevel(_ type: String) -> String {
