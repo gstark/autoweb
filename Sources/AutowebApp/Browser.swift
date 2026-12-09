@@ -23,6 +23,8 @@ final class Browser {
     let passkeys = PasskeyManager(file: Autoweb.root.appendingPathComponent(PasskeyStore.fileName))
     /// The local DevTools endpoint; nil when it could not start.
     var cdpProxy: CDPProxy?
+    /// The person's 1Password picks (the picker, ⌘\\, the ask and login bars). No agent command reaches it.
+    let onePassword = OnePasswordRunner()
     var nextTabID = 1
 
     /// `<root>/workspaces.json`; nil keeps workspaces in memory only (the spike window of the CDP selftests).
@@ -239,7 +241,8 @@ final class Browser {
             if activeCommands[key] == 0 { activeCommands[key] = nil }
         }
         do {
-            return try await run(request)
+            let before = model.workspace(named: key)?.currentTab.map { (tab: $0, url: $0.url) }
+            return await withLoginVerdict(try await run(request), request, before: before)
         } catch is DialogOpened {
             // The command's page call was cut short by a dialog; the reply shows the page and the dialog.
             guard let workspace = model.workspace(named: key), let tab = workspace.currentTab else {
@@ -686,6 +689,7 @@ final class Browser {
             lines.append("- Console: \(n) unread error\(n == 1 ? "" : "s")")
         }
         if let note { lines.append("- Note: \(note)") }
+        lines += Self.loginLines(tab.loginVerdict)
         return Section("Page", lines.joined(separator: "\n"), format: .fields, context: true)
     }
 

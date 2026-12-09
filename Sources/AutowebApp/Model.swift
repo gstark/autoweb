@@ -209,6 +209,10 @@ final class Tab {
     private(set) var askMessage: String?
     /// A site's HTTP login waiting for the person (the login bar).
     private(set) var loginChallenge: LoginChallenge?
+    /// Whether the page asks for a sign-in, from the last probe after a page command; cleared when a load starts.
+    @ObservationIgnored var loginVerdict = LoginVerdict.none
+    /// The main frame's HTTP status from its last finished load; nil before one or after a load starts.
+    @ObservationIgnored var httpStatus: Int?
 
     /// The CEF delegate. AWBrowserView holds its delegate weakly, so the tab keeps it alive.
     @ObservationIgnored private var adapter: TabDelegate?
@@ -333,6 +337,8 @@ final class Tab {
         targetID = nil
         frameRefs = [:]
         snapshots = [:]
+        loginVerdict = .none
+        httpStatus = nil
         pointer = nil
         heldButtons = 0
         heldModifiers = 0
@@ -491,6 +497,8 @@ final class Tab {
         self.canGoForward = canGoForward
         if isLoading {
             sawLoadingStart = true
+            loginVerdict = .none
+            httpStatus = nil
             loadStarted.fire(())
         } else if sawLoadingStart {
             sawLoadingStart = false
@@ -515,8 +523,9 @@ final class Tab {
         self.url = url
         onChange?()
     }
-    fileprivate func didFinishLoadingURL(_ url: String) {
+    fileprivate func didFinishLoadingURL(_ url: String, status: Int) {
         self.url = url
+        httpStatus = status > 0 ? status : nil
         consumePendingStorage(for: url)
         onChange?()
     }
@@ -598,7 +607,7 @@ private final class TabDelegate: NSObject, AWBrowserViewDelegate {
     }
 
     func browserView(_ view: AWBrowserView, didFinishLoadingURL url: String, httpStatusCode statusCode: Int) {
-        _ = onTab { $0.didFinishLoadingURL(url) }
+        _ = onTab { $0.didFinishLoadingURL(url, status: statusCode) }
     }
 
     func browserView(_ view: AWBrowserView, didReceiveDevToolsEvent method: String, paramsJSON: String) {

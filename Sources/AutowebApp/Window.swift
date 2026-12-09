@@ -53,6 +53,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     /// Who had the keyboard before the palette opened.
     var paletteReturn: NSResponder?
     private var keyMonitor: Any?
+    /// The person's 1Password picker while it is open.
+    var onePasswordPanel: OnePasswordPickerPanel?
     private let frameKey: String
 
     static let defaultSize = NSSize(width: 1280, height: 820)

@@ -94,12 +94,12 @@ public enum Output {
         return String(text)
     }
 
-    /// What a `--raw` reply leaves out of stdout, for stderr: page notes, console counts and events.
+    /// What a `--raw` reply leaves out of stdout, for stderr: page notes, sign-in walls, console counts and events.
     public static func rawNotes(_ sections: [Section]) -> [String] {
         sections.filter(\.context).flatMap { section -> [Substring] in
             switch section.key {
             case "events": return section.text.split(separator: "\n")
-            case "page": return section.text.split(separator: "\n").filter { $0.hasPrefix("- Note: ") || $0.hasPrefix("- Console: ") }
+            case "page": return section.text.split(separator: "\n").filter { $0.hasPrefix("- Note: ") || $0.hasPrefix("- Login: ") || $0.hasPrefix("- Console: ") }
             default: return []
             }
         }.map { $0.hasPrefix("- ") ? String($0.dropFirst(2)) : String($0) }

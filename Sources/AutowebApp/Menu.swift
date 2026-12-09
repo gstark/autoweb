@@ -39,6 +39,8 @@ enum MainMenu {
         item(edit, "Find…", #selector(MainWindow.showFind(_:)), "f", main)
         item(edit, "Find Next", #selector(MainWindow.findNext(_:)), "g", main)
         item(edit, "Find Previous", #selector(MainWindow.findPrevious(_:)), "g", main, [.command, .shift])
+        edit.addItem(.separator())
+        item(edit, "Autofill with 1Password…", #selector(MainWindow.autofillWithOnePassword(_:)), "\\", main)
 
         let view = submenu(bar, "View")
         item(view, "Toggle Sidebar", #selector(MainWindow.toggleSidebar(_:)), "s", main)

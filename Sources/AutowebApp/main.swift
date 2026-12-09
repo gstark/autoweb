@@ -116,6 +116,8 @@ let browser = MainActor.assumeIsolated {
             profiles: profiles, extensions: extensions, usageSampler: usageSampler, thumbnails: thumbnails,
             logsFolder: Autoweb.paths.logsFolder)
 }
+// The selftest's way to run a 1Password fill against a stand-in `op`; nil in every build but `.test`.
+let onePasswordTestHook = MainActor.assumeIsolated { isSpike ? nil : OnePasswordTestHook.start(browser: browser) }
 let cdpStateFile = root.appending(path: "cdp.json")
 if cdpPort > 0 {
     do {

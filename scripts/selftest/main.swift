@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 guard CommandLine.arguments.count == 4 else {
-    fputs("usage: selftest <app path> <test page path> <extension dir>  (SUITE=focus|profiles|extensions|playwright|runtime|ui|phase2-ui|phase2-runtime|reading|input|cdp|cdp-proxy|phase3 runs one suite)\n", stderr)
+    fputs("usage: selftest <app path> <test page path> <extension dir>  (SUITE=focus|profiles|extensions|playwright|runtime|ui|phase2-ui|phase2-runtime|reading|input|cdp|cdp-proxy|phase3|login-1p runs one suite)\n", stderr)
     exit(2)
 }
 
@@ -11,8 +11,8 @@ let testPagePath = URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFi
 let extensionPath = URL(fileURLWithPath: CommandLine.arguments[3]).standardizedFileURL.path
 let appID = appBundleID(appPath: appPath)
 let suite = ProcessInfo.processInfo.environment["SUITE"] ?? ""
-guard ["", "focus", "profiles", "extensions", "playwright", "runtime", "ui", "phase2-ui", "phase2-runtime", "reading", "input", "cdp", "cdp-proxy", "phase3"].contains(suite) else {
-    fputs("selftest: SUITE must be focus, profiles, extensions, playwright, runtime, ui, phase2-ui, phase2-runtime, reading, input, cdp, cdp-proxy or phase3, not '\(suite)'\n", stderr)
+guard ["", "focus", "profiles", "extensions", "playwright", "runtime", "ui", "phase2-ui", "phase2-runtime", "reading", "input", "cdp", "cdp-proxy", "phase3", "login-1p"].contains(suite) else {
+    fputs("selftest: SUITE must be focus, profiles, extensions, playwright, runtime, ui, phase2-ui, phase2-runtime, reading, input, cdp, cdp-proxy, phase3 or login-1p, not '\(suite)'\n", stderr)
     exit(2)
 }
 
@@ -65,6 +65,9 @@ if suite == "" || suite == "cdp-proxy" {
 
 if suite == "" || suite == "phase3" {
     runPhase3Suite(appPath: appPath, appID: appID)
+}
+if suite == "" || suite == "login-1p" {
+    runLogin1PasswordSuite(appPath: appPath, appID: appID)
 }
 
 print("SUMMARY: \(passedCount) passed, \(failedCount) failed")

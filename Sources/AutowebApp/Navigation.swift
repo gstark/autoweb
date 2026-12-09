@@ -65,6 +65,7 @@ extension Browser {
         noteRedirect(tab, asked: url, outcome)
         // Chrome ends a load the site answered with 401 as ERR_INVALID_AUTH_CREDENTIALS.
         if case .failed(-338, _)? = outcome {
+            tab.httpStatus = 401
             let why = login.map { "\($0.origin) refused the --basic-auth login for \($0.user) (HTTP 401)" }
                 ?? "\(url) asks for an HTTP login; give one with: autoweb goto '\(url)' --basic-auth USER --secret-cmd CMD"
             return .failure(why, sections: context(tab, in: workspace))

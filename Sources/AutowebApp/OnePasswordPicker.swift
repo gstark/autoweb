@@ -81,6 +81,11 @@ final class OnePasswordPicker {
         selectedID = rows[Fuzzy.step(index, by: by, count: rows.count)].id
     }
 
+    /// The pick could not go into the page; the panel shows why.
+    func fail(_ problem: OnePasswordProblem) {
+        state = .problem(problem)
+    }
+
     /// Return or a click: picks the selected row.
     func commit() {
         guard state == .ready, let row = rows.first(where: { $0.id == selectedID }) else { return }

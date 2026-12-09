@@ -35,6 +35,33 @@ import AutowebCore
     #expect(Output.rawNotes(sections) == ["Note: popup blocked", "Console: 1 error", "dialog dismissed", "download started"])
 }
 
+@Test func loginLinesReachRawNotesAndJSON() throws {
+    let verdict = LoginVerdict(kind: .login, reason: "visible password input")
+    let page = (["- URL: https://a.example/login", "- Title: Sign in"] + [verdict.pageLine, verdict.noteLine].compactMap { $0 })
+        .joined(separator: "\n")
+    let sections = [Section.result("x"), Section("Page", page, format: .fields, context: true)]
+
+    let notes = Output.rawNotes(sections)
+    #expect(notes.count == 2)
+    #expect(notes[0] == "Login: required (visible password input)")
+    #expect(notes[1].hasPrefix("Note: this page appears to require sign-in (visible password input)"))
+    #expect(notes[1].contains("autoweb ask"))
+
+    let object = try JSONSerialization.jsonObject(with: Data(Output.json(sections, ok: true).utf8)) as? [String: Any]
+    let json = object?["page"] as? [String: String]
+    #expect(json?["login"] == "required (visible password input)")
+    #expect(json?["note"]?.contains("autoweb ask") == true)
+    #expect(json?["url"] == "https://a.example/login")
+}
+
+@Test func pageWithoutLoginHasNoLoginKey() throws {
+    let page = ["- URL: https://a.example/", "- Title: A"] + [LoginVerdict.none.pageLine, LoginVerdict.none.noteLine].compactMap { $0 }
+    let sections = [Section.result("x"), Section("Page", page.joined(separator: "\n"), format: .fields, context: true)]
+    #expect(Output.rawNotes(sections).isEmpty)
+    let object = try JSONSerialization.jsonObject(with: Data(Output.json(sections, ok: true).utf8)) as? [String: Any]
+    #expect((object?["page"] as? [String: String])?["login"] == nil)
+}
+
 @Test func jsonUsesSortedKeysWithoutEscapingSlashes() throws {
     let out = Output.json([
         .result("https://a.example/x"),

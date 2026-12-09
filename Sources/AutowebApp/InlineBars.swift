@@ -6,8 +6,8 @@ extension MainWindow {
     /// place and sizes to its SwiftUI content, so with no bar it is empty and zero-sized and takes no clicks. Showing a
     /// bar changes only the model: no window is ordered, made key or activated, and no field takes the keyboard.
     func installInlineBars() {
-        let ask = NSHostingView(rootView: AskBarHost(model: model))
-        let login = NSHostingView(rootView: LoginBarHost(model: model))
+        let ask = NSHostingView(rootView: AskBarHost(model: model) { [weak self] in self?.openOnePassword(for: $0, into: .page) })
+        let login = NSHostingView(rootView: LoginBarHost(model: model) { [weak self] in self?.openOnePassword(for: $0, into: .httpLogin) })
         for bar in [ask, login] as [NSView] {
             bar.translatesAutoresizingMaskIntoConstraints = false
             contentArea.addSubview(bar, positioned: .above, relativeTo: tabContainer)
@@ -28,21 +28,24 @@ extension MainWindow {
 
 private struct AskBarHost: View {
     let model: BrowserModel
+    let onePassword: (Tab) -> Void
 
     var body: some View {
         if let tab = model.displayedTab, let message = tab.askMessage {
-            AskBar(message: message) { tab.completeAsk() }
+            AskBar(message: message, onePassword: { onePassword(tab) }) { tab.completeAsk() }
         }
     }
 }
 
 private struct LoginBarHost: View {
     let model: BrowserModel
+    let onePassword: (Tab) -> Void
 
     var body: some View {
         if let tab = model.displayedTab, let challenge = tab.loginChallenge {
             LoginBar(challenge: challenge,
                      signIn: { tab.submitLogin(username: $0, password: $1) },
+                     onePassword: { onePassword(tab) },
                      cancel: { tab.cancelLogin() })
                 // A new challenge starts with empty fields.
                 .id(ObjectIdentifier(challenge))
@@ -50,15 +53,18 @@ private struct LoginBarHost: View {
     }
 }
 
-/// The agent's question while it waits for the person, with Done to hand control back.
+/// The agent's question while it waits for the person, with 1Password to fill a sign-in and Done to hand control back.
 struct AskBar: View {
     let message: String
+    let onePassword: () -> Void
     let done: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
             Text(message).lineLimit(3).frame(maxWidth: 480, alignment: .leading)
+            Button(action: onePassword) { Label("1Password", systemImage: "key.fill") }
+                .help("Fill a login from 1Password into this page (⌘\\)")
             // No Return shortcut: it would take Enter from a form in the page under the bar.
             Button("Done", action: done)
         }
@@ -73,6 +79,7 @@ struct AskBar: View {
 struct LoginBar: View {
     let challenge: LoginChallenge
     let signIn: (String, String) -> Void
+    let onePassword: () -> Void
     let cancel: () -> Void
     @State private var username = ""
     @State private var password = ""
@@ -88,6 +95,8 @@ struct LoginBar: View {
             }
             TextField("Username", text: $username).frame(width: 130)
             SecureField("Password", text: $password).frame(width: 130).onSubmit(submit)
+            Button(action: onePassword) { Label("1Password", systemImage: "key.fill") }
+                .help("Sign in with a login from 1Password")
             Button("Cancel", action: cancel)
             Button("Sign In", action: submit).disabled(username.isEmpty)
         }
