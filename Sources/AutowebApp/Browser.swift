@@ -85,6 +85,7 @@ final class Browser {
         self.profiles = profiles
         self.logsFolder = logsFolder
         CommandDescriptors.verifyCoverage()
+        thumbnails.onBecameVisible = { [weak self] ids in self?.refreshStaleThumbnails(ids) }
     }
 
     // MARK: Queue
@@ -428,7 +429,7 @@ final class Browser {
         case "ext list":
             return extensionList()
         case "ext load":
-            return try loadExtension(request)
+            return try await loadExtension(request)
         case "ext remove":
             return try removeExtension(args[0])
         default:
@@ -617,7 +618,7 @@ final class Browser {
         try? await passkeys.attach(tab: tab, profileName: workspace.profileName ?? StoredPasskey.ephemeralProfile)
         await applyFakeDevices(workspace, to: session)
         if effectiveConfig(for: workspace).adblock {
-            try? await session.cdp.fetch.setAdFilter(adBlocker.filter)
+            try? await session.cdp.fetch.setAdFilter(await adBlocker.filter())
         }
     }
 
@@ -939,6 +940,8 @@ extension Browser: TabHost {
 
     func tabDidSettle(_ tab: Tab) {
         probeLoginSoon(tab)
+        // The person's own navigation gets a fresh picture too, or a stale mark while the window is hidden.
+        thumbnails.scheduleCapture(for: tab)
     }
 
     func tabDidStartCDP(_ tab: Tab) async {
@@ -1053,7 +1056,7 @@ extension Browser {
 
     fileprivate func extensionList() -> Response {
         let lines = extensions.records.map { record in
-            let profiles = record.profiles == ["*"] ? "every persistent profile" : "profile " + record.profiles.joined(separator: ", ")
+            let profiles = Self.extensionScope(record)
             let state = extensions.isActive(record.id) ? "active" : "inactive until Autoweb restarts"
             return "- \(record.id): \(record.name) \(record.version) (manifest v\(record.manifestVersion)), \(profiles), \(state); "
                 + "source \(record.sourcePath)"
@@ -1061,16 +1064,24 @@ extension Browser {
         return Response(ok: true, sections: [Section("Extensions", lines.isEmpty ? "no extensions are installed" : lines.joined(separator: "\n"), format: .lines)])
     }
 
-    fileprivate func loadExtension(_ request: Request) throws -> Response {
+    /// Chrome loads an unpacked extension into every persistent profile whatever profile `ext load` named, so the reply
+    /// says that first and keeps the requested profile as a note.
+    private static func extensionScope(_ record: ExtensionStore.Record) -> String {
+        record.profiles == ["*"]
+            ? "all persistent profiles"
+            : "all persistent profiles (requested for profile \(record.profiles.joined(separator: ", ")))"
+    }
+
+    fileprivate func loadExtension(_ request: Request) async throws -> Response {
         if let profile = request.profile { try ProfileStore.checkName(profile) }
         // The CLI makes the path absolute; the app's own working directory means nothing to the caller.
         guard request.args[0].hasPrefix("/") else { throw Failure("ext load needs an absolute path, not '\(request.args[0])'") }
-        let record = try extensions.load(request.args[0], profile: request.profile)
+        let record = try await extensions.load(request.args[0], profile: request.profile)
         let fields = [
             "- ID: \(record.id)",
             "- Name: \(record.name)",
             "- Staged: \(record.stagedPath)",
-            "- Profiles: \(record.profiles.joined(separator: ", "))",
+            "- Profiles: \(Self.extensionScope(record))",
             "- Note: \(ExtensionStore.restartNote)",
             "- Note: Chrome loads an unpacked extension into every persistent profile and the global context, never into an ephemeral one",
         ]
@@ -1098,6 +1109,26 @@ extension Browser {
                     isWorking: workspace.isWorking && tab.id == workspace.currentTabID, askMessage: tab.askMessage,
                     isUnloaded: tab.isUnloaded, isMuted: tab.isMuted, lastCommand: tab.lastCommand, lastCommandAt: tab.lastCommandAt,
                     thumbnail: thumbnails[tab.id])
+            }
+        }
+    }
+
+    /// While the Dashboard can be seen: new pictures for the stale tabs among `ids` (every stale tab when nil). A tab
+    /// still loading gets a follow-up chain, since a picture now would show half a page.
+    func refreshStaleThumbnails(_ ids: Set<Int>? = nil) {
+        guard model.dashboardOpen, thumbnails.isVisible else { return }
+        let wanted = ids ?? thumbnails.staleTabIDs
+        let tabs = model.allTabs.filter { wanted.contains($0.id) && $0.isAttached && !$0.isClosed }
+        var settled: [Tab] = []
+        for tab in tabs {
+            if tab.isLoading { thumbnails.scheduleCapture(for: tab) } else { settled.append(tab) }
+        }
+        guard !settled.isEmpty else { return }
+        Task {
+            await withTaskGroup(of: Void.self) { group in
+                for tab in settled {
+                    group.addTask { await self.thumbnails.capture(tab: tab) }
+                }
             }
         }
     }
@@ -1132,6 +1163,7 @@ extension Browser {
         }
         model.settingsShown = false
         model.dashboardOpen = true
+        refreshStaleThumbnails()
         let tiles = dashboardTiles()
         let lines = tiles.map { tile in
             let title = tile.title.isEmpty ? "(untitled)" : tile.title

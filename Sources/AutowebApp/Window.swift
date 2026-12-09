@@ -317,6 +317,7 @@ extension MainWindow {
         closePalette(restore: false)
         model.dashboardOpen.toggle()
         if model.dashboardOpen { model.settingsShown = false }
+        browser?.refreshStaleThumbnails()
     }
 
     // MARK: Settings

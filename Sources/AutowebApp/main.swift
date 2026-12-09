@@ -88,7 +88,7 @@ let testExtensionPath: String? = isTestBundle
     ? ProcessInfo.processInfo.environment["AUTOWEB_TEST_LOAD_EXTENSION"].flatMap { $0.isEmpty ? nil : $0 }
     : nil
 let config = ConfigStore(file: Autoweb.paths.configFile)
-let extensions = ExtensionStore(config: config, folder: root.appending(path: "extensions"))
+let extensions = ExtensionStore(config: config, folder: resolvedRoot.appending(path: "extensions"))
 // Chrome reads the list once, here: ext load and ext remove take effect at the next launch.
 let extensionPaths = extensions.startupPaths() + (testExtensionPath.map { [$0] } ?? [])
 guard AWCEFRuntime.start(

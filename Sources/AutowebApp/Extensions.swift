@@ -1,5 +1,4 @@
 import AutowebCore
-import Darwin
 import Foundation
 
 /// Unpacked Chrome extensions that `ext load` installs. CEF 158 has no API to load an extension at run time: Chrome
@@ -8,132 +7,84 @@ import Foundation
 /// loads, and the reply says so.
 ///
 /// Chrome writes `_metadata/` (indexed rulesets, verified contents) into an unpacked extension's directory, so the
-/// extension loads from a copy in `<root>/extensions/<id>/` and the person's own directory stays as it was.
+/// extension loads from a copy in `<root>/extensions/<id>/` and the person's own directory stays as it was. Copying
+/// and deleting a large extension take long enough to drop frames, so that file work runs off the main actor.
 final class ExtensionStore {
     typealias Record = ConfigStore.ExtensionRecord
 
     static let restartNote = "loaded for future launches (CEF loads unpacked extensions at startup; restart Autoweb to activate)"
 
     private let config: ConfigStore
+    /// With symlinks resolved, so a staged path matches the one CEF reports and the one the config recorded before.
     let folder: URL
     /// The ids this process passed to Chrome at startup.
     private(set) var activeIDs: Set<String> = []
 
     init(config: ConfigStore, folder: URL) {
         self.config = config
-        self.folder = folder
+        self.folder = URL(fileURLWithPath: ExtensionManifest.canonicalPath(folder.path))
     }
 
     var records: [Record] { config.config.extensions }
 
     /// The staged directories to pass to `--load-extension`, and the ids they belong to. A record whose copy is gone
-    /// is left out: Chrome would log an error and load nothing for it.
+    /// is left out: Chrome would log an error and load nothing for it. So is a path with a comma, which Chrome would
+    /// split into two paths that do not exist.
     func startupPaths() -> [String] {
-        let present = records.filter { FileManager.default.fileExists(atPath: "\($0.stagedPath)/manifest.json") }
+        let present = records.filter {
+            !$0.stagedPath.contains(",") && FileManager.default.fileExists(atPath: "\($0.stagedPath)/manifest.json")
+        }
         activeIDs = Set(present.map(\.id))
         return present.map(\.stagedPath)
     }
 
-    /// Copies the extension at `source` into the root and records it. Loading the same source again replaces its copy.
-    func load(_ source: String, profile: String?) throws -> Record {
-        let sourceURL = URL(fileURLWithPath: source).standardizedFileURL.resolvingSymlinksInPath()
-        let manifest = try Self.readManifest(at: sourceURL)
-        let existing = records.first { $0.sourcePath == sourceURL.path }
-        let id = existing?.id ?? uniqueID(for: manifest.name)
-        let staged = folder.appending(path: id)
+    /// Copies the extension at `source` into the root and records it. Loading the same source again replaces its copy;
+    /// when the config cannot be saved, the copy before stays in place.
+    @MainActor
+    func load(_ source: String, profile: String?) async throws -> Record {
+        let sourceURL = URL(fileURLWithPath: ExtensionManifest.canonicalPath(source))
+        let folder = folder
+        let (manifest, temporary) = try await Task.detached(priority: .utility) {
+            try ExtensionStager.stage(source: sourceURL, into: folder)
+        }.value
 
-        try PrivateFile.createDirectory(folder)
-        let temporary = folder.appending(path: ".staging-\(UUID().uuidString)")
-        do {
-            try FileManager.default.copyItem(at: sourceURL, to: temporary)
-            // A copy of a directory Chrome already used carries Chrome's state for another install.
-            try? FileManager.default.removeItem(at: temporary.appending(path: "_metadata"))
-            chmod(temporary.path, 0o700)
-            try? FileManager.default.removeItem(at: staged)
-            try FileManager.default.moveItem(at: temporary, to: staged)
-        } catch {
-            try? FileManager.default.removeItem(at: temporary)
-            throw Failure("could not copy \(sourceURL.path) to \(staged.path): \(error.localizedDescription)")
+        // The records are read only now, after the copy, so a load or remove that ran meanwhile is not undone.
+        let existing = records.first { ExtensionManifest.canonicalPath($0.sourcePath) == sourceURL.path }
+        let id = existing?.id ?? ExtensionManifest.uniqueID(for: manifest.name, takenIDs: Set(records.map(\.id))) {
+            FileManager.default.fileExists(atPath: folder.appending(path: $0).path)
         }
-
+        let staged = folder.appending(path: id)
         let record = Record(
             id: id, name: manifest.name, version: manifest.version, manifestVersion: manifest.manifestVersion,
             sourcePath: sourceURL.path, stagedPath: staged.path, profiles: profile.map { [$0] } ?? ["*"])
         var updated = records.filter { $0.id != id }
         updated.append(record)
-        try config.setExtensions(updated)
+        let backup = try ExtensionStager.commitStaged(temporary: temporary, to: staged, in: folder) {
+            try config.setExtensions(updated)
+        }
+        if let backup {
+            Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: backup) }
+        }
         return record
     }
 
-    /// Forgets the extension and deletes its copy. A running session keeps it until Autoweb restarts.
+    /// Forgets the extension and deletes its copy. A running session keeps it until Autoweb restarts. The copy leaves
+    /// its place before this returns, so a load right after never meets it; the slow delete runs in the background.
     func remove(_ id: String) throws -> Record {
         guard let record = records.first(where: { $0.id == id }) else {
             let known = records.map(\.id)
             throw Failure("no extension \(id) is installed" + (known.isEmpty ? "" : "; installed: \(known.joined(separator: ", "))"))
         }
         try config.setExtensions(records.filter { $0.id != id })
-        // Only a directory this store made: the id came from the config, and the path must sit right under the folder.
+        // Only a directory this store made: the id and path come from a file someone could edit.
+        guard ExtensionManifest.isManagedStagedPath(record.stagedPath, id: record.id, in: folder) else { return record }
         let staged = folder.appending(path: record.id)
-        if URL(fileURLWithPath: record.stagedPath).standardizedFileURL.path == staged.standardizedFileURL.path {
-            try? FileManager.default.removeItem(at: staged)
+        let removing = folder.appending(path: ".removing-\(UUID().uuidString)")
+        if (try? FileManager.default.moveItem(at: staged, to: removing)) != nil {
+            Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: removing) }
         }
         return record
     }
 
     func isActive(_ id: String) -> Bool { activeIDs.contains(id) }
-
-    // MARK: Manifest
-
-    struct Manifest {
-        let name: String
-        let version: String
-        let manifestVersion: Int
-    }
-
-    static func readManifest(at directory: URL) throws -> Manifest {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw Failure("\(directory.path) is not a directory; ext load takes an unpacked extension's folder")
-        }
-        let file = directory.appending(path: "manifest.json")
-        guard let data = FileManager.default.contents(atPath: file.path) else {
-            throw Failure("\(directory.path) has no manifest.json")
-        }
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw Failure("\(file.path) is not a JSON object")
-        }
-        guard let name = object["name"] as? String, !name.trimmingCharacters(in: .whitespaces).isEmpty else {
-            throw Failure("\(file.path) has no name")
-        }
-        guard let manifestVersion = object["manifest_version"] as? Int else {
-            throw Failure("\(file.path) has no manifest_version")
-        }
-        // Chrome 158 no longer loads manifest version 2.
-        guard manifestVersion == 3 else {
-            throw Failure("\(file.path) has manifest_version \(manifestVersion); Autoweb's Chrome loads manifest_version 3 only")
-        }
-        return Manifest(name: name, version: object["version"] as? String ?? "", manifestVersion: manifestVersion)
-    }
-
-    /// "Autoweb Selftest Extension" -> autoweb-selftest-extension, then -2, -3 while taken.
-    private func uniqueID(for name: String) -> String {
-        let slug = Self.slug(name)
-        let taken = Set(records.map(\.id))
-        var id = slug
-        var n = 2
-        while taken.contains(id) || FileManager.default.fileExists(atPath: folder.appending(path: id).path) {
-            id = "\(slug)-\(n)"
-            n += 1
-        }
-        return id
-    }
-
-    static func slug(_ name: String) -> String {
-        let words = name.lowercased().split { character in
-            !(character.isASCII && (character.isLetter || character.isNumber))
-        }
-        var slug = String(words.joined(separator: "-").prefix(48))
-        while slug.hasSuffix("-") { slug.removeLast() }
-        return slug.isEmpty ? "extension" : slug
-    }
 }
