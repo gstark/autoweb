@@ -15,7 +15,7 @@ extension Browser {
             }
             guard let tab = workspace.currentTab else { throw Failure("workspace \(workspace.name) has no current tab") }
             let session = try tab.loadedSession()
-            let path = try request.options["out"] ?? defaultVideoPath()
+            let path = try request.options["out"] ?? Self.managedOutputPath(folder: "videos", prefix: "demo", ext: "mp4")
             // The CLI makes the path absolute; the app's own working directory means nothing to the caller.
             guard path.hasPrefix("/") else { throw Failure("video start needs an absolute path, not '\(path)'") }
             let recorder = VideoRecorder(session: session, outputURL: URL(fileURLWithPath: path))
@@ -40,15 +40,5 @@ extension Browser {
             guard let tab = recording else { return Response(ok: true, sections: [.result("not recording")]) }
             return Response(ok: true, sections: [.result("recording tab \(tab.id) to \(tab.session?.recordingPath ?? "a file")")])
         }
-    }
-
-    /// `<root>/videos/demo-<time>.mp4`, in a 0700 folder.
-    private func defaultVideoPath() throws -> String {
-        let folder = Autoweb.root.appendingPathComponent("videos")
-        try PrivateFile.createDirectory(folder)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return folder.appendingPathComponent("demo-\(formatter.string(from: Date())).mp4").path
     }
 }

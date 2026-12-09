@@ -245,14 +245,8 @@ extension Browser {
         }
     }
 
-    private static func managedOutputPath(folder: String, prefix: String, ext: String) throws -> String {
-        let dir = Autoweb.paths.root.appendingPathComponent(folder)
-        try PrivateFile.createDirectory(dir)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        let stamp = formatter.string(from: Date())
-        return dir.appendingPathComponent("\(prefix)-\(stamp).\(ext)").path
+    static func managedOutputPath(folder: String, prefix: String, ext: String) throws -> String {
+        try ManagedOutput.path(in: Autoweb.paths.root, folder: folder, prefix: prefix, ext: ext)
     }
 
     private static func imageDimensions(_ data: Data) -> (width: Int, height: Int)? {
