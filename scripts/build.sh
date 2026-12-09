@@ -45,7 +45,8 @@ framework="$frameworks/Chromium Embedded Framework.framework"
 /bin/mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Resources" "$frameworks"
 /bin/cp -f Resources/Info.plist "$contents/Info.plist"
 # markdown injects Defuddle into pages on demand; the app finds it through Bundle.main.
-/bin/cp -f Resources/defuddle.js Resources/defuddle-LICENSE "$contents/Resources/"
+# Assets.car holds the layered icon for macOS 26 and later; AppIcon.icns is the icon for macOS 15.
+/bin/cp -f Resources/defuddle.js Resources/defuddle-LICENSE Resources/Assets.car Resources/AppIcon.icns "$contents/Resources/"
 /usr/bin/plutil -replace CFBundleIdentifier -string "$app_id" "$contents/Info.plist"
 # A test copy must never become the macOS handler for autoweb:// links.
 if $test; then /usr/bin/plutil -remove CFBundleURLTypes "$contents/Info.plist" 2>/dev/null || true; fi

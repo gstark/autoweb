@@ -1,0 +1,126 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.33725,0.45098,1.00000,1.00000",
+          "srgb:0.21176,0.13725,0.67059,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.16078,0.17647,0.27059,1.00000",
+          "srgb:0.05490,0.05882,0.10196,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "hat",
+      "layers": [
+        {
+          "name": "hat",
+          "glass": true,
+          "image-name-specializations": [
+            {
+              "value": "hat.svg"
+            },
+            {
+              "appearance": "dark",
+              "value": "hat-dark.svg"
+            },
+            {
+              "appearance": "tinted",
+              "value": "hat-tinted.svg"
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "glasses",
+      "layers": [
+        {
+          "name": "glasses",
+          "glass": true,
+          "image-name-specializations": [
+            {
+              "value": "glasses.svg"
+            },
+            {
+              "appearance": "dark",
+              "value": "glasses-dark.svg"
+            },
+            {
+              "appearance": "tinted",
+              "value": "glasses-tinted.svg"
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "globe",
+      "layers": [
+        {
+          "name": "globe",
+          "image-name": "globe.svg",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.3
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

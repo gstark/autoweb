@@ -14,6 +14,9 @@ release:
 dmg *args:
     scripts/release.sh {{args}}
 
+# Rebuilds Resources/Assets.car and Resources/AppIcon.icns from Resources/AppIcon.icon.
+icon:
+    /usr/bin/swift scripts/make-icon.swift
 
 # Deletes the app builds in build/.
 clean:

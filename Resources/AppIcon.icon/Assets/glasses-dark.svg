@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <path id="lens" d="M268 540 H494 Q506 540 503 552 L488 618 Q478 660 434 660 H338 Q296 660 286 618 L265 552 Q262 540 268 540 Z"/>
+  </defs>
+  <g fill="#5b6494">
+    <use href="#lens"/>
+    <use href="#lens" transform="translate(1024 0) scale(-1 1)"/>
+    <rect x="240" y="524" width="544" height="34" rx="17"/>
+  </g>
+  <g stroke="#ffffff" stroke-width="18" stroke-linecap="round" opacity="0.85">
+    <path d="M318 582 L352 566 M626 582 L660 566"/>
+  </g>
+</svg>
