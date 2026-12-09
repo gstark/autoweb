@@ -60,8 +60,6 @@ class AWApp : public CefApp {
   CefMainArgs mainArgs(*_NSGetArgc(), *_NSGetArgv());
 
   CefSettings settings;
-  // Spike only: the sandbox needs the helpers to link cef_sandbox and run CefScopedSandboxContext first.
-  settings.no_sandbox = true;
   CefString(&settings.root_cache_path) = path.UTF8String;
   CefString(&settings.log_file) = [path stringByAppendingPathComponent:@"cef.log"].UTF8String;
   settings.log_severity = LOGSEVERITY_WARNING;
