@@ -255,6 +255,42 @@ func runRuntimeSuite(_ args: SuiteArgs) {
     }())
     ctx.sample("after-lifecycle")
 
+    // MARK: `autoweb log` lists the workspace's commands, hides secrets, and neither records itself nor opens a workspace.
+    check("activity-log", {
+        let secretFile = "\(ctx.tempBase)/activity-secret"
+        let secret = "act-s3cr3t-value"
+        guard FileManager.default.createFile(atPath: secretFile, contents: Data(secret.utf8)) else { return "cannot write \(secretFile)" }
+        let missing = cli.run("-w", "act", "log")
+        guard missing.status != 0, missing.stderr.contains("workspace act is not open") else {
+            return "log on a closed workspace: \(missing.status) \(missing.stdout) \(missing.stderr)"
+        }
+        guard cli.run("-w", "act", "open", at("/?b=act1&token=tok-in-query")).status == 0 else { return "open failed" }
+        _ = cli.run("-w", "act", "eval", "document.body.innerHTML = '<input id=f>'")
+        let fill = cli.run("-w", "act", "fill", "#f", "--secret-file", secretFile)
+        guard fill.status == 0 else { return "fill: \(fill.stderr)" }
+        let thrown = cli.run("-w", "act", "eval", "() => { throw new Error('leak ' + document.getElementById('f').value) }")
+        guard thrown.status != 0 else { return "the throwing eval succeeded: \(thrown.stdout)" }
+        let log = cli.run("-w", "act", "log")
+        guard log.status == 0 else { return "log: \(log.stderr)" }
+        let lines = log.stdout.split(separator: "\n").filter { $0.hasPrefix("- ") }
+        guard lines.count == 4 else { return "expected 4 entries, got \(lines.count): \(log.stdout)" }
+        guard lines[0].contains(" ok "), lines[0].contains("open http://127.0.0.1:\(origin.port)/?…") else {
+            return "open entry: \(lines[0])"
+        }
+        guard lines[2].contains("fill #f <hidden>") else { return "fill entry: \(lines[2])" }
+        guard lines[3].contains(" error "), lines[3].contains("leak <hidden>") else { return "eval error entry: \(lines[3])" }
+        for leak in [secret, "tok-in-query"] where log.stdout.contains(leak) { return "log shows \(leak): \(log.stdout)" }
+        let last = cli.run("-w", "act", "log", "--max-results", "1", "--clear")
+        let lastLines = last.stdout.split(separator: "\n").filter { $0.hasPrefix("- ") }
+        guard lastLines.count == 2, lastLines[0].contains("3 earlier command(s) omitted"), lastLines[1].contains("eval") else {
+            return "log --max-results 1: \(last.stdout) \(last.stderr)"
+        }
+        let cleared = cli.run("-w", "act", "log")
+        guard cleared.stdout.contains("(no recorded commands)") else { return "log after --clear: \(cleared.stdout)" }
+        _ = cli.run("ws", "close", "act")
+        return nil
+    }())
+
     // MARK: One workspace runs its commands in order; others run alongside.
     check("fifo-and-parallel", {
         let slow = cli.background("-w", "fa", "open", at("/slow?ms=3000&b=fa1"))

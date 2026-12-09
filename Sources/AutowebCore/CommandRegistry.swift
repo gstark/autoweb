@@ -188,6 +188,7 @@ public enum CommandRegistry {
         CommandSpec("show", "show the workspace's window without taking focus"),
         CommandSpec("dashboard", "show every tab as a thumbnail grid, --hide to close it, or -o to save the grid as a PNG",
                     options: [.hide]),
+        CommandSpec("log", "recent commands run in this workspace (with timing and status)", options: [.maxResults, .clear]),
         CommandSpec("close", "close the workspace and its tabs"),
         CommandSpec("quit", "quit Autoweb"),
         CommandSpec("version", "print the CLI's and the running app's versions"),

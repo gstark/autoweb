@@ -108,6 +108,8 @@ autoweb -w t download e8 -o out.csv                                 # clicks and
 ### Debugging, mocking, visuals, and viewport
 
 ```sh
+autoweb -w t log --max-results 10                                   # this workspace's recent commands: time, ok/error, ms, redacted args
+autoweb -w t log --clear                                            # list, then forget them; log never waits on a busy workspace
 autoweb -w t console list error --clear
 autoweb -w t net list --filter api --type fetch
 autoweb -w t net show 3 --res-headers --res-body

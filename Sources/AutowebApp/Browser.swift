@@ -128,6 +128,7 @@ final class Browser {
         }
         if descriptor?.recordDashboardUse == true { noteCommand(request) }
         log(request, response, started: started)
+        recordActivity(request, response, started: started)
         return response
     }
 
@@ -186,6 +187,23 @@ final class Browser {
         let line = CommandLog.line(request, ok: response.ok, error: response.error, at: started,
                                    seconds: Date().timeIntervalSince(started))
         try? POSIXIO.appendPrivateLine(line, to: "commands.log", in: logsFolder)
+    }
+
+    /// Adds the command to its workspace's activity log. It never opens a workspace: a command for one that is not
+    /// open, or one that closed it, leaves no entry.
+    private func recordActivity(_ request: Request, _ response: Response, started: Date) {
+        guard WorkspaceActivityLog.records(request.command), let workspace = model.workspace(named: request.workspace) else { return }
+        workspace.activity.record(request, ok: response.ok, error: response.error, at: started,
+                                  seconds: Date().timeIntervalSince(started), secrets: secrets[request.workspace] ?? [])
+    }
+
+    /// `autoweb log`: the workspace's recent commands, oldest first.
+    private func activityLog(_ request: Request) throws -> Response {
+        let workspace = try existingWorkspace(request)
+        let limit = try Self.maxResults(request, default: 50)
+        let text = WorkspaceActivityEntry.formatLines(workspace.activity.entries, maxResults: limit)
+        if request.options["clear"] != nil { workspace.activity.clear() }
+        return Response(ok: true, sections: [Section("Activity", text, format: .lines)])
     }
 
     // MARK: Command dispatch
@@ -276,6 +294,7 @@ final class Browser {
             return Response(ok: true, sections: [.bare(names.isEmpty ? "no workspaces were open" : "closed \(names.count) workspace(s): \(names.joined(separator: ", "))")])
         case "show": return await show(request)
         case "dashboard": return try await dashboard(request)
+        case "log": return try activityLog(request)
         case "config get", "config set", "config unset", "config list": return try await configCommand(request)
         case "clipboard get", "clipboard set": return try clipboard(request)
         case "adblock status", "adblock update": return try await adblock(request)

@@ -112,7 +112,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | **Interaction** | `click`, `check`, `uncheck`, `hover`, `drag`, `fill`, `select`, `type`, `press`, `scroll`, `highlight`, `mouse`, `key` |
 | **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`), `ask`, `dialog accept\|dismiss\|status` |
 | **Files & state** | `upload`, `download`, `cookie`, `storage list\|get\|set\|delete\|clear` (`--scope local\|session`), `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
-| **Debugging & CDP** | `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
+| **Debugging & CDP** | `log`, `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
 | **Emulation & media** | `viewport get\|resize\|emulate`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |
 | **App & remote** | `ws list\|status\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `mcp`, `serve`, `install`, `update` |
 
@@ -125,6 +125,7 @@ When you interact with the Autoweb window directly:
 | Shortcut | Action |
 | --- | --- |
 | `⌘D` | Toggle live thumbnail Dashboard |
+| `⇧⌘L` | Toggle the activity log of the shown workspace (recent agent commands, duration, ok or error) |
 | `⌘K` | Fuzzy tab & workspace switcher |
 | `⌃⇥` | Recent tabs switcher |
 | `⌘S` | Toggle sidebar |

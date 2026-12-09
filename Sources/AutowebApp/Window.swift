@@ -42,6 +42,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     /// has nothing to show, so it takes no clicks; the palette goes on top of them all while it is open.
     private var findBarHost: NSView!
     private var askBarHost: NSView!
+    private var activityHost: NSView!
     private var modalHost: NSView!
     /// The tab the find bar searched last, so its highlights go even after another tab is shown.
     private weak var findTab: Tab?
@@ -122,6 +123,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         ])
         findBarHost = installFindBar()
         askBarHost = installAskBar()
+        activityHost = installActivityDrawer()
         modalHost = installModal()
 
         let sidebarHost = NSHostingController(rootView: SidebarView(model: model, window: self))
@@ -338,6 +340,20 @@ extension MainWindow {
         return host
     }
 
+    /// Pinned to the bottom right, sized by its SwiftUI content; hidden while closed, so it takes no clicks.
+    fileprivate func installActivityDrawer() -> NSView {
+        let host = NSHostingView(rootView: ActivityDrawerHost(window: self))
+        host.sizingOptions = [.intrinsicContentSize]
+        host.translatesAutoresizingMaskIntoConstraints = false
+        host.isHidden = true
+        contentArea.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor, constant: -12),
+            host.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor, constant: -12),
+        ])
+        return host
+    }
+
     /// The Dashboard or Settings over the whole content area, the title bar's band included, so no strip of the live
     /// page shows above it. The panels inset their own controls below that band, which drags the window.
     fileprivate func installModal() -> NSView {
@@ -364,6 +380,7 @@ extension MainWindow {
             modalHost.isHidden = !model.hasModal
             findBarHost.isHidden = !find.isOpen || model.hasModal
             askBarHost.isHidden = model.hasModal || model.displayedTab?.askMessage == nil
+            activityHost.isHidden = !model.isActivityOpen || model.hasModal
             applyAppearance(model.appearance)
             // An agent's display, a closed tab or `autoweb dashboard` moved the page out from under the bar.
             return find.isOpen && (model.hasModal || model.displayedTabID == nil || findTab?.id != model.displayedTabID)
@@ -415,6 +432,13 @@ extension MainWindow {
             model.modal = .dashboard
         }
         browser?.refreshStaleThumbnails()
+    }
+
+    // MARK: Activity
+
+    /// Shows or hides the activity drawer. The person's toggle only: it never moves or activates the window.
+    @objc func toggleActivity(_ sender: Any?) {
+        model.isActivityOpen.toggle()
     }
 
     // MARK: Settings
@@ -614,6 +638,18 @@ private struct ModalPanel: View {
                 onClose: { model.modal = .none },
                 topInset: 38)
             .environment(\.chromeScale, scale)
+        }
+    }
+}
+
+private struct ActivityDrawerHost: View {
+    let window: MainWindow
+
+    var body: some View {
+        let model = window.model
+        if model.isActivityOpen {
+            ActivityDrawerView(model: model) { model.isActivityOpen = false }
+                .environment(\.chromeScale, CGFloat(model.appearance.chromeScale))
         }
     }
 }

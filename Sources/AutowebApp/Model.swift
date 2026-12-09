@@ -23,6 +23,8 @@ final class BrowserModel {
     var settingsRevision = 0
     /// 0 is a responsive grid, 1...6 a fixed count of columns.
     var dashboardColumns = 0
+    /// The activity drawer over the content area (View → Activity Log, ⇧⌘L). Only the person opens it.
+    var isActivityOpen = false
     var appearance = SettingsAppearance()
     /// Why `workspaces.json` could not be read at launch; the sidebar shows it, and nothing is saved this run.
     var workspacesProblem: String?
@@ -106,6 +108,8 @@ final class Workspace {
     var currentTabID: Int?
     /// An agent command runs on this workspace now; the sidebar shows a green dot.
     var isWorking = false
+    /// The agent's recent commands, redacted, for `autoweb log` and the activity drawer.
+    var activity = WorkspaceActivityLog()
 
     /// When an agent command last sent input to a page. Input can open a popup just after the command returns.
     @ObservationIgnored var lastAgentInputAt = Date.distantPast

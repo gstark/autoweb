@@ -22,7 +22,9 @@ struct SidebarView: View {
                     .padding(.horizontal, 10).padding(.bottom, 8)
             }
             tabList
-            UsageFooter(usage: window.usage, model: model) { window.toggleDashboard(nil) }
+            UsageFooter(usage: window.usage, model: model, toggleActivity: { window.toggleActivity(nil) }) {
+                window.toggleDashboard(nil)
+            }
         }
         .environment(\.chromeScale, scale)
         .ignoresSafeArea(.container, edges: .top)
@@ -72,10 +74,11 @@ struct SidebarView: View {
     }
 }
 
-/// Autoweb's CPU and memory, with the breakdown per process group on hover, and the Dashboard's button.
+/// Autoweb's CPU and memory, with the breakdown per process group on hover, and the activity and Dashboard buttons.
 private struct UsageFooter: View {
     let usage: UsageSampler
     let model: BrowserModel
+    let toggleActivity: () -> Void
     let toggleDashboard: () -> Void
     @Environment(\.chromeScale) private var scale
 
@@ -86,6 +89,11 @@ private struct UsageFooter: View {
                 .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
                 .help(usage.tooltip ?? "CPU and memory of Autoweb and its helper processes")
             Spacer(minLength: 0)
+            Button(action: toggleActivity) {
+                Image(systemName: "list.bullet.rectangle").symbolVariant(model.isActivityOpen ? .fill : .none)
+            }
+            .buttonStyle(.borderless)
+            .help("Activity Log (⇧⌘L)")
             Button(action: toggleDashboard) {
                 Image(systemName: "square.grid.2x2").symbolVariant(model.isDashboardOpen ? .fill : .none)
             }

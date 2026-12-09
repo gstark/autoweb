@@ -175,6 +175,8 @@ enum CommandDescriptors {
         "version": immediate,
         "help": immediate,
         "dashboard": immediate,
+        // Reads the workspace's activity log; it never waits behind a running command or wakes a tab.
+        "log": immediate,
         "close": immediate,
         "quit": immediate,
         "ws list": immediate,

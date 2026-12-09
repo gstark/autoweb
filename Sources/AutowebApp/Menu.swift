@@ -45,6 +45,7 @@ enum MainMenu {
         let view = submenu(bar, "View")
         item(view, "Toggle Sidebar", #selector(MainWindow.toggleSidebar(_:)), "s", main)
         item(view, "Dashboard", #selector(MainWindow.toggleDashboard(_:)), "d", main)
+        item(view, "Activity Log", #selector(MainWindow.toggleActivity(_:)), "l", main, [.command, .shift])
         view.addItem(.separator())
         item(view, "Zoom In", #selector(MainWindow.zoomIn(_:)), "+", main)
         // ⌘= is ⌘+ without Shift on most layouts.
