@@ -11,8 +11,11 @@
 @end
 
 @interface AWBrowserView ()
-// AWClient calls these on the UI thread when the browser whose view is a subview of this one is created, and when
-// that browser starts to close.
+// AWClient calls these on the UI thread during the browser's lifecycle and state updates.
 - (void)attachBrowser:(CefRefPtr<CefBrowser>)browser;
 - (void)detachBrowser;
+- (void)handleWillClose;
+- (void)updateTitle:(NSString *)title;
+- (void)updateURL:(NSString *)url;
+- (void)updateLoadingState:(BOOL)isLoading canGoBack:(BOOL)canGoBack canGoForward:(BOOL)canGoForward;
 @end

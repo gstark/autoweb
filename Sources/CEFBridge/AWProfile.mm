@@ -60,9 +60,14 @@ class ProfileHandler : public CefRequestContextHandler {
 ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
   NSURLComponents* url = [NSURLComponents componentsWithString:server];
   NSString* scheme = url.scheme.lowercaseString;
+  // Chrome's socks5:// already resolves hostnames through the proxy, so normalize socks5h:// to socks5://.
+  if ([scheme isEqualToString:@"socks5h"]) {
+    scheme = @"socks5";
+  }
   NSSet* schemes = [NSSet setWithArray:@[ @"http", @"https", @"socks4", @"socks5" ]];
   if (!url || ![schemes containsObject:scheme ?: @""] || url.host.length == 0 || !url.port) {
-    *error = @"the proxy must look like http://host:port, https://host:port, socks4://host:port or socks5://host:port";
+    *error = @"the proxy must look like http://host:port, https://host:port, socks4://host:port, socks5://host:port "
+             @"or socks5h://host:port";
     return std::nullopt;
   }
   if (url.user || url.password || !(url.path.length == 0 || [url.path isEqualToString:@"/"]) || url.query ||
@@ -79,14 +84,17 @@ ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
 @implementation AWProfile {
   CefRefPtr<CefRequestContext> _context;
   CefRefPtr<ProfileHandler> _handler;
+  NSString* _cachePath;
+  NSString* _currentProxyServer;
 }
 
 - (instancetype)initWithCachePath:(NSString*)cachePath {
   self = [super init];
   if (self) {
+    _cachePath = [cachePath copy];
     CefRequestContextSettings settings;
-    if (cachePath) {
-      CefString(&settings.cache_path) = cachePath.UTF8String;
+    if (_cachePath) {
+      CefString(&settings.cache_path) = _cachePath.UTF8String;
     }
     _handler = new ProfileHandler();
     _context = CefRequestContext::CreateContext(settings, _handler);
@@ -100,6 +108,18 @@ ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
 
 + (instancetype)ephemeralProfile {
   return [[self alloc] initWithCachePath:nil];
+}
+
+- (BOOL)isPersistent {
+  return _cachePath != nil;
+}
+
+- (NSString*)cachePath {
+  return _cachePath;
+}
+
+- (NSString*)currentProxyServer {
+  return _currentProxyServer;
 }
 
 - (CefRefPtr<CefRequestContext>)context {
@@ -119,6 +139,7 @@ ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
   if (!_handler->initialized) {
     std::fprintf(stderr, "autoweb: proxy waits for the request context to initialize\n");
     _handler->pending = normalized;
+    _currentProxyServer = normalized ? @(normalized->c_str()) : nil;
     return YES;
   }
   std::string applyError;
@@ -126,6 +147,7 @@ ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
     if (error) *error = @(applyError.c_str());
     return NO;
   }
+  _currentProxyServer = normalized ? @(normalized->c_str()) : nil;
   return YES;
 }
 
