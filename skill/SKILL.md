@@ -160,7 +160,7 @@ autoweb -w t state save state.json && autoweb -w other state load state.json
 autoweb -w t cdp url                                                # focus-safe proxy URL for chromium.connectOverCDP(url)
 autoweb -w t cdp targets                                            # target IDs for this workspace
 autoweb -w t cdp call Runtime.evaluate '{"expression":"1+1"}'
-autoweb ext load ./my-mv3-extension                                 # staged in <root>/extensions/; loads into every persistent profile on next launch (ephemeral profiles stay extension-free)
+autoweb ext load ./my-mv3-extension                                 # directory, .zip, or .crx; staged in <root>/extensions/ and loaded into every persistent profile on next launch (ephemeral profiles stay extension-free)
 autoweb ext list && autoweb ext remove <id>
 ```
 

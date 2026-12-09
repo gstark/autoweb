@@ -232,7 +232,7 @@ public enum CommandRegistry {
         CommandSpec("cdp targets", "the DevTools targets of the workspace's tabs (every workspace's when it is not open)"),
         CommandSpec("cdp call", "<method> [params-json]", "send one DevTools method to the current tab and print its result", args: 1...2),
         CommandSpec("ext list", "the installed unpacked extensions"),
-        CommandSpec("ext load", "<path>", "install an unpacked extension; Chrome loads it into every persistent profile from the next launch", args: 1...1),
+        CommandSpec("ext load", "<path>", "install an extension from a directory, .zip, or .crx; Chrome loads it into every persistent profile from the next launch", args: 1...1),
         CommandSpec("ext remove", "<id>", "uninstall an extension; gone after a restart", args: 1...1),
         CommandSpec("net list", "the tab's network requests", options: [.filter, .type, .clear, .maxResults]),
         CommandSpec("net show", "<id>", "one request with headers and body (alias: net get)", args: 1...1,

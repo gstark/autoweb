@@ -7,7 +7,7 @@ A real Chromium browser for coding agents on macOS.
 `autoweb` is the Chromium sibling of [agweb](https://github.com/paul-nameless/agweb) (which runs on WebKit). Building on Chromium Embedded Framework (CEF) adds what WebKit cannot:
 
 - **Chrome DevTools Protocol (CDP)** — attach Playwright (`connectOverCDP`) or any CDP client through a focus-safe proxy.
-- **MV3 Chrome extensions** — load unpacked Chrome extensions into persistent profiles.
+- **MV3 Chrome extensions** — load Chrome extensions (unpacked directories, `.zip`, or `.crx`) into persistent profiles.
 - **Full Chromium compatibility** — sites, WebAuthn passkeys, mobile emulation, and web APIs that expect Chrome.
 
 ![Autoweb Dashboard showing four parallel agent workspaces](docs/screenshots/dashboard.png)
@@ -67,7 +67,7 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 
 ### Chrome DevTools Protocol & MV3 extensions
 - `autoweb -w task cdp url` returns a loopback URL for Playwright's `chromium.connectOverCDP(url)`. Playwright coexists with `autoweb` CLI commands, cannot raise the window, and `browser.close()` cleanly disconnects without killing the app.
-- `autoweb ext load ./my-extension` stages unpacked Manifest V3 extensions for persistent profiles.
+- `autoweb ext load ./my-extension` stages Manifest V3 extensions from an unpacked directory, `.zip`, or `.crx` archive for persistent profiles.
 
 ### Debugging, mocking, media, and recording
 - **Inspect & mock**: `console list`, `net list`, `net show`, `net export` (HAR 1.2), and glob-based `net mock` for stubbing API responses.

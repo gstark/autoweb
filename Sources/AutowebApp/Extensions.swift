@@ -1,14 +1,15 @@
 import AutowebCore
 import Foundation
 
-/// Unpacked Chrome extensions that `ext load` installs. CEF 158 has no API to load an extension at run time: Chrome
-/// reads `--load-extension` once, at startup, and loads each listed directory into every persistent profile (the
-/// global context included, ephemeral profiles never). So `ext load` and `ext remove` change what the next launch
-/// loads, and the reply says so.
+/// Chrome extensions that `ext load` installs from unpacked directories, `.zip`, or `.crx` archives. CEF 158 has no
+/// API to load an extension at run time: Chrome reads `--load-extension` once, at startup, and loads each listed
+/// directory into every persistent profile (the global context included, ephemeral profiles never). So `ext load` and
+/// `ext remove` change what the next launch loads, and the reply says so.
 ///
 /// Chrome writes `_metadata/` (indexed rulesets, verified contents) into an unpacked extension's directory, so the
-/// extension loads from a copy in `<root>/extensions/<id>/` and the person's own directory stays as it was. Copying
-/// and deleting a large extension take long enough to drop frames, so that file work runs off the main actor.
+/// extension loads from a staged directory in `<root>/extensions/<id>/` and the source stays as it was. Copying,
+/// extracting, and deleting a large extension take long enough to drop frames, so that file work runs off the main
+/// actor.
 @MainActor
 final class ExtensionStore {
     typealias Record = ConfigStore.ExtensionRecord
@@ -50,8 +51,9 @@ final class ExtensionStore {
         return present.map(\.stagedPath)
     }
 
-    /// Copies the extension at `source` into the root and records it. Loading the same source again replaces its copy;
-    /// when the config cannot be saved, the copy before stays in place.
+    /// Stages the extension at `source` (an unpacked directory, `.zip`, or `.crx` archive) into the root and records
+    /// it. Loading the same source again replaces its staged copy; when the config cannot be saved, the copy before
+    /// stays in place.
     func load(_ source: String, profile: String?) async throws -> Record {
         let sourceURL = URL(fileURLWithPath: ExtensionManifest.canonicalPath(source))
         let folder = folder

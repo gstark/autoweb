@@ -229,5 +229,85 @@ func runExtensionSuite(_ args: SuiteArgs) {
     clients.forEach { $0.close() }
     clients.removeAll()
     check("graceful-quit", app.quit())
+
+    runExtensionArchiveChecks(ctx: ctx, args: args)
+
     ctx.finish()
+}
+
+/// Packs the selftest extension into a folder-wrapped `.zip` and a synthetic CRX3 `.crx`, then verifies `ext load`,
+/// `ext list`, and `ext remove` through the CLI against an isolated Autoweb instance.
+private func runExtensionArchiveChecks(ctx: SelftestContext, args: SuiteArgs) {
+    let zipPath = "\(ctx.tempBase)/selftest-ext.zip"
+    let crxPath = "\(ctx.tempBase)/selftest-ext.crx"
+
+    let pack = runProcess("/usr/bin/ditto", ["-c", "-k", "--norsrc", "--keepParent", args.extensionPath, zipPath])
+    guard pack.status == 0 else {
+        fail("ext-archive-pack", "ditto exited \(pack.status): \(pack.stderr)")
+        return
+    }
+    do {
+        let zipData = try Data(contentsOf: URL(fileURLWithPath: zipPath))
+        var crxData = Data("Cr24".utf8)
+        var version = UInt32(3).littleEndian
+        var headerLen = UInt32(16).littleEndian
+        withUnsafeBytes(of: &version) { crxData.append(contentsOf: $0) }
+        withUnsafeBytes(of: &headerLen) { crxData.append(contentsOf: $0) }
+        crxData.append(Data(repeating: 0xAB, count: 16))
+        crxData.append(zipData)
+        try crxData.write(to: URL(fileURLWithPath: crxPath))
+    } catch {
+        fail("ext-archive-pack", "could not create synthetic CRX3: \(error)")
+        return
+    }
+
+    let cliRoot = "\(ctx.tempBase)/archive-root"
+    guard ctx.launchProductApp(root: cliRoot, logPath: "\(ctx.tempBase)/archive-stderr.log", checkName: "ext-archive-launch") != nil else {
+        return
+    }
+    let cli = ctx.cli(root: cliRoot)
+    let extensionID = "autoweb-selftest-extension"
+    let staged = "\(cliRoot)/extensions/\(extensionID)"
+
+    func verifyArchiveRoundTrip(label: String, archivePath: String, expectedFileName: String) {
+        let load = cli.run("-p", "work", "ext", "load", archivePath)
+        check("ext-load-\(label)", {
+            guard load.status == 0 else { return "ext load exited \(load.status): \(load.stderr)" }
+            guard load.stdout.contains(extensionID), load.stdout.contains("restart Autoweb to activate") else {
+                return "ext load printed \(load.stdout)"
+            }
+            guard FileManager.default.fileExists(atPath: "\(staged)/manifest.json"),
+                  FileManager.default.fileExists(atPath: "\(staged)/content.js") else {
+                return "staged copy missing expected files at \(staged)"
+            }
+            if fileMode(staged) != 0o700 {
+                return "\(staged) has mode \(octal(fileMode(staged))), not 700"
+            }
+            return nil
+        }())
+
+        let list = cli.run("ext", "list")
+        check("ext-list-\(label)", list.status == 0
+            && list.stdout.contains("- \(extensionID): Autoweb Selftest Extension 1.0")
+            && list.stdout.contains(expectedFileName)
+            ? nil : "ext list printed \(list.stdout) \(list.stderr)")
+
+        let remove = cli.run("ext", "remove", extensionID)
+        check("ext-remove-\(label)", {
+            guard remove.status == 0, remove.stdout.contains("removed extension \(extensionID)") else {
+                return "ext remove printed \(remove.stdout) \(remove.stderr)"
+            }
+            guard !FileManager.default.fileExists(atPath: staged) else { return "\(staged) is still there" }
+            let afterList = cli.run("ext", "list")
+            guard afterList.status == 0, afterList.stdout.contains("no extensions are installed") else {
+                return "ext list after remove printed \(afterList.stdout) \(afterList.stderr)"
+            }
+            return nil
+        }())
+    }
+
+    verifyArchiveRoundTrip(label: "zip", archivePath: zipPath, expectedFileName: "selftest-ext.zip")
+    verifyArchiveRoundTrip(label: "crx", archivePath: crxPath, expectedFileName: "selftest-ext.crx")
+    ctx.sample("after-ext-archives")
+    check("ext-archive-quit", ctx.quitAndWait(cli: cli))
 }
