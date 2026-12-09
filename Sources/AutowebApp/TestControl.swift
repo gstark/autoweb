@@ -9,6 +9,7 @@ import CEFBridge
 //   open <id> <persistent:name|ephemeral:name> <url>   adds an inactive browser to the window
 //   show <id>                                          makes that browser the visible one (main is an id)
 //   proxy <persistent:name|ephemeral:name> <server|direct>
+//   cdp <id> <method> [<json params>]                  runs a DevTools method through CEF's in-process agent
 // Each command writes one stderr line: "autoweb: control <line> ok" or "autoweb: control <line> error=<message>".
 final class TestControl: NSObject {
     private let window: NSWindow
@@ -46,6 +47,11 @@ final class TestControl: NSObject {
     }
 
     private func run(_ line: String) throws {
+        let head = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true).map(String.init)
+        if head.first == "cdp", head.count == 3 || head.count == 4 {
+            try cdp(id: head[1], method: head[2], paramsJSON: head.count == 4 ? head[3] : nil)
+            return
+        }
         let words = line.split(separator: " ").map(String.init)
         switch (words.first, words.count) {
         case ("open", 4):
@@ -59,7 +65,8 @@ final class TestControl: NSObject {
                 throw AutowebError((message as String?) ?? "the proxy was refused")
             }
         default:
-            throw AutowebError("unknown command; use open <id> <profile> <url>, show <id>, or proxy <profile> <server|direct>")
+            throw AutowebError(
+                "unknown command; use open <id> <profile> <url>, show <id>, proxy <profile> <server|direct>, or cdp <id> <method> [<json>]")
         }
     }
 
@@ -87,5 +94,18 @@ final class TestControl: NSObject {
             view.isActive = false
         }
         shown.isActive = true
+    }
+
+    private func cdp(id: String, method: String, paramsJSON: String?) throws {
+        guard let view = views[id] else {
+            throw AutowebError("no browser \(id)")
+        }
+        view.executeDevToolsMethod(method, paramsJSON: paramsJSON) { ok, resultJSON in
+            let compact = resultJSON
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+            FileHandle.standardError.write(
+                Data("autoweb: cdp-result browser=\(id) method=\(method) ok=\(ok ? "true" : "false") result=\(compact)\n".utf8))
+        }
     }
 }

@@ -55,6 +55,12 @@ NS_ASSUME_NONNULL_BEGIN
 // It never changes the key window, the first responder or the active app.
 @property(nonatomic, getter=isActive) BOOL active;
 
+// Sends one DevTools protocol method through CEF's in-process DevTools agent without opening a remote port.
+// completion runs on the UI thread with ok and the compact UTF-8 JSON result (or error object).
+- (void)executeDevToolsMethod:(NSString *)method
+                   paramsJSON:(nullable NSString *)json
+                   completion:(void (^)(BOOL ok, NSString *resultJSON))completion;
+
 @end
 
 NS_ASSUME_NONNULL_END

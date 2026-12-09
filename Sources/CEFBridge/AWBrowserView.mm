@@ -1,14 +1,76 @@
 #import "AWBridgePrivate.h"
 
 #include <cstdio>
+#include <unordered_map>
+
+#include "include/cef_devtools_message_observer.h"
+#include "include/cef_parser.h"
+#include "include/cef_registration.h"
 
 #include "AWClient.h"
+
+namespace {
+
+using DevToolsCompletion = void (^)(BOOL ok, NSString* resultJSON);
+
+class AWDevToolsObserver : public CefDevToolsMessageObserver {
+ public:
+  void AddPending(int message_id, DevToolsCompletion completion) {
+    pending_[message_id] = [completion copy];
+  }
+
+  void FailAll(NSString* error_json) {
+    auto callbacks = std::move(pending_);
+    pending_.clear();
+    for (auto& [_, cb] : callbacks) {
+      if (cb) {
+        cb(NO, error_json);
+      }
+    }
+  }
+
+  void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser,
+                              int message_id,
+                              bool success,
+                              const void* result,
+                              size_t result_size) override {
+    auto it = pending_.find(message_id);
+    if (it == pending_.end()) {
+      return;
+    }
+    DevToolsCompletion completion = it->second;
+    pending_.erase(it);
+    NSString* json = @"{}";
+    if (result && result_size > 0) {
+      NSString* parsed = [[NSString alloc] initWithBytes:result length:result_size encoding:NSUTF8StringEncoding];
+      if (parsed) {
+        json = parsed;
+      }
+    }
+    if (completion) {
+      completion(success ? YES : NO, json);
+    }
+  }
+
+  void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {
+    FailAll(@"{\"error\":\"devtools agent detached\"}");
+  }
+
+ private:
+  std::unordered_map<int, DevToolsCompletion> pending_;
+
+  IMPLEMENT_REFCOUNTING(AWDevToolsObserver);
+};
+
+}  // namespace
 
 // Page visibility for a windowed Alloy browser follows its NSView: Chromium's view reports hidden or visible when
 // it or an ancestor is hidden or unhidden. CefBrowserHost::WasHidden does nothing here (it is for windowless
 // browsers only), so this class hides and unhides views instead.
 @implementation AWBrowserView {
   CefRefPtr<CefBrowser> _browser;
+  CefRefPtr<AWDevToolsObserver> _devToolsObserver;
+  CefRefPtr<CefRegistration> _devToolsRegistration;
   BOOL _active;
 }
 
@@ -58,7 +120,44 @@
 }
 
 - (void)detachBrowser {
+  if (_devToolsObserver) {
+    _devToolsObserver->FailAll(@"{\"error\":\"browser detached\"}");
+  }
+  _devToolsRegistration = nullptr;
+  _devToolsObserver = nullptr;
   _browser = nullptr;
+}
+
+- (void)executeDevToolsMethod:(NSString*)method
+                   paramsJSON:(nullable NSString*)json
+                   completion:(void (^)(BOOL ok, NSString* resultJSON))completion {
+  if (!_browser) {
+    completion(NO, @"{\"error\":\"browser not attached\"}");
+    return;
+  }
+
+  CefRefPtr<CefDictionaryValue> params;
+  if (json && json.length > 0) {
+    CefString parseError;
+    CefRefPtr<CefValue> parsed = CefParseJSONAndReturnError(json.UTF8String, JSON_PARSER_RFC, parseError);
+    if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) {
+      completion(NO, @"{\"error\":\"params must be a JSON object\"}");
+      return;
+    }
+    params = parsed->GetDictionary();
+  }
+
+  if (!_devToolsObserver) {
+    _devToolsObserver = new AWDevToolsObserver();
+    _devToolsRegistration = _browser->GetHost()->AddDevToolsMessageObserver(_devToolsObserver);
+  }
+
+  int messageID = _browser->GetHost()->ExecuteDevToolsMethod(0, method.UTF8String, params);
+  if (messageID == 0) {
+    completion(NO, @"{\"error\":\"ExecuteDevToolsMethod failed\"}");
+    return;
+  }
+  _devToolsObserver->AddPending(messageID, completion);
 }
 
 @end

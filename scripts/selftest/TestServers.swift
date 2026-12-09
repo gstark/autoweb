@@ -156,11 +156,14 @@ func portAcceptsConnections(_ port: Int) -> Bool {
 
 let htmlType = "text/html; charset=utf-8"
 
-// Serves a small page for every GET, plus the extension test page. Cookie and storage checks run on this origin;
-// Chrome sends loopback requests direct even when a proxy is set, so it also works for the proxied profile.
+// Serves a small page for every GET, plus the extension test page and optionally testpage.html. Cookie and storage
+// checks run on this origin; Chrome sends loopback requests direct even when a proxy is set, so it also works for
+// the proxied profile.
 //   /ext?b=<id>                  loads /autoweb-blocked.js?b=<id>, which the test extension's rule must block
 //   /autoweb-blocked.js?b=<id>   sets window.blockedScriptRan and is recorded as "blocked-js <id>"
-func makeOriginServer() throws -> TestHTTPServer {
+//   /testpage?b=<id>             serves testpage.html when testPagePath was given
+func makeOriginServer(testPagePath: String? = nil) throws -> TestHTTPServer {
+    let testPageHTML = try testPagePath.map { try String(contentsOfFile: $0, encoding: .utf8) }
     var server: TestHTTPServer?
     server = try TestHTTPServer(name: "origin") { requestLine in
         let parts = requestLine.split(separator: " ")
@@ -175,6 +178,11 @@ func makeOriginServer() throws -> TestHTTPServer {
         case "/autoweb-blocked.js":
             server?.record("blocked-js \(id)")
             return ("200 OK", "window.blockedScriptRan = true;", "text/javascript; charset=utf-8")
+        case "/testpage":
+            if let testPageHTML {
+                return ("200 OK", testPageHTML, htmlType)
+            }
+            return ("404 Not Found", "no testpage configured", htmlType)
         default:
             return ("200 OK", "<!doctype html><title>origin</title><p>origin</p>", htmlType)
         }
