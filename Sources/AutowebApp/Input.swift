@@ -68,7 +68,7 @@ extension Browser {
                 return "\(want ? "checked" : "unchecked") \(args[0])"
             }
         case "hover":
-            return try await act(request, tab, in: workspace) {
+            return try await act(request, tab, in: workspace, diff: false) {
                 let located = try await actionable(tab, args[0], request, enabled: false)
                 let point = try await aim(tab, located, request)
                 try await movePointer(tab, to: point, size: located.clickRect.size, instant: instant)
@@ -97,12 +97,12 @@ extension Browser {
                 return "pressed \(args[0])"
             }
         case "key down", "key up":
-            return try await act(request, tab, in: workspace) {
+            return try await act(request, tab, in: workspace, diff: false) {
                 try await key(tab, args[0], down: request.command == "key down")
                 return "\(request.command == "key down" ? "holding" : "released") \(args[0])"
             }
         case "scroll":
-            return try await act(request, tab, in: workspace) {
+            return try await act(request, tab, in: workspace, diff: false) {
                 if args.count == 2 {
                     guard let dx = Double(args[0]), let dy = Double(args[1]) else { throw Failure("usage: autoweb scroll <target> | <dx> <dy>") }
                     try await wheel(tab, dx: dx, dy: dy, instant: instant)
@@ -115,25 +115,26 @@ extension Browser {
         case "highlight":
             let located = try await present(tab, args[0], request)
             _ = try await pageScript(tab, PageScripts.highlightBody, ["target": located.ref], in: located.frame)
-            return Response(ok: true, sections: [.result("highlighted \(args[0]) for 2 s")] + (await context(tab, in: workspace)))
+            return await tabReply("highlighted \(args[0]) for 2 s", tab: tab, in: workspace)
         case "mouse move", "mouse click":
             let point = try Self.point(args)
-            return try await act(request, tab, in: workspace) {
+            let isClick = request.command == "mouse click"
+            return try await act(request, tab, in: workspace, diff: isClick) {
                 try await movePointer(tab, to: point, size: CGSize(width: 20, height: 20), instant: instant)
-                guard request.command == "mouse click" else { return "the pointer is at \(Self.number(point.x)), \(Self.number(point.y))" }
+                guard isClick else { return "the pointer is at \(Self.number(point.x)), \(Self.number(point.y))" }
                 try await pressButton(tab, at: point, button: "left", instant: instant)
                 return "clicked at \(Self.number(point.x)), \(Self.number(point.y))"
             }
         case "mouse down", "mouse up":
             let button = args.first?.lowercased() ?? "left"
             guard Self.buttonBits[button] != nil else { throw Failure("button is left, right or middle, not \(button)") }
-            return try await act(request, tab, in: workspace) {
+            return try await act(request, tab, in: workspace, diff: false) {
                 try await mouseButton(tab, button, down: request.command == "mouse down", at: session.pointer ?? .zero, clickCount: 1)
                 return "\(request.command == "mouse down" ? "holding" : "released") the \(button) button"
             }
         case "mouse wheel":
             let delta = try Self.point(args)
-            return try await act(request, tab, in: workspace) {
+            return try await act(request, tab, in: workspace, diff: false) {
                 try await wheel(tab, dx: delta.x, dy: delta.y, instant: instant)
                 return "scrolled the wheel by \(Self.number(delta.x)), \(Self.number(delta.y))"
             }
@@ -144,10 +145,12 @@ extension Browser {
 
     // MARK: Settling
 
-    /// Runs an action, then reports what it changed: a load it started, and the snapshot lines that differ.
-    func act(_ request: Request, _ tab: Tab, in workspace: Workspace, _ action: () async throws -> String) async throws -> Response {
+    /// Runs an action, then reports what it changed: a load it started, and (when `diff` is true) the snapshot lines
+    /// that differ. Low-level pointer/key commands skip the two cross-origin snapshot passes and settle sleep.
+    func act(_ request: Request, _ tab: Tab, in workspace: Workspace, diff: Bool = true,
+             _ action: () async throws -> String) async throws -> Response {
         let session = try tab.loadedSession()
-        let before = try? await snapshotTree(tab, target: nil, limit: PageScripts.maxSnapshotLines)
+        let before = diff ? (try? await snapshotTree(tab, target: nil, limit: PageScripts.maxSnapshotLines)) : nil
         tab.beginLoadWait()
         let result: String
         do {
@@ -163,13 +166,15 @@ extension Browser {
         let outcome = await tab.waitForNavigation(startWithin: .milliseconds(instant ? 150 : 300), timeout: .seconds(loadSeconds(request)))
         var answer = [Section.result(result)]
         if outcome == .dialog || session.dialog != nil { return await dialogResponse(tab, in: workspace, answer: answer) }
-        // A page reacting to input (a menu opening, a list filtering) usually does so within a frame or two.
-        try? await Task.sleep(for: .milliseconds(instant ? 60 : 150))
-        if !tab.isClosed, let after = try? await snapshotTree(tab, target: nil, limit: PageScripts.maxSnapshotLines) {
-            if let before, before.doc == after.doc, let changes = Snapshot.changesSection(before: before.tree, after: after.tree) {
-                answer.append(changes)
+        if diff {
+            // A page reacting to input (a menu opening, a list filtering) usually does so within a frame or two.
+            try? await Task.sleep(for: .milliseconds(instant ? 60 : 150))
+            if !tab.isClosed, let after = try? await snapshotTree(tab, target: nil, limit: PageScripts.maxSnapshotLines) {
+                if let before, before.doc == after.doc, let changes = Snapshot.changesSection(before: before.tree, after: after.tree) {
+                    answer.append(changes)
+                }
+                session.snapshots[""] = after
             }
-            session.snapshots[""] = after
         }
         if session.dialog != nil { return await dialogResponse(tab, in: workspace, answer: answer) }
         return await loadResponse(outcome, tab, in: workspace, request, answer: answer)
@@ -187,16 +192,19 @@ extension Browser {
         session.cdp.inputReady = true
     }
 
-    /// Runs one of PageScripts' input bodies in a frame and returns its JSON. A thrown Error's message comes back as
-    /// the failure, without the "Error: " the page puts in front.
+    /// Runs one of PageScripts' input bodies in a frame and returns its JSON. A thrown Error's message is classified
+    /// into a typed `PageError` (without the "Error: " prefix JS adds) so callers never inspect error strings.
     /// `lite` runs a body that needs no element without `core`.
     func pageScript(_ tab: Tab, _ body: String, _ args: [String: Any], in frame: FrameHandle?, lite: Bool = false) async throws -> String {
         let session = try tab.loadedSession()
         let script = lite ? PageScripts.callLite(body, args) : PageScripts.callWithCore(body, args, refSeed: session.refSeed)
         do {
             return try await run(tab, script, in: frame, ref: args["target"] as? String)
-        } catch let failure as Failure where failure.description.hasPrefix("Error: ") {
-            throw Failure(String(failure.description.dropFirst(7)))
+        } catch let failure as Failure {
+            let text = failure.description.hasPrefix("Error: ")
+                ? String(failure.description.dropFirst(7))
+                : failure.description
+            throw PageError.fromPageScript(text)
         }
     }
 
@@ -234,7 +242,8 @@ extension Browser {
     /// scrolls it into view. A selector that can never match (a bad one, a ref from an older page, several matches)
     /// fails at once.
     func actionable(_ tab: Tab, _ target: String, _ request: Request, enabled: Bool) async throws -> Located {
-        let deadline = Date().addingTimeInterval(actionSeconds(request))
+        let seconds = actionSeconds(request)
+        let deadline = ContinuousClock.Instant.now.advanced(by: .seconds(seconds))
         var why = ""
         while true {
             do {
@@ -254,31 +263,25 @@ extension Browser {
                         ? "\(target) is disabled; wait for it with: autoweb wait \(target) --enabled, or act anyway with --force"
                         : "\(target) is on the page but hidden"
                 }
-            } catch let failure as Failure where Self.mayAppear(failure) {
-                why = failure.description
+            } catch let error as PageError where error.isTransient {
+                why = error.description
             }
-            guard Date() < deadline else { throw Failure("\(why) (waited \(Self.number(actionSeconds(request))) s)") }
+            guard ContinuousClock.Instant.now < deadline else { throw Failure("\(why) (waited \(Self.number(seconds)) s)") }
             try await Task.sleep(for: .milliseconds(100))
         }
     }
 
     /// The target, waited for only until it exists; for scroll and highlight, which need no click.
     func present(_ tab: Tab, _ target: String, _ request: Request) async throws -> Located {
-        let deadline = Date().addingTimeInterval(actionSeconds(request))
+        let deadline = ContinuousClock.Instant.now.advanced(by: .seconds(actionSeconds(request)))
         while true {
             do {
                 return try await inspect(tab, target)
-            } catch let failure as Failure where Self.mayAppear(failure) {
-                guard Date() < deadline else { throw failure }
+            } catch let error as PageError where error.isTransient {
+                guard ContinuousClock.Instant.now < deadline else { throw error }
             }
             try await Task.sleep(for: .milliseconds(100))
         }
-    }
-
-    /// A miss that waiting can fix: nothing matches yet, or the frame was mid-navigation.
-    static func mayAppear(_ failure: Failure) -> Bool {
-        let text = failure.description
-        return text.hasPrefix("no element") || text.hasPrefix("no visible element") || text == "the frame is gone"
     }
 
     /// Where on the target a click lands: scattered around its middle like a person's, or its center with
@@ -291,13 +294,13 @@ extension Browser {
         func spot() -> CGPoint { instant ? located.center : session.motion.aim(center: located.center, size: located.clickRect.size) }
         var point = spot()
         guard checkCover, request.options["force"] == nil else { return point }
-        let deadline = Date().addingTimeInterval(1)
+        let deadline = ContinuousClock.Instant.now.advanced(by: .seconds(1))
         while true {
             let local = CGPoint(x: point.x - located.origin.x, y: point.y - located.origin.y)
             let json = try await pageScript(tab, PageScripts.hitBody, ["target": located.ref, "x": local.x, "y": local.y], in: located.frame)
             let reply = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? JSONObject
             guard let cover = reply?["covered"] as? String else { return point }
-            guard Date() < deadline else {
+            guard ContinuousClock.Instant.now < deadline else {
                 throw Failure("\(located.target) is covered by \(cover), which would get the click; close it or wait for it to go, or use --force")
             }
             try await Task.sleep(for: .milliseconds(100))
@@ -339,6 +342,20 @@ extension Browser {
         ])
     }
 
+    /// Dispatches a sequence of `mouseMoved` steps along a path, updating the pointer and recorder at each step.
+    private func stepPointer(_ tab: Tab, steps: [Motion.Step], button: String) async throws {
+        let session = try tab.loadedSession()
+        for (step, pause) in steps {
+            _ = try await session.cdp.send("Input.dispatchMouseEvent", [
+                "type": "mouseMoved", "x": step.x, "y": step.y, "button": button,
+                "buttons": session.heldButtons, "modifiers": session.heldModifiers,
+            ])
+            session.pointer = step
+            session.recorder?.recordCursor(x: step.x, y: step.y, kind: .move)
+            if pause > 0 { try await Task.sleep(for: .seconds(pause)) }
+        }
+    }
+
     /// Glides the pointer to `point` along a person's path (Motion), so hover states and mousemove handlers follow
     /// it; --instant jumps. A pointer moving for the first time comes in from an edge of the page.
     func movePointer(_ tab: Tab, to point: CGPoint, size: CGSize, instant: Bool) async throws {
@@ -348,14 +365,7 @@ extension Browser {
         let path: [Motion.Step] = instant || start == nil ? [(point, 0)]
             : session.motion.path(from: start!, to: point, targetSize: min(size.width, size.height))
         let held = Self.buttonBits.first { session.heldButtons & $0.value != 0 }?.key ?? "none"
-        for (step, pause) in path {
-            _ = try await session.cdp.send("Input.dispatchMouseEvent", [
-                "type": "mouseMoved", "x": step.x, "y": step.y, "button": held, "buttons": session.heldButtons, "modifiers": session.heldModifiers,
-            ])
-            session.pointer = step
-            session.recorder?.recordCursor(x: step.x, y: step.y, kind: .move)
-            if pause > 0 { try await Task.sleep(for: .seconds(pause)) }
-        }
+        try await stepPointer(tab, steps: path, button: held)
         tab.workspace?.lastAgentInputAt = Date()
     }
 
@@ -402,39 +412,47 @@ extension Browser {
         _ = try await pageScript(tab, PageScripts.watchDropBody, [:], in: target.frame)
         session.cdp.interceptedDrag = nil
         _ = try? await session.cdp.send("Input.setInterceptDrags", ["enabled": true])
-        defer { Task { _ = try? await session.cdp.send("Input.setInterceptDrags", ["enabled": false]) } }
-        try await movePointer(tab, to: start, size: source.clickRect.size, instant: instant)
-        if !instant { try await Task.sleep(for: .seconds(session.motion.dwell())) }
-        try await mouseButton(tab, "left", down: true, at: start, clickCount: 1)
-        if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.12, 0.03))) }
-        // Drag code usually waits for a few pixels of movement before it starts, so even --instant takes steps.
+        var buttonDown = false
         let end = instant ? target.center : session.motion.aim(center: target.center, size: target.clickRect.size)
-        let steps: [Motion.Step] = instant
-            ? (1...8).map { i -> Motion.Step in (CGPoint(x: start.x + (end.x - start.x) * Double(i) / 8, y: start.y + (end.y - start.y) * Double(i) / 8), 0.01) }
-            : session.motion.path(from: start, to: end, targetSize: min(target.clickRect.width, target.clickRect.height))
-        for (step, pause) in steps {
-            _ = try await session.cdp.send("Input.dispatchMouseEvent", [
-                "type": "mouseMoved", "x": step.x, "y": step.y, "button": "left", "buttons": session.heldButtons, "modifiers": session.heldModifiers,
-            ])
-            session.pointer = step
-            session.recorder?.recordCursor(x: step.x, y: step.y, kind: .move)
-            if pause > 0 { try await Task.sleep(for: .seconds(pause)) }
-        }
-        if let data = session.cdp.interceptedDrag {
-            for type in ["dragEnter", "dragOver", "drop"] {
-                _ = try await session.cdp.send("Input.dispatchDragEvent", ["type": type, "x": end.x, "y": end.y, "data": data, "modifiers": session.heldModifiers])
+        let result: String
+        do {
+            try await movePointer(tab, to: start, size: source.clickRect.size, instant: instant)
+            if !instant { try await Task.sleep(for: .seconds(session.motion.dwell())) }
+            try await mouseButton(tab, "left", down: true, at: start, clickCount: 1)
+            buttonDown = true
+            if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.12, 0.03))) }
+            // Drag code usually waits for a few pixels of movement before it starts, so even --instant takes steps.
+            let steps: [Motion.Step] = instant
+                ? (1...8).map { i -> Motion.Step in (CGPoint(x: start.x + (end.x - start.x) * Double(i) / 8, y: start.y + (end.y - start.y) * Double(i) / 8), 0.01) }
+                : session.motion.path(from: start, to: end, targetSize: min(target.clickRect.width, target.clickRect.height))
+            try await stepPointer(tab, steps: steps, button: "left")
+            if let data = session.cdp.interceptedDrag {
+                for type in ["dragEnter", "dragOver", "drop"] {
+                    _ = try await session.cdp.send("Input.dispatchDragEvent", ["type": type, "x": end.x, "y": end.y, "data": data, "modifiers": session.heldModifiers])
+                }
+                session.cdp.interceptedDrag = nil
+            }
+            if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.1, 0.03))) }
+            try await mouseButton(tab, "left", down: false, at: end, clickCount: 1)
+            buttonDown = false
+            let dropped = try await pageScript(tab, PageScripts.droppedBody, [:], in: target.frame, lite: true) == "true"
+            if !dropped, source.info.draggable, source.frame == target.frame {
+                let fell = try await pageScript(tab, PageScripts.html5DragBody, ["from": source.ref, "to": target.ref], in: source.frame)
+                tab.events.append("\(from) is HTML5-draggable and the pointer drag dropped nothing, so it was dropped with DOM drag events")
+                result = fell == "true" ? "dragged \(from) onto \(to)" : "dragged \(from) onto \(to); the page did not accept the drop"
+            } else {
+                result = "dragged \(from) onto \(to)"
+            }
+        } catch {
+            if buttonDown {
+                try? await mouseButton(tab, "left", down: false, at: session.pointer ?? start, clickCount: 1)
             }
             session.cdp.interceptedDrag = nil
+            _ = try? await session.cdp.send("Input.setInterceptDrags", ["enabled": false], timeout: .seconds(5))
+            throw error
         }
-        if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.1, 0.03))) }
-        try await mouseButton(tab, "left", down: false, at: end, clickCount: 1)
-        let dropped = try await pageScript(tab, PageScripts.droppedBody, [:], in: target.frame, lite: true) == "true"
-        if !dropped, source.info.draggable, source.frame == target.frame {
-            let fell = try await pageScript(tab, PageScripts.html5DragBody, ["from": source.ref, "to": target.ref], in: source.frame)
-            tab.events.append("\(from) is HTML5-draggable and the pointer drag dropped nothing, so it was dropped with DOM drag events")
-            return fell == "true" ? "dragged \(from) onto \(to)" : "dragged \(from) onto \(to); the page did not accept the drop"
-        }
-        return "dragged \(from) onto \(to)"
+        _ = try? await session.cdp.send("Input.setInterceptDrags", ["enabled": false], timeout: .seconds(5))
+        return result
     }
 
     // MARK: Keyboard
@@ -501,28 +519,38 @@ extension Browser {
     }
 
     /// A key or chord (Enter, Shift+Tab, Meta+a): the modifiers go down, the key goes down and up, the modifiers
-    /// come up.
+    /// come up. Any modifiers already pressed are released on throw so the tab never sticks with held keys.
     func press(_ tab: Tab, _ chord: String, instant: Bool) async throws {
         let session = try tab.loadedSession()
         let (modifiers, key) = try Keys.parse(chord)
         var held = 0
-        for modifier in modifiers {
-            held |= modifier.modifierBit
-            try await keyEvent(tab, modifier, down: true, extra: held)
-            if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.05, 0.015))) }
-        }
-        // Chrome's own copy, cut and paste use the Mac's clipboard. An agent's go through the page's clipboard hook to
-        // the workspace's clipboard instead.
-        let commands = Keys.commands(key, modifiers: held | session.heldModifiers)
-        let clipboardCommand = commands.first { Keys.clipboardCommands.contains($0) }
-        try await keyEvent(tab, key, down: true, extra: held, commands: commands.filter { !Keys.clipboardCommands.contains($0) })
-        if let clipboardCommand { try await runClipboardCommand(tab, clipboardCommand) }
-        if !instant { try await Task.sleep(for: .seconds(session.motion.keyHold())) }
-        try await keyEvent(tab, key, down: false, extra: held)
-        for modifier in modifiers.reversed() {
-            held &= ~modifier.modifierBit
-            if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.04, 0.012))) }
-            try await keyEvent(tab, modifier, down: false, extra: held)
+        var pressedModifiers: [Keys.Key] = []
+        do {
+            for modifier in modifiers {
+                held |= modifier.modifierBit
+                try await keyEvent(tab, modifier, down: true, extra: held)
+                pressedModifiers.append(modifier)
+                if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.05, 0.015))) }
+            }
+            // Chrome's own copy, cut and paste use the Mac's clipboard. An agent's go through the page's clipboard hook to
+            // the workspace's clipboard instead.
+            let commands = Keys.commands(key, modifiers: held | session.heldModifiers)
+            let clipboardCommand = commands.first { Keys.clipboardCommands.contains($0) }
+            try await keyEvent(tab, key, down: true, extra: held, commands: commands.filter { !Keys.clipboardCommands.contains($0) })
+            if let clipboardCommand { try await runClipboardCommand(tab, clipboardCommand) }
+            if !instant { try await Task.sleep(for: .seconds(session.motion.keyHold())) }
+            try await keyEvent(tab, key, down: false, extra: held)
+            while let modifier = pressedModifiers.popLast() {
+                held &= ~modifier.modifierBit
+                if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.04, 0.012))) }
+                try await keyEvent(tab, modifier, down: false, extra: held)
+            }
+        } catch {
+            while let modifier = pressedModifiers.popLast() {
+                held &= ~modifier.modifierBit
+                try? await keyEvent(tab, modifier, down: false, extra: held)
+            }
+            throw error
         }
         tab.workspace?.lastAgentInputAt = Date()
     }

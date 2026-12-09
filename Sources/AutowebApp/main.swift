@@ -87,16 +87,19 @@ let cefRoot = resolvedRoot.appending(path: "cef")
 let testExtensionPath: String? = isTestBundle
     ? ProcessInfo.processInfo.environment["AUTOWEB_TEST_LOAD_EXTENSION"].flatMap { $0.isEmpty ? nil : $0 }
     : nil
-let config = ConfigStore(file: Autoweb.paths.configFile)
-let extensions = ExtensionStore(config: config, folder: resolvedRoot.appending(path: "extensions"))
-// Chrome reads the list once, here: ext load and ext remove take effect at the next launch.
-let extensionPaths = extensions.startupPaths() + (testExtensionPath.map { [$0] } ?? [])
+let (config, extensions, extensionPaths) = MainActor.assumeIsolated { () -> (ConfigStore, ExtensionStore, [String]) in
+    let config = ConfigStore(file: Autoweb.paths.configFile)
+    let extensions = ExtensionStore(config: config, folder: resolvedRoot.appending(path: "extensions"))
+    // Chrome reads the list once, here: ext load and ext remove take effect at the next launch.
+    let paths = extensions.startupPaths() + (testExtensionPath.map { [$0] } ?? [])
+    return (config, extensions, paths)
+}
 guard AWCEFRuntime.start(
     rootCachePath: cefRoot.path, remoteDebuggingPort: cdpPort,
     unpackedExtensionPath: extensionPaths.isEmpty ? nil : extensionPaths.joined(separator: ",")) else {
     die("CEF failed to start")
 }
-let profiles = ProfileStore(cacheRoot: cefRoot, config: config)
+let profiles = MainActor.assumeIsolated { ProfileStore(cacheRoot: cefRoot, config: config) }
 
 // The CDP and extension selftests drive a fixed example.com browser through TestControl in a plain window whose
 // content is that browser alone. Every other launch, test builds included, gets the full window, starts empty and
@@ -121,20 +124,20 @@ let window: NSWindow = mainWindow?.window ?? {
     return window
 }()
 
-let testControl: TestControl? = {
+let testControl: TestControl? = MainActor.assumeIsolated {
     guard isSpike else { return nil }
     // The main browser uses CEF's global context.
     let mainView = AWBrowserView(frame: window.contentView!.bounds, url: "https://example.com", profile: nil)
     window.contentView!.addSubview(mainView)
     mainView.isActive = true
     return TestControl.start(window: window, mainView: mainView, profiles: profiles)
-}()
+}
 
 // Top-level code runs on the main thread, but Swift does not treat it as the main actor.
 let browser = MainActor.assumeIsolated {
     Browser(model: model, window: window, tabContainer: mainWindow?.tabContainer ?? window.contentView!,
-            profiles: profiles, extensions: extensions, usageSampler: usageSampler, thumbnails: thumbnails,
-            logsFolder: Autoweb.paths.logsFolder)
+            config: config, profiles: profiles, extensions: extensions, usageSampler: usageSampler,
+            thumbnails: thumbnails, logsFolder: Autoweb.paths.logsFolder)
 }
 // The selftest's way to run a 1Password fill against a stand-in `op`; nil in every build but `.test`.
 let onePasswordTestHook = MainActor.assumeIsolated { isSpike ? nil : OnePasswordTestHook.start(browser: browser) }
@@ -173,8 +176,9 @@ MainActor.assumeIsolated {
     if let mainWindow { mainWindow.showQuietly() } else { window.orderBack(nil) }
 }
 
+let socketServer: SocketServerHandle
 do {
-    try SocketServer.serve(path: Autoweb.paths.socket) { request in
+    socketServer = try SocketServer.serve(path: Autoweb.paths.socket) { request in
         await browser.handle(request)
     }
 } catch {
@@ -191,8 +195,8 @@ sigtermSource.resume()
 
 AWCEFRuntime.runMessageLoop()
 sigtermSource.cancel()
-// A CLI that finds no socket file knows at once that nobody serves; the lock goes with the process.
-unlink(Autoweb.paths.socket)
+// Stop the accept loop and unlink the socket so a CLI knows at once that nobody serves; the lock goes with the process.
+socketServer.stop()
 MainActor.assumeIsolated { browser.cdpProxy?.stop() }
 AWCEFRuntime.shutdown()
 _ = ownershipLock

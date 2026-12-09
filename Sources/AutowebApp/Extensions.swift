@@ -9,6 +9,7 @@ import Foundation
 /// Chrome writes `_metadata/` (indexed rulesets, verified contents) into an unpacked extension's directory, so the
 /// extension loads from a copy in `<root>/extensions/<id>/` and the person's own directory stays as it was. Copying
 /// and deleting a large extension take long enough to drop frames, so that file work runs off the main actor.
+@MainActor
 final class ExtensionStore {
     typealias Record = ConfigStore.ExtensionRecord
 
@@ -40,7 +41,6 @@ final class ExtensionStore {
 
     /// Copies the extension at `source` into the root and records it. Loading the same source again replaces its copy;
     /// when the config cannot be saved, the copy before stays in place.
-    @MainActor
     func load(_ source: String, profile: String?) async throws -> Record {
         let sourceURL = URL(fileURLWithPath: ExtensionManifest.canonicalPath(source))
         let folder = folder

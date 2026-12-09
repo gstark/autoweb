@@ -35,21 +35,18 @@ extension Browser {
         let url = target.absoluteString
 
         let tab: Tab
+        let session: TabSession
         if let current = workspace.currentTab {
             tab = current
             noteMove(tab)
+            display(tab)
+            session = try await bootstrapSession(for: tab)
         } else {
             // Start blank so DevTools (Runtime, Network, Fetch, and deferred storage seeding) attaches before the first request.
-            tab = makeTab(in: workspace, url: "about:blank")
-            workspace.currentTabID = tab.id
-            guard await tab.waitForLoad(timeout: Self.closeTimeout) != .closed else {
-                throw Failure("tab \(tab.id) closed before it opened")
-            }
+            tab = openBlankTab(in: workspace)
+            display(tab)
+            session = try await bootstrapTab(tab)
         }
-        display(tab)
-        let session = try tab.loadedSession()
-        try await session.ensureBootstrapped()
-        await tab.syncPendingStorageScript()
         // An earlier open's headers must not ride along on this load.
         await clearExtraHeaders(session)
         if let login {
@@ -92,8 +89,7 @@ extension Browser {
             tab = current
             noteMove(tab)
         } else {
-            tab = makeTab(in: workspace, url: "about:blank")
-            workspace.currentTabID = tab.id
+            tab = openBlankTab(in: workspace)
         }
         display(tab)
         return await pageResponse(tab, in: workspace, request, waitForLoad: false)
@@ -174,7 +170,7 @@ extension Browser {
         let entries = reply["entries"] as? [JSONObject] ?? []
         let current = reply["currentIndex"] as? Int ?? 0
         guard !entries.isEmpty else {
-            return Response(ok: true, sections: [Section("History", "(empty: the tab has loaded nothing)", format: .lines)] + (await context(tab, in: workspace)))
+            return await tabReply([Section("History", "(empty: the tab has loaded nothing)", format: .lines)], tab: tab, in: workspace)
         }
         var lower = max(0, current - (limit - 1) / 2)
         let upper = min(entries.count, lower + limit)
@@ -189,12 +185,48 @@ extension Browser {
         if !left.isEmpty {
             lines.append("- (\(left.joined(separator: " and ")) not shown; --max-results \(entries.count) shows all)")
         }
-        return Response(ok: true, sections: [Section("History", lines.joined(separator: "\n"), format: .lines)] + (await context(tab, in: workspace)))
+        return await tabReply([Section("History", lines.joined(separator: "\n"), format: .lines)], tab: tab, in: workspace)
     }
 
     static func maxResults(_ request: Request, default value: Int) throws -> Int {
         guard let text = request.options["max-results"] else { return value }
         guard let number = Int(text), number > 0 else { throw Failure("--max-results must be a whole number above 0") }
         return number
+    }
+
+    // MARK: Load replies
+
+    func pageResponse(_ tab: Tab, in workspace: Workspace, _ request: Request, waitForLoad: Bool,
+                      answer: [Section] = []) async -> Response {
+        if waitForLoad {
+            return await loadResponse(await tab.waitForLoad(timeout: .seconds(loadSeconds(request))), tab, in: workspace, request, answer: answer)
+        }
+        if await tab.waitForAttach(timeout: Self.closeTimeout) == false {
+            return .failure("tab \(tab.id) closed before it opened")
+        }
+        return await tabReply(answer, tab: tab, in: workspace)
+    }
+
+    /// How a load the command waited for ended, as the reply says it.
+    func loadResponse(_ outcome: LoadOutcome?, _ tab: Tab, in workspace: Workspace, _ request: Request,
+                      answer: [Section] = []) async -> Response {
+        switch outcome {
+        case .finished?:
+            return await tabReply(answer, tab: tab, in: workspace)
+        case .failed(let code, let text)?:
+            return .failure("could not load \(tab.url): \(text) (\(code))", sections: await context(tab, in: workspace))
+        case .closed?:
+            return .failure("tab \(tab.id) closed while it loaded")
+        case .dialog?:
+            return await dialogResponse(tab, in: workspace, answer: answer)
+        case nil:
+            let note = "the page was still loading after \(loadSeconds(request)) s"
+            return await tabReply(answer, tab: tab, in: workspace, note: note)
+        }
+    }
+
+    /// How long a load may take: just under the CLI's --timeout, so the reply comes before the CLI gives up.
+    func loadSeconds(_ request: Request) -> Int {
+        request.timeout.map { max(1, $0 - 1) } ?? Self.defaultLoadSeconds
     }
 }

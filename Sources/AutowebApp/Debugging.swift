@@ -16,8 +16,6 @@ struct ConsoleEntry {
 }
 
 extension TabSession {
-    private static let maxConsoleEntries = 1000
-
     func recordConsole(_ method: String, _ params: JSONObject) {
         let entry: ConsoleEntry
         switch method {
@@ -67,9 +65,6 @@ extension TabSession {
         }
 
         consoleMessages.append(entry)
-        if consoleMessages.count > Self.maxConsoleEntries {
-            consoleMessages.removeFirst(consoleMessages.count - Self.maxConsoleEntries)
-        }
         if entry.level == "error" {
             unreadConsoleErrors += 1
         }
@@ -139,7 +134,7 @@ extension Browser {
             let count = session.consoleMessages.count
             session.consoleMessages.removeAll()
             session.unreadConsoleErrors = 0
-            return Response(ok: true, sections: [.result("cleared \(count) console message\(count == 1 ? "" : "s")")] + (await context(tab, in: workspace)))
+            return await tabReply("cleared \(count) console message\(count == 1 ? "" : "s")", tab: tab, in: workspace)
 
         case "console list":
             var filterLevel: String?
@@ -150,21 +145,21 @@ extension Browser {
                 filterLevel = normalized
             }
             let limit = try Self.maxResults(request, default: 200)
-            let filtered = filterLevel.map { level in session.consoleMessages.filter { $0.level == level } } ?? session.consoleMessages
-            let total = filtered.count
-            let shown = total > limit ? Array(filtered.suffix(limit)) : filtered
-            var lines = shown.map(\.formatted)
-            if total > limit {
-                lines.insert("- (\(total - limit) earlier message(s) omitted; --max-results \(total) shows all)", at: 0)
-            }
+            let filtered = filterLevel.map { level in session.consoleMessages.filter { $0.level == level } }
+                ?? Array(session.consoleMessages)
+            let emptyText = filterLevel.map { "(no \($0) console messages)" } ?? "(no console messages)"
+            let body = CappedLog<ConsoleEntry>.formatList(
+                entries: filtered,
+                limit: limit,
+                itemName: "message",
+                emptyText: emptyText,
+                render: \.formatted
+            )
             session.unreadConsoleErrors = 0
             if request.options["clear"] != nil {
                 session.consoleMessages.removeAll()
             }
-            let body = lines.isEmpty
-                ? (filterLevel.map { "(no \($0) console messages)" } ?? "(no console messages)")
-                : lines.joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Console", body, format: .lines)] + (await context(tab, in: workspace)))
+            return await tabReply([Section("Console", body, format: .lines)], tab: tab, in: workspace)
 
         default:
             throw Failure("unknown console command '\(request.command)'")

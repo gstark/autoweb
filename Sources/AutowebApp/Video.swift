@@ -13,7 +13,7 @@ extension Browser {
                 throw Failure("workspace \(workspace.name) already records tab \(recording.id) to \(recording.session?.recordingPath ?? "a file"); "
                     + "run autoweb video stop first")
             }
-            guard let tab = workspace.currentTab else { throw Failure("workspace \(workspace.name) has no current tab") }
+            let (_, tab) = try currentTab(request)
             let session = try tab.loadedSession()
             let path = try request.options["out"] ?? Self.managedOutputPath(folder: "videos", prefix: "demo", ext: "mp4")
             // The CLI makes the path absolute; the app's own working directory means nothing to the caller.
@@ -22,7 +22,7 @@ extension Browser {
             try recorder.start()
             session.recorder = recorder
             session.recordingPath = path
-            return Response(ok: true, sections: [.result("recording tab \(tab.id) to \(path)")] + (await context(tab, in: workspace)))
+            return await tabReply("recording tab \(tab.id) to \(path)", tab: tab, in: workspace)
         case "video stop":
             guard let session = recording?.session, let recorder = session.recorder else {
                 throw Failure("workspace \(workspace.name) is not recording; start with autoweb video start")

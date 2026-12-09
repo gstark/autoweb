@@ -316,20 +316,24 @@ public struct ScopedConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// The resolved setting for a single `ConfigKey`, carrying its safe display string, typed value, and winning scope.
+/// The resolved setting for a single `ConfigKey`, carrying its typed value, winning scope, and safe display string.
 public struct ResolvedConfig: Codable, Equatable, Sendable, CustomStringConvertible {
     public var key: ConfigKey
-    /// Safe display representation (`"on"`, `"off"`, `"30"`, `"direct"`, or redacted proxy URL).
-    /// Never contains a proxy password.
-    public var value: String
     public var typedValue: ConfigValue
     public var source: ConfigScope
 
+    /// Safe display representation (`"on"`, `"off"`, `"30"`, `"direct"`, or redacted proxy URL).
+    /// Never contains a proxy password.
+    public var value: String { typedValue.displayValue }
+
     public init(key: ConfigKey, typedValue: ConfigValue, source: ConfigScope) {
         self.key = key
-        self.value = typedValue.displayValue
         self.typedValue = typedValue
         self.source = source
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case key, typedValue, source
     }
 
     public var description: String {
@@ -350,15 +354,15 @@ public struct EffectiveTabConfig: Codable, Equatable, Sendable {
     public var proxy: ProxySpec?
 
     public init(
-        autoplay: Bool = false,
-        backForwardCache: Bool = true,
-        backgroundAudio: Bool = false,
-        images: Bool = true,
-        unload: Bool = true,
-        unloadMinutes: Int = 30,
-        closeUnusedDays: Int = 7,
-        adblock: Bool = false,
-        proxy: ProxySpec? = nil
+        autoplay: Bool = ConfigKey.autoplay.defaultValue.boolValue!,
+        backForwardCache: Bool = ConfigKey.backForwardCache.defaultValue.boolValue!,
+        backgroundAudio: Bool = ConfigKey.backgroundAudio.defaultValue.boolValue!,
+        images: Bool = ConfigKey.images.defaultValue.boolValue!,
+        unload: Bool = ConfigKey.unload.defaultValue.boolValue!,
+        unloadMinutes: Int = ConfigKey.unloadMinutes.defaultValue.intValue!,
+        closeUnusedDays: Int = ConfigKey.closeUnusedDays.defaultValue.intValue!,
+        adblock: Bool = ConfigKey.adblock.defaultValue.boolValue!,
+        proxy: ProxySpec? = ConfigKey.proxy.defaultValue.proxyValue
     ) {
         self.autoplay = autoplay
         self.backForwardCache = backForwardCache
@@ -416,15 +420,16 @@ public enum ConfigResolver {
         profile: ScopedConfig? = nil,
         global: [ConfigKey: ConfigValue] = [:]
     ) -> EffectiveTabConfig {
-        EffectiveTabConfig(
-            autoplay: resolve(key: .autoplay, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? false,
-            backForwardCache: resolve(key: .backForwardCache, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? true,
-            backgroundAudio: resolve(key: .backgroundAudio, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? false,
-            images: resolve(key: .images, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? true,
-            unload: resolve(key: .unload, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? true,
-            unloadMinutes: resolve(key: .unloadMinutes, workspace: workspace, profile: profile, global: global).typedValue.intValue ?? 30,
-            closeUnusedDays: resolve(key: .closeUnusedDays, workspace: workspace, profile: profile, global: global).typedValue.intValue ?? 7,
-            adblock: resolve(key: .adblock, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? false,
+        let d = EffectiveTabConfig.defaults
+        return EffectiveTabConfig(
+            autoplay: resolve(key: .autoplay, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? d.autoplay,
+            backForwardCache: resolve(key: .backForwardCache, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? d.backForwardCache,
+            backgroundAudio: resolve(key: .backgroundAudio, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? d.backgroundAudio,
+            images: resolve(key: .images, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? d.images,
+            unload: resolve(key: .unload, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? d.unload,
+            unloadMinutes: resolve(key: .unloadMinutes, workspace: workspace, profile: profile, global: global).typedValue.intValue ?? d.unloadMinutes,
+            closeUnusedDays: resolve(key: .closeUnusedDays, workspace: workspace, profile: profile, global: global).typedValue.intValue ?? d.closeUnusedDays,
+            adblock: resolve(key: .adblock, workspace: workspace, profile: profile, global: global).typedValue.boolValue ?? d.adblock,
             proxy: resolve(key: .proxy, workspace: workspace, profile: profile, global: global).typedValue.proxyValue
         )
     }
@@ -442,130 +447,45 @@ public enum ConfigResolver {
     }
 }
 
-/// Active-running-clock tracker for `close-unused-days`.
-///
-/// Counts only elapsed time while the app is running and awake.
-/// - Defaults to `ProcessInfo.processInfo.systemUptime`, which pauses while macOS sleeps.
-/// - Supports explicit `pause(at:)` / `resume(at:)` transitions and deterministic uptime injection for tests.
-/// - Carries `accumulatedSeconds` across launches via `Codable` without counting time while the app was stopped.
-public struct ActiveClock: Codable, Equatable, Sendable {
-    public static let secondsPerDay: TimeInterval = 86_400
-
-    /// Active running seconds accumulated before the current running segment (or total when paused).
-    public private(set) var accumulatedSeconds: TimeInterval
-    private var runningSinceUptime: TimeInterval?
-
-    public var isRunning: Bool {
-        runningSinceUptime != nil
-    }
-
-    public init(
-        accumulatedSeconds: TimeInterval = 0,
-        running: Bool = true,
-        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) {
-        self.accumulatedSeconds = max(0, accumulatedSeconds)
-        self.runningSinceUptime = running ? uptime : nil
-    }
-
-    /// Total active running seconds elapsed so far.
-    public func elapsed(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval {
-        guard let since = runningSinceUptime else { return accumulatedSeconds }
-        return accumulatedSeconds + max(0, uptime - since)
-    }
-
-    /// Pauses the clock (for example when entering sleep or shutting down), folding elapsed time into `accumulatedSeconds`.
-    public mutating func pause(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        guard let since = runningSinceUptime else { return }
-        accumulatedSeconds += max(0, uptime - since)
-        runningSinceUptime = nil
-    }
-
-    /// Resumes the clock after a pause or launch, ignoring all time spent paused/stopped.
-    public mutating func resume(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        guard runningSinceUptime == nil else { return }
-        runningSinceUptime = uptime
-    }
-
-    /// Folds the current running segment into `accumulatedSeconds` while keeping the clock running.
-    @discardableResult
-    public mutating func checkpoint(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval {
-        if let since = runningSinceUptime {
-            accumulatedSeconds += max(0, uptime - since)
-            runningSinceUptime = uptime
-        }
-        return accumulatedSeconds
-    }
-
-    /// Returns a paused snapshot suitable for serializing to disk before exit.
-    public func persisted(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> ActiveClock {
-        ActiveClock(accumulatedSeconds: elapsed(at: uptime), running: false, uptime: uptime)
-    }
-
-    /// Creates a running clock resumed from a saved `accumulatedSeconds` count on a new launch.
-    public static func resumed(
-        from savedSeconds: TimeInterval,
-        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) -> ActiveClock {
-        ActiveClock(accumulatedSeconds: max(0, savedSeconds), running: true, uptime: uptime)
-    }
-
-    /// Active running seconds elapsed since an item's recorded `lastActiveAt` timestamp on this clock.
-    public func unusedDuration(
-        since lastActiveAt: TimeInterval,
-        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) -> TimeInterval {
-        max(0, elapsed(at: uptime) - lastActiveAt)
-    }
-
-    /// Whether an item last used at `lastActiveAt` has exceeded `closeUnusedDays` of active running time.
-    /// Returns `false` when `closeUnusedDays <= 0` (disabled).
-    public func isExpired(
-        lastActiveAt: TimeInterval,
-        closeUnusedDays: Int,
-        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) -> Bool {
-        guard closeUnusedDays > 0 else { return false }
-        let limit = TimeInterval(closeUnusedDays) * Self.secondsPerDay
-        return unusedDuration(since: lastActiveAt, at: uptime) >= limit
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case accumulatedSeconds
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let saved = try container.decode(TimeInterval.self, forKey: .accumulatedSeconds)
-        self.accumulatedSeconds = max(0, saved)
-        self.runningSinceUptime = nil
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(accumulatedSeconds, forKey: .accumulatedSeconds)
-    }
-}
-
 /// Tolerant, forward-compatible `<root>/config.json` document storing global, profile, and workspace overrides.
 /// Written with `PrivateFile.write` (0600) because proxy specs may include passwords.
 public struct ConfigFile: Codable, Equatable, Sendable {
     public var global: [ConfigKey: ConfigValue]
     public var profiles: [String: [ConfigKey: ConfigValue]]
     public var workspaces: [String: [ConfigKey: ConfigValue]]
+    /// Scopes whose proxy entry (or whole section) could not be decoded or validated; callers should fail closed rather than go direct.
+    public var unreadableProxyScopes: Set<ConfigScope>
+
     /// Named profiles whose proxy entry could not be decoded or validated; callers should fail closed rather than go direct.
-    public var unreadableProxies: Set<String>
+    public var unreadableProxies: Set<String> {
+        get {
+            Set(unreadableProxyScopes.compactMap { scope in
+                if case .profile(let name) = scope { return name }
+                return nil
+            })
+        }
+        set {
+            unreadableProxyScopes = unreadableProxyScopes.filter {
+                if case .profile = $0 { return false }
+                return true
+            }
+            for name in newValue {
+                unreadableProxyScopes.insert(.profile(name))
+            }
+        }
+    }
 
     public init(
         global: [ConfigKey: ConfigValue] = [:],
         profiles: [String: [ConfigKey: ConfigValue]] = [:],
         workspaces: [String: [ConfigKey: ConfigValue]] = [:],
-        unreadableProxies: Set<String> = []
+        unreadableProxies: Set<String> = [],
+        unreadableProxyScopes: Set<ConfigScope> = []
     ) {
         self.global = global
         self.profiles = profiles
         self.workspaces = workspaces
-        self.unreadableProxies = unreadableProxies
+        self.unreadableProxyScopes = unreadableProxyScopes.union(unreadableProxies.map { .profile($0) })
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -577,7 +497,7 @@ public struct ConfigFile: Codable, Equatable, Sendable {
         self.global = try container.decodeIfPresent([ConfigKey: ConfigValue].self, forKey: .global) ?? [:]
         self.profiles = try container.decodeIfPresent([String: [ConfigKey: ConfigValue]].self, forKey: .profiles) ?? [:]
         self.workspaces = try container.decodeIfPresent([String: [ConfigKey: ConfigValue]].self, forKey: .workspaces) ?? [:]
-        self.unreadableProxies = []
+        self.unreadableProxyScopes = []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -599,28 +519,34 @@ public struct ConfigFile: Codable, Equatable, Sendable {
         return ConfigResolver.effective(workspace: ws, profile: prof, global: global)
     }
 
+    /// True if any scope in the lookup chain for `(workspace, profile)` has an unreadable proxy entry or corrupt section.
+    public func hasUnreadableProxy(workspace: String? = nil, profile: String? = nil) -> Bool {
+        if unreadableProxyScopes.contains(.global) { return true }
+        if let profile, unreadableProxyScopes.contains(.profile(profile)) { return true }
+        if let workspace, unreadableProxyScopes.contains(.workspace(workspace)) { return true }
+        return false
+    }
+
     /// Reads `<root>/config.json`. Returns `nil` when the top-level JSON structure is invalid.
-    /// Unknown keys are skipped for forward compatibility; invalid proxy entries in profiles are recorded in `unreadableProxies`.
+    /// Unknown keys are skipped for forward compatibility; invalid proxy entries in any scope are recorded in `unreadableProxyScopes`.
     public static func read(_ data: Data) -> ConfigFile? {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (object["global"] ?? [String: Any]()) is [String: Any],
-              (object["profiles"] ?? [String: Any]()) is [String: Any],
-              (object["workspaces"] ?? [String: Any]()) is [String: Any] else {
-            return nil
-        }
+        guard let object = validatedRootObject(from: data) else { return nil }
         var file = ConfigFile()
-        file.global = parseSection(object["global"] as? [String: Any] ?? [:], profile: nil, into: &file)
+        file.global = parseSection(object["global"] as? [String: Any] ?? [:], scope: .global, into: &file)
         for (name, section) in object["profiles"] as? [String: Any] ?? [:] {
             guard let dict = section as? [String: Any] else {
-                file.unreadableProxies.insert(name)
+                file.unreadableProxyScopes.insert(.profile(name))
                 continue
             }
-            let parsed = parseSection(dict, profile: name, into: &file)
+            let parsed = parseSection(dict, scope: .profile(name), into: &file)
             if !parsed.isEmpty { file.profiles[name] = parsed }
         }
         for (name, section) in object["workspaces"] as? [String: Any] ?? [:] {
-            guard let dict = section as? [String: Any] else { continue }
-            let parsed = parseSection(dict, profile: nil, into: &file)
+            guard let dict = section as? [String: Any] else {
+                file.unreadableProxyScopes.insert(.workspace(name))
+                continue
+            }
+            let parsed = parseSection(dict, scope: .workspace(name), into: &file)
             if !parsed.isEmpty { file.workspaces[name] = parsed }
         }
         return file
@@ -692,7 +618,7 @@ public struct ConfigFile: Codable, Equatable, Sendable {
 
     private static func parseSection(
         _ section: [String: Any],
-        profile: String?,
+        scope: ConfigScope,
         into file: inout ConfigFile
     ) -> [ConfigKey: ConfigValue] {
         var out: [ConfigKey: ConfigValue] = [:]
@@ -718,18 +644,27 @@ public struct ConfigFile: Codable, Equatable, Sendable {
                           let spec = try? JSONDecoder().decode(ProxySpec.self, from: json),
                           (try? spec.validate()) != nil {
                     out[key] = .proxy(spec)
-                } else if let profile {
-                    file.unreadableProxies.insert(profile)
+                } else {
+                    file.unreadableProxyScopes.insert(scope)
                 }
             }
         }
         return out
     }
 
+    private static func validatedRootObject(from data: Data) -> [String: Any]? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (object["global"] ?? [String: Any]()) is [String: Any],
+              (object["profiles"] ?? [String: Any]()) is [String: Any],
+              (object["workspaces"] ?? [String: Any]()) is [String: Any] else {
+            return nil
+        }
+        return object
+    }
+
     private static func parseObject(_ data: Data?) throws -> [String: Any] {
         guard let data else { return [:] }
-        guard read(data) != nil,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let object = validatedRootObject(from: data) else {
             throw Failure(unreadableFile)
         }
         return object

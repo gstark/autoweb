@@ -28,8 +28,6 @@ struct NetworkEntry {
 }
 
 extension TabSession {
-    private static let maxNetworkEntries = 2000
-
     func recordNetwork(_ method: String, _ params: JSONObject) {
         switch method {
         case "Network.requestWillBeSent":
@@ -38,7 +36,7 @@ extension TabSession {
                   let url = req["url"] as? String else { return }
             if let redirect = params["redirectResponse"] as? JSONObject,
                let prevID = networkByCDPID[cdpID],
-               let prevIdx = networkRequests.firstIndex(where: { $0.id == prevID }) {
+               let prevIdx = networkIndex(forID: prevID) {
                 applyResponse(redirect, to: &networkRequests[prevIdx])
                 networkRequests[prevIdx].finished = true
             }
@@ -134,20 +132,36 @@ extension TabSession {
         }
     }
 
+    func networkEntry(forID id: Int) -> NetworkEntry? {
+        networkIndex(forID: id).map { networkRequests[$0] }
+    }
+
+    func clearNetworkLog() {
+        networkRequests.removeAll()
+        networkByCDPID.removeAll()
+        networkTicketByID.removeAll()
+    }
+
     private func appendNetworkEntry(_ entry: NetworkEntry) {
-        networkRequests.append(entry)
+        let (ticket, evicted) = networkRequests.appendWithTicket(entry)
+        networkTicketByID[entry.id] = ticket
         networkByCDPID[entry.cdpRequestID] = entry.id
-        if networkRequests.count > Self.maxNetworkEntries {
-            let dropped = networkRequests.removeFirst()
-            if networkByCDPID[dropped.cdpRequestID] == dropped.id {
-                networkByCDPID[dropped.cdpRequestID] = nil
+        if let evicted {
+            networkTicketByID.removeValue(forKey: evicted.id)
+            if networkByCDPID[evicted.cdpRequestID] == evicted.id {
+                networkByCDPID.removeValue(forKey: evicted.cdpRequestID)
             }
         }
     }
 
+    private func networkIndex(forID id: Int) -> Int? {
+        guard let ticket = networkTicketByID[id] else { return nil }
+        return networkRequests.index(forTicket: ticket)
+    }
+
     private func networkIndex(forCDPID cdpID: String) -> Int? {
         guard let id = networkByCDPID[cdpID] else { return nil }
-        return networkRequests.lastIndex(where: { $0.id == id })
+        return networkIndex(forID: id)
     }
 
     private func applyResponse(_ response: JSONObject, to entry: inout NetworkEntry) {
@@ -189,9 +203,8 @@ extension Browser {
         switch request.command {
         case "net clear":
             let count = session.networkRequests.count
-            session.networkRequests.removeAll()
-            session.networkByCDPID.removeAll()
-            return Response(ok: true, sections: [.result("cleared \(count) request\(count == 1 ? "" : "s")")] + (await context(tab, in: workspace)))
+            session.clearNetworkLog()
+            return await tabReply("cleared \(count) request\(count == 1 ? "" : "s")", tab: tab, in: workspace)
 
         case "net list":
             let filter = request.options["filter"]
@@ -208,80 +221,24 @@ extension Browser {
                 }
                 return true
             }
-            let total = filtered.count
-            let shown = total > limit ? Array(filtered.suffix(limit)) : filtered
-            var lines = shown.map(\.summaryLine)
-            if total > limit {
-                lines.insert("- (\(total - limit) earlier request(s) omitted; --max-results \(total) shows all)", at: 0)
-            }
+            let body = CappedLog<NetworkEntry>.formatList(
+                entries: filtered,
+                limit: limit,
+                itemName: "request",
+                emptyText: "(no requests)",
+                render: \.summaryLine
+            )
             if request.options["clear"] != nil {
-                session.networkRequests.removeAll()
-                session.networkByCDPID.removeAll()
+                session.clearNetworkLog()
             }
-            let body = lines.isEmpty ? "(no requests)" : lines.joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Network", body, format: .lines)] + (await context(tab, in: workspace)))
+            return await tabReply([Section("Network", body, format: .lines)], tab: tab, in: workspace)
 
         case "net show":
-            guard let id = Int(request.args[0]),
-                  let entry = session.networkRequests.first(where: { $0.id == id }) else {
+            guard let id = Int(request.args[0]), let entry = session.networkEntry(forID: id) else {
                 throw Failure("no network request \(request.args[0]); run autoweb net list")
             }
-            let wantReqHeaders = request.options["req-headers"] != nil
-            let wantReqBody = request.options["req-body"] != nil
-            let wantResHeaders = request.options["res-headers"] != nil
-            let wantResBody = request.options["res-body"] != nil
-            let flags = [wantReqHeaders, wantReqBody, wantResHeaders, wantResBody].filter { $0 }.count
-
-            if flags == 1 {
-                if wantReqHeaders {
-                    return Response(ok: true, sections: [.bare(Self.formatHeaders(entry.requestHeaders))] + (await context(tab, in: workspace)))
-                }
-                if wantReqBody {
-                    return Response(ok: true, sections: [.bare(entry.requestBody ?? "(none)", format: .body)] + (await context(tab, in: workspace)))
-                }
-                if wantResHeaders {
-                    return Response(ok: true, sections: [.bare(Self.formatHeaders(entry.responseHeaders))] + (await context(tab, in: workspace)))
-                }
-                let body = await Self.fetchResponseBody(session, cdpRequestID: entry.cdpRequestID) ?? "(none)"
-                return Response(ok: true, sections: [.bare(body, format: .body)] + (await context(tab, in: workspace)))
-            }
-
-            if flags > 1 {
-                var sections: [Section] = []
-                if wantReqHeaders { sections.append(Section("Request Headers", Self.formatHeaders(entry.requestHeaders))) }
-                if wantReqBody { sections.append(Section("Request Body", entry.requestBody ?? "(none)", format: .body)) }
-                if wantResHeaders { sections.append(Section("Response Headers", Self.formatHeaders(entry.responseHeaders))) }
-                if wantResBody {
-                    let body = await Self.fetchResponseBody(session, cdpRequestID: entry.cdpRequestID) ?? "(none)"
-                    sections.append(Section("Response Body", body, format: .body))
-                }
-                return Response(ok: true, sections: sections + (await context(tab, in: workspace)))
-            }
-
-            let responseBody = await Self.fetchResponseBody(session, cdpRequestID: entry.cdpRequestID) ?? "(none)"
-            let statusLine: String
-            if let errorText = entry.errorText {
-                statusLine = "failed: \(errorText)"
-            } else if let status = entry.status {
-                let text = entry.statusText.map { $0.isEmpty ? "" : " \($0)" } ?? ""
-                statusLine = "\(status)\(text)"
-            } else {
-                statusLine = "pending"
-            }
-            let detail = [
-                "\(entry.method) \(entry.url)",
-                "- Status: \(statusLine)",
-                "- Type: \(entry.resourceType)",
-                "#### Request headers",
-                Self.formatHeaders(entry.requestHeaders),
-                "#### Request body",
-                entry.requestBody ?? "(none)",
-                "#### Response headers",
-                Self.formatHeaders(entry.responseHeaders),
-                "#### Response body",
-                responseBody,
-            ].joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Request \(entry.id)", detail, key: "request")] + (await context(tab, in: workspace)))
+            let sections = await Self.networkDetailSections(for: entry, request: request, session: session)
+            return await tabReply(sections, tab: tab, in: workspace)
 
         case "net mock":
             let pattern = request.args[0]
@@ -309,13 +266,13 @@ extension Browser {
                 removeHeaders: removeHeaders
             )
             try await session.cdp.fetch.addMock(mock)
-            return Response(ok: true, sections: [.result("mocked \(pattern)")] + (await context(tab, in: workspace)))
+            return await tabReply("mocked \(pattern)", tab: tab, in: workspace)
 
         case "net mocks":
             let body = session.cdp.fetch.mocks.isEmpty
                 ? "(no active mocks)"
                 : session.cdp.fetch.mocks.map(\.summary).joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Mocks", body, format: .lines)] + (await context(tab, in: workspace)))
+            return await tabReply([Section("Mocks", body, format: .lines)], tab: tab, in: workspace)
 
         case "net unmock":
             let pattern = request.args.first
@@ -327,11 +284,59 @@ extension Browser {
             } else {
                 message = removed == 0 ? "no active mocks to remove" : "removed \(removed) mock\(removed == 1 ? "" : "s")"
             }
-            return Response(ok: true, sections: [.result(message)] + (await context(tab, in: workspace)))
+            return await tabReply(message, tab: tab, in: workspace)
 
         default:
             throw Failure("unknown net command '\(request.command)'")
         }
+    }
+
+    private static func networkDetailSections(for entry: NetworkEntry, request: Request, session: TabSession) async -> [Section] {
+        var requested: [(title: String, body: String, format: Section.Format)] = []
+        if request.options["req-headers"] != nil {
+            requested.append(("Request Headers", formatHeaders(entry.requestHeaders), .text))
+        }
+        if request.options["req-body"] != nil {
+            requested.append(("Request Body", entry.requestBody ?? "(none)", .body))
+        }
+        if request.options["res-headers"] != nil {
+            requested.append(("Response Headers", formatHeaders(entry.responseHeaders), .text))
+        }
+        if request.options["res-body"] != nil {
+            let body = await fetchResponseBody(session, cdpRequestID: entry.cdpRequestID) ?? "(none)"
+            requested.append(("Response Body", body, .body))
+        }
+        if requested.count == 1, let only = requested.first {
+            return [.bare(only.body, format: only.format)]
+        }
+        if requested.count > 1 {
+            return requested.map { Section($0.title, $0.body, format: $0.format) }
+        }
+
+        let responseBody = await fetchResponseBody(session, cdpRequestID: entry.cdpRequestID) ?? "(none)"
+        let statusLine: String
+        if let errorText = entry.errorText {
+            statusLine = "failed: \(errorText)"
+        } else if let status = entry.status {
+            let text = entry.statusText.map { $0.isEmpty ? "" : " \($0)" } ?? ""
+            statusLine = "\(status)\(text)"
+        } else {
+            statusLine = "pending"
+        }
+        let detail = [
+            "\(entry.method) \(entry.url)",
+            "- Status: \(statusLine)",
+            "- Type: \(entry.resourceType)",
+            "#### Request headers",
+            formatHeaders(entry.requestHeaders),
+            "#### Request body",
+            entry.requestBody ?? "(none)",
+            "#### Response headers",
+            formatHeaders(entry.responseHeaders),
+            "#### Response body",
+            responseBody,
+        ].joined(separator: "\n")
+        return [Section("Request \(entry.id)", detail, key: "request")]
     }
 
     private static func formatHeaders(_ headers: [String: String]) -> String {

@@ -581,3 +581,118 @@ import AutowebCore
     try ConfigFile.save(updated, to: target)
     #expect(mode(target.path) == 0o600)
 }
+
+@Test func workspaceNameValidatesAllowedCharactersAndLength() throws {
+    for valid in ["default", "work_1", "a.b-c", "A", String(repeating: "a", count: 64)] {
+        #expect(WorkspaceName.isValid(valid))
+        try WorkspaceName.validate(valid)
+    }
+
+    for invalid in ["", " ", "a b", "a/b", "work:1", String(repeating: "a", count: 65)] {
+        #expect(!WorkspaceName.isValid(invalid))
+        let err = #expect(throws: Failure.self) {
+            try WorkspaceName.validate(invalid)
+        }
+        #expect(err?.description == "a workspace name is 1 to 64 letters, digits, dots, dashes or underscores; not '\(invalid)'")
+    }
+}
+
+@Test func effectiveTabConfigDefaultsMatchConfigKeyDefaults() {
+    let d = EffectiveTabConfig.defaults
+    #expect(ConfigValue.bool(d.autoplay) == ConfigKey.autoplay.defaultValue)
+    #expect(ConfigValue.bool(d.backForwardCache) == ConfigKey.backForwardCache.defaultValue)
+    #expect(ConfigValue.bool(d.backgroundAudio) == ConfigKey.backgroundAudio.defaultValue)
+    #expect(ConfigValue.bool(d.images) == ConfigKey.images.defaultValue)
+    #expect(ConfigValue.bool(d.unload) == ConfigKey.unload.defaultValue)
+    #expect(ConfigValue.int(d.unloadMinutes) == ConfigKey.unloadMinutes.defaultValue)
+    #expect(ConfigValue.int(d.closeUnusedDays) == ConfigKey.closeUnusedDays.defaultValue)
+    #expect(ConfigValue.bool(d.adblock) == ConfigKey.adblock.defaultValue)
+    #expect(ConfigValue.proxy(d.proxy) == ConfigKey.proxy.defaultValue)
+}
+
+@Test func resolvedConfigValueReflectsTypedValueAndDecodesLegacyPayload() throws {
+    var resolved = ResolvedConfig(key: .autoplay, typedValue: .bool(false), source: .default)
+    #expect(resolved.value == "off")
+    resolved.typedValue = .bool(true)
+    #expect(resolved.value == "on")
+
+    // Encoding omits redundant stored `value`, while decoding tolerates older JSON that included it.
+    let encoded = try JSONEncoder().encode(resolved)
+    let raw = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    #expect(raw["value"] == nil)
+    #expect(try JSONDecoder().decode(ResolvedConfig.self, from: encoded) == resolved)
+
+    let legacy = Data(#"{"key":"unload-minutes","value":"stale","typedValue":45,"source":{"global":{}}}"#.utf8)
+    let decoded = try JSONDecoder().decode(ResolvedConfig.self, from: legacy)
+    #expect(decoded.key == .unloadMinutes)
+    #expect(decoded.typedValue == .int(45))
+    #expect(decoded.value == "45")
+    #expect(decoded.source == .global)
+}
+
+@Test func configFileTracksUnreadableProxiesAcrossAllScopes() throws {
+    let raw = Data(#"""
+    {
+      "global": {
+        "proxy": {"kind": "ftp", "host": "bad-global", "port": 21}
+      },
+      "profiles": {
+        "ok-prof": { "autoplay": true },
+        "bad-prof": { "proxy": 123 },
+        "corrupt-prof": "not-an-object"
+      },
+      "workspaces": {
+        "ok-ws": { "images": false },
+        "bad-ws": { "proxy": {"kind": "http", "host": "", "port": 0} },
+        "corrupt-ws": [1, 2, 3]
+      }
+    }
+    """#.utf8)
+
+    let parsed = try #require(ConfigFile.read(raw))
+    #expect(parsed.unreadableProxyScopes == [
+        .global,
+        .profile("bad-prof"),
+        .profile("corrupt-prof"),
+        .workspace("bad-ws"),
+        .workspace("corrupt-ws"),
+    ])
+    #expect(parsed.unreadableProxies == ["bad-prof", "corrupt-prof"])
+    #expect(parsed.hasUnreadableProxy())
+    #expect(parsed.hasUnreadableProxy(workspace: "ok-ws", profile: "ok-prof"))
+
+    // Without a broken global proxy, checks isolate to the requested workspace/profile.
+    let scoped = Data(#"""
+    {
+      "profiles": {
+        "ok-prof": { "autoplay": true },
+        "bad-prof": { "proxy": "not-direct" }
+      },
+      "workspaces": {
+        "ok-ws": { "images": true },
+        "bad-ws": { "proxy": {"kind": "http", "host": "x", "port": 99999} },
+        "corrupt-ws": 99
+      }
+    }
+    """#.utf8)
+
+    let parsedScoped = try #require(ConfigFile.read(scoped))
+    #expect(parsedScoped.unreadableProxyScopes == [
+        .profile("bad-prof"),
+        .workspace("bad-ws"),
+        .workspace("corrupt-ws"),
+    ])
+    #expect(!parsedScoped.hasUnreadableProxy(workspace: "ok-ws", profile: "ok-prof"))
+    #expect(parsedScoped.hasUnreadableProxy(workspace: "ok-ws", profile: "bad-prof"))
+    #expect(parsedScoped.hasUnreadableProxy(workspace: "bad-ws", profile: "ok-prof"))
+    #expect(parsedScoped.hasUnreadableProxy(workspace: "corrupt-ws", profile: "ok-prof"))
+}
+
+@Test func configFileSettingRejectsNonObjectTopLevelSections() {
+    for corrupt in [#"{"global": 5}"#, #"{"profiles": []}"#, #"{"workspaces": "bad"}"#, #"[]"#] {
+        #expect(ConfigFile.read(Data(corrupt.utf8)) == nil)
+        #expect(throws: Failure.self) {
+            _ = try ConfigFile.setting(.autoplay, to: .bool(true), scope: .global, in: Data(corrupt.utf8))
+        }
+    }
+}

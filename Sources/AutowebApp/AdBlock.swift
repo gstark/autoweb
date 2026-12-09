@@ -132,7 +132,7 @@ extension Browser {
         }
         let workspace = model.workspace(named: request.workspace)
         let profile = request.profile ?? workspace?.profileName
-        let on = profiles.config.hierarchy().effective(workspace: request.workspace, profile: profile).adblock
+        let on = config.hierarchy().effective(workspace: request.workspace, profile: profile).adblock
         var fields = ["- Workspace: \(request.workspace)"]
         // Off and never compiled: status must not pay for a compile that nothing will use.
         if let filter = on ? await adBlocker.filter() : adBlocker.cachedFilter {

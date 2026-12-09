@@ -22,7 +22,8 @@ protocol TabHost: AnyObject {
     /// The stored login for the profile's proxy, when the proxy asks for one.
     func proxyCredentials(for tab: Tab) -> (username: String, password: String)?
     /// The proxy the tab's requests go through, for requests autoweb makes on the tab's behalf.
-    func fetchProxyPolicy(for tab: Tab) -> FetchProxyPolicy
+    /// Returns nil when config.json or a proxy entry is unreadable so requests fail closed.
+    func fetchProxyPolicy(for tab: Tab) -> FetchProxyPolicy?
 }
 
 /// The state of a tab that exists only while it has a browser. `Tab.unload()` and `Tab.finishClose()` drop the whole
@@ -40,7 +41,11 @@ final class TabSession {
     /// The highest ref any frame of this tab handed out. Every frame starts counting above it, so refs never collide.
     var refSeed = 0
     /// Refs that live in a frame the page's own scripts cannot reach (a cross-origin iframe), and that frame.
-    var frameRefs: [String: FrameHandle] = [:]
+    /// Bounded with FIFO eviction so recent refs remain valid instead of clearing every ref at once.
+    private(set) var frameRefs: [String: FrameHandle] = [:]
+    private var frameRefOrder: [String] = []
+    private var frameRefHead = 0
+    static let maxFrameRefs = 20_000
     /// The last snapshot of each target ("" is the whole page), for `snapshot --diff`.
     var snapshots: [String: (doc: String, tree: String)] = [:]
     /// The agent's pointer in viewport coordinates; nil until the first move, which comes in from an edge.
@@ -53,10 +58,11 @@ final class TabSession {
     var dialog: PendingDialog?
     /// Files for the page's next file chooser (`upload` on a button that opens one).
     var uploadFiles: [String]?
-    var consoleMessages: [ConsoleEntry] = []
+    var consoleMessages = CappedLog<ConsoleEntry>(capacity: 1000)
     var unreadConsoleErrors = 0
-    var networkRequests: [NetworkEntry] = []
+    var networkRequests = CappedLog<NetworkEntry>(capacity: 2000)
     var networkByCDPID: [String: Int] = [:]
+    var networkTicketByID: [Int: Int] = [:]
     var nextNetworkID = 1
     var emulation = ViewportEmulation()
     /// Requests the workspace's ad blocking failed in this tab.
@@ -132,6 +138,36 @@ final class TabSession {
     /// the page fails the call, and the script stays for `Tab.answerDialog` to try again.
     func removeSessionRestoreScript() async {
         await cdp.scripts.remove(key: Self.sessionRestoreScript)
+    }
+
+    /// Records a ref's owning cross-origin frame, evicting only the oldest entries past `maxFrameRefs`.
+    func recordFrameRef(_ ref: String, in frame: FrameHandle) {
+        if frameRefs[ref] == nil {
+            frameRefOrder.append(ref)
+        }
+        frameRefs[ref] = frame
+        while frameRefs.count > Self.maxFrameRefs, frameRefHead < frameRefOrder.count {
+            let oldest = frameRefOrder[frameRefHead]
+            frameRefHead += 1
+            frameRefs.removeValue(forKey: oldest)
+        }
+        if frameRefHead > 4096 && frameRefHead * 2 >= frameRefOrder.count {
+            frameRefOrder.removeFirst(frameRefHead)
+            frameRefHead = 0
+        }
+    }
+
+    func removeFrameRef(_ ref: String) {
+        frameRefs.removeValue(forKey: ref)
+    }
+
+    func pruneFrameRefs(keeping liveFrames: Set<FrameHandle>) {
+        guard !frameRefs.isEmpty else { return }
+        frameRefs = frameRefs.filter { liveFrames.contains($0.value) }
+        if frameRefs.isEmpty {
+            frameRefOrder.removeAll()
+            frameRefHead = 0
+        }
     }
 
     /// Drops the probe of the page the tab leaves and its redirect context.

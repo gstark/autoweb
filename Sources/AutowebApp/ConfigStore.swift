@@ -8,6 +8,7 @@ import Foundation
 /// The same file holds the `config` hierarchy (`global`, `profiles.<name>`, `workspaces.<name>`) that `ConfigFile`
 /// reads. Every write here starts from the file on disk and changes only its own keys, so a profile's proxy or the
 /// extension list never wipes a value that `autoweb config set` or the Settings tab wrote.
+@MainActor
 final class ConfigStore {
     struct ProfileConfig: Codable, Equatable {
         /// Holds the password too, which is why the file is 0600.
@@ -54,17 +55,48 @@ final class ConfigStore {
 
     private let file: URL
     private(set) var config: Config
+    private(set) var configFile: ConfigFile
+    /// True when `config.json` existed on disk (or could not be read) and failed to parse; proxy checks fail closed.
+    private(set) var loadFailed: Bool
 
     init(file: URL) {
         self.file = file
-        // A missing file is a fresh root. A damaged one must not take the app down.
-        config = Self.decode(FileManager.default.contents(atPath: file.path))
+        // A missing file is a fresh root. A damaged one must not take the app down, but proxy checks fail closed.
+        do {
+            if let data = try POSIXIO.readDataOrMissing(at: file) {
+                if let parsed = ConfigFile.read(data) {
+                    self.configFile = parsed
+                    self.config = Self.decode(data)
+                    self.loadFailed = false
+                } else {
+                    self.configFile = ConfigFile()
+                    self.config = Config()
+                    self.loadFailed = true
+                }
+            } else {
+                self.configFile = ConfigFile()
+                self.config = Config()
+                self.loadFailed = false
+            }
+        } catch {
+            self.configFile = ConfigFile()
+            self.config = Config()
+            self.loadFailed = true
+        }
     }
 
     var profileNames: [String] { Array(config.profiles.keys) }
 
     func proxy(for profile: String) -> ProxySpec? {
         config.profiles[profile]?.proxy
+    }
+
+    /// Returns the profile's proxy or fails closed when `config.json` (or this profile's / global proxy) is unreadable.
+    func checkedProxy(for profile: String) throws -> ProxySpec? {
+        if loadFailed || configFile.hasUnreadableProxy(profile: profile) {
+            throw Failure("config.json has an unreadable proxy for profile \(profile); fix or remove it before opening this profile")
+        }
+        return proxy(for: profile)
     }
 
     func setProxy(_ proxy: ProxySpec?, for profile: String) throws {
@@ -92,18 +124,25 @@ final class ConfigStore {
         try update { try ConfigFile.setting(key, to: value, scope: scope, in: $0) }
     }
 
-    /// The `config` hierarchy as it is on disk now; an empty one when the file is missing or unreadable.
+    /// The cached `config` hierarchy in memory; does no disk I/O.
     func hierarchy() -> ConfigFile {
-        FileManager.default.contents(atPath: file.path).flatMap(ConfigFile.read) ?? ConfigFile()
+        configFile
     }
 
     /// Reads the file, applies `change`, and writes it 0600. Memory changes only after the write, so a failed save
     /// never leaves the two different.
     private func update(_ change: (Data?) throws -> Data) throws {
-        let current = FileManager.default.contents(atPath: file.path)
+        let current = try POSIXIO.readDataOrMissing(at: file)
         let updated = try change(current)
         try PrivateFile.write(updated, toPath: file.path)
         config = Self.decode(updated)
+        if let parsed = ConfigFile.read(updated) {
+            configFile = parsed
+            loadFailed = false
+        } else {
+            configFile = ConfigFile()
+            loadFailed = true
+        }
     }
 
     private static func object(_ data: Data?) throws -> [String: Any] {
@@ -126,5 +165,88 @@ private struct Lenient<Value: Decodable>: Decodable {
 
     init(from decoder: Decoder) throws {
         value = try? Value(from: decoder)
+    }
+}
+
+// MARK: - config commands
+
+extension Browser {
+    func configCommand(_ request: Request) async throws -> Response {
+        let response = try configNow(request)
+        // `adblock` takes effect on the tabs before the reply, so the next command's page is already filtered.
+        if request.command != "config get", request.command != "config list" { await syncAdBlock() }
+        return response
+    }
+
+    private func configNow(_ request: Request) throws -> Response {
+        if request.command == "config list" {
+            let (workspace, profile) = try configTarget(request)
+            let file = config.hierarchy()
+            let lines = ConfigResolver.resolveAll(
+                workspace: ScopedConfig(name: workspace, values: file.workspaces[workspace] ?? [:]),
+                profile: profile.map { ScopedConfig(name: $0, values: file.profiles[$0] ?? [:]) },
+                global: file.global
+            ).map(ConfigResolver.formatLine)
+            return Response(ok: true, sections: [
+                Section("Config", lines.joined(separator: "\n"), format: .lines),
+                Section("Scope", "- Workspace: \(workspace)\n- Profile: \(profile ?? "none (ephemeral)")", format: .fields, context: true),
+            ])
+        }
+        let key = try ConfigKey.parse(request.args[0])
+        switch request.command {
+        case "config get":
+            let (workspace, profile) = try configTarget(request)
+            let resolved = config.hierarchy().resolve(key: key, workspace: workspace, profile: profile)
+            let fields = ["- Source: \(resolved.source)", "- Meaning: \(key.meaning(for: resolved.typedValue))"]
+            return Response(ok: true, sections: [.result(resolved.value), Section("Config", fields.joined(separator: "\n"), format: .fields, context: true)])
+        case "config set":
+            var value = try ConfigValue.validate(key: key, rawValue: request.args[1])
+            if case .proxy(var spec?) = value, let password = request.options["proxy-password"] {
+                spec.password = password
+                value = .proxy(spec)
+            }
+            let scope = try configScope(request)
+            try setConfig(key, value, scope: scope)
+            return Response(ok: true, sections: [.result("\(key)=\(value.displayValue) for \(scope)")])
+        default:
+            let scope = try configScope(request)
+            try setConfig(key, nil, scope: scope)
+            return Response(ok: true, sections: [.result("removed \(key) from \(scope)")])
+        }
+    }
+
+    /// Writes one setting and applies what takes effect at once: a profile's proxy, and the tabs' mute.
+    func setConfig(_ key: ConfigKey, _ value: ConfigValue?, scope: ConfigScope) throws {
+        try config.set(key, to: value, scope: scope)
+        switch key {
+        case .proxy:
+            if case .profile(let name) = scope, let profile = profiles.loaded(name) {
+                try profiles.apply(config.proxy(for: name), to: profile)
+            }
+        case .backgroundAudio:
+            for workspace in model.workspaces {
+                let muted = !effectiveConfig(for: workspace).backgroundAudio
+                for tab in workspace.tabs where !tab.muteSetByPerson { tab.isMuted = muted }
+            }
+        default:
+            break
+        }
+    }
+
+    /// The workspace and the profile `config get` and `config list` resolve for: -p, else the open workspace's.
+    private func configTarget(_ request: Request) throws -> (workspace: String, profile: String?) {
+        if let profile = request.profile { try ProfileStore.checkName(profile) }
+        return (request.workspace, request.profile ?? model.workspace(named: request.workspace)?.profileName)
+    }
+
+    /// Where `config set` and `config unset` write: --global, else -p's profile, else the workspace.
+    private func configScope(_ request: Request) throws -> ConfigScope {
+        if request.options["global"] != nil { return .global }
+        if let profile = request.profile {
+            try ProfileStore.checkName(profile)
+            return .profile(profile)
+        }
+        try WorkspaceName.validate(request.workspace)
+        return .workspace(request.workspace)
     }
 }

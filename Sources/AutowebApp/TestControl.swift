@@ -1,9 +1,9 @@
 import AppKit
+import AutowebCore
 import CEFBridge
 
 // The CLI socket does not exist yet, so the selftest drives profiles through distributed notifications. Any local
-// process can post one, so production builds must never listen: start(...) does nothing unless the bundle ID ends
-// with .test.
+// process can post one, so production builds must never listen: start(...) does nothing unless this is a `.test` build.
 //
 // userInfo["command"] is one line:
 //   open <id> <persistent:name|ephemeral:name> <url>   adds an inactive browser to the window
@@ -11,6 +11,7 @@ import CEFBridge
 //   proxy <persistent:name|ephemeral:name> <server|direct>
 //   cdp <id> <method> [<json params>]                  runs a DevTools method through CEF's in-process agent
 // Each command writes one stderr line: "autoweb: control <line> ok" or "autoweb: control <line> error=<message>".
+@MainActor
 final class TestControl: NSObject {
     private let window: NSWindow
     private let profiles: ProfileStore
@@ -23,7 +24,8 @@ final class TestControl: NSObject {
     }
 
     static func start(window: NSWindow, mainView: AWBrowserView, profiles: ProfileStore) -> TestControl? {
-        guard let bundleID = Bundle.main.bundleIdentifier, bundleID.hasSuffix(".test") else {
+        let bundleID = Autoweb.bundleIdentifier
+        guard Autoweb.isTestBuild(bundleID) else {
             return nil
         }
         let control = TestControl(window: window, mainView: mainView, profiles: profiles)
@@ -62,24 +64,24 @@ final class TestControl: NSObject {
             let profile = try profiles.profile(for: words[1])
             var message: NSString?
             if !profile.setProxyServer(words[2] == "direct" ? nil : words[2], error: &message) {
-                throw AutowebError((message as String?) ?? "the proxy was refused")
+                throw Failure((message as String?) ?? "the proxy was refused")
             }
         default:
-            throw AutowebError(
+            throw Failure(
                 "unknown command; use open <id> <profile> <url>, show <id>, proxy <profile> <server|direct>, or cdp <id> <method> [<json>]")
         }
     }
 
     private func open(id: String, spec: String, url: String) throws {
         guard ProfileStore.isValidName(id) else {
-            throw AutowebError("a browser id matches [a-z0-9][a-z0-9-]{0,31}, not '\(id)'")
+            throw Failure("a browser id matches [a-z0-9][a-z0-9-]{0,31}, not '\(id)'")
         }
         guard views[id] == nil else {
-            throw AutowebError("browser \(id) is already open")
+            throw Failure("browser \(id) is already open")
         }
         let profile = try profiles.profile(for: spec)
         guard let content = window.contentView else {
-            throw AutowebError("the window has no content view")
+            throw Failure("the window has no content view")
         }
         let view = AWBrowserView(frame: content.bounds, url: url, profile: profile)
         content.addSubview(view)
@@ -88,7 +90,7 @@ final class TestControl: NSObject {
 
     private func show(id: String) throws {
         guard let shown = views[id] else {
-            throw AutowebError("no browser \(id)")
+            throw Failure("no browser \(id)")
         }
         for (_, view) in views where view !== shown {
             view.isActive = false
@@ -98,7 +100,7 @@ final class TestControl: NSObject {
 
     private func cdp(id: String, method: String, paramsJSON: String?) throws {
         guard let view = views[id] else {
-            throw AutowebError("no browser \(id)")
+            throw Failure("no browser \(id)")
         }
         view.executeDevToolsMethod(method, paramsJSON: paramsJSON) { ok, resultJSON in
             let compact = resultJSON

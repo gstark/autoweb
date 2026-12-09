@@ -19,12 +19,12 @@ extension Browser {
             // Refs last as long as their element, so an unchanged line is the same element; another document is all new.
             if let last, last.doc == snapshot.doc {
                 let changes = Snapshot.diff(from: last.tree, to: snapshot.tree) ?? "no changes since the last snapshot"
-                return Response(ok: true, sections: [Section("Snapshot", changes)] + (await context(tab, in: workspace)))
+                return await tabReply([Section("Snapshot", changes)], tab: tab, in: workspace)
             }
             note = "no earlier snapshot of this page, so this is all of it"
         }
         let tree = snapshot.tree.isEmpty ? "(nothing visible)" : snapshot.tree
-        return Response(ok: true, sections: [Section("Snapshot", tree)] + (await context(tab, in: workspace, note: note)))
+        return await tabReply([Section("Snapshot", tree)], tab: tab, in: workspace, note: note)
     }
 
     func find(_ request: Request) async throws -> Response {
@@ -40,7 +40,7 @@ extension Browser {
             throw Failure("nothing on the page matches \(query.debugDescription)")
         }
         let note = "\(found.matches) line\(found.matches == 1 ? "" : "s") match \(query.debugDescription)"
-        return Response(ok: true, sections: [Section("Matches", found.tree)] + (await context(tab, in: workspace, note: note)))
+        return await tabReply([Section("Matches", found.tree)], tab: tab, in: workspace, note: note)
     }
 
     func markdown(_ request: Request) async throws -> Response {
@@ -79,7 +79,7 @@ extension Browser {
             notes.append("\(dropped) inline image\(dropped == 1 ? "" : "s") from data: URLs left out")
         }
         let note = notes.isEmpty ? nil : notes.joined(separator: "; ")
-        return Response(ok: true, sections: [Section("Markdown", text)] + (await context(tab, in: workspace, note: note)))
+        return await tabReply([Section("Markdown", text)], tab: tab, in: workspace, note: note)
     }
 
     func evaluate(_ request: Request) async throws -> Response {
@@ -113,14 +113,12 @@ extension Browser {
 
     /// The page's tree, or one target's, with every cross-origin frame's tree put in under its iframe.
     func snapshotTree(_ tab: Tab, target: String?, limit: Int) async throws -> (doc: String, tree: String) {
-        let session = try tab.loadedSession()
         var frame: FrameHandle?
         var ref: String?
         if let target {
             let located = try await locate(tab, target)
             (frame, ref) = (located.frame, located.ref)
         }
-        if session.frameRefs.count > 20_000 { session.frameRefs.removeAll() }
         var paths: [[Int]: FrameHandle]?
         return try await frameTree(tab, ref, in: frame, paths: &paths, expect: nil, limit: limit)
     }
@@ -137,7 +135,7 @@ extension Browser {
                                              timeout: frame == nil ? .seconds(30) : .seconds(5))
         if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         if let expect, reply.path != expect { throw Failure("the frame moved") }
-        if let frame { for ref in reply.refs ?? [] { session.frameRefs[ref] = frame } }
+        if let frame { for ref in reply.refs ?? [] { session.recordFrameRef(ref, in: frame) } }
         guard !reply.frames.isEmpty else { return (reply.doc ?? "", reply.tree) }
         if paths == nil { paths = await framePaths(tab) }
         var lines: [String] = []
@@ -158,15 +156,23 @@ extension Browser {
 
     /// Every frame below the page by its place in the frame tree (indexes into `window.frames` from the top).
     private func framePaths(_ tab: Tab) async -> [[Int]: FrameHandle] {
-        var found: [[Int]: FrameHandle] = [:]
-        guard let session = tab.session else { return found }
-        for frame in (try? await session.cdp.frames()) ?? [] {
-            guard let path = try? await session.cdp.evaluate(PageScripts.framePath(), as: [Int].self, in: frame, timeout: .seconds(2)) else {
-                continue
+        guard let session = tab.session, let frames = try? await session.cdp.frames(), !frames.isEmpty else { return [:] }
+        session.pruneFrameRefs(keeping: Set(frames))
+        return await withTaskGroup(of: ([Int], FrameHandle)?.self) { group in
+            for frame in frames {
+                group.addTask {
+                    guard let path = try? await session.cdp.evaluate(PageScripts.framePath(), as: [Int].self, in: frame, timeout: .seconds(2)) else {
+                        return nil
+                    }
+                    return (path, frame)
+                }
             }
-            found[path] = frame
+            var found: [[Int]: FrameHandle] = [:]
+            for await item in group {
+                if let (path, frame) = item { found[path] = frame }
+            }
+            return found
         }
-        return found
     }
 
     // MARK: Targets
@@ -176,49 +182,82 @@ extension Browser {
     /// must match one element in all of them together.
     func locate(_ tab: Tab, _ target: String) async throws -> (frame: FrameHandle?, ref: String) {
         let session = try tab.loadedSession()
-        let selector = try TargetSelector.parse(target)
+        let selector: TargetSelector
+        do {
+            selector = try TargetSelector.parse(target)
+        } catch let failure as Failure {
+            throw PageError.invalidSelector(failure.description)
+        }
         if case .ref(let ref) = selector.kind, selector.nth == nil {
             return (session.frameRefs[ref], ref)
         }
-        var replies: [(frame: FrameHandle?, reply: ResolveReply)] = [(nil, try await resolve(tab, selector, in: nil))]
-        for frame in (try? await session.cdp.frames()) ?? [] {
-            // A frame its parent can reach was already searched through the parent.
-            guard (try? await session.cdp.evaluate(Self.foreignFrame, in: frame, timeout: .seconds(2))) == "foreign",
-                  let reply = try? await resolve(tab, selector, in: frame) else { continue }
-            replies.append((frame, reply))
+        let frames = (try? await session.cdp.frames()) ?? []
+        let mainReply: ResolveReply
+        let childReplies: [(index: Int, frame: FrameHandle, reply: ResolveReply)]
+        if frames.isEmpty {
+            mainReply = try await resolve(tab, selector, in: nil)
+            childReplies = []
+        } else {
+            async let main = resolve(tab, selector, in: nil)
+            async let children: [(index: Int, frame: FrameHandle, reply: ResolveReply)] = withTaskGroup(
+                of: (Int, FrameHandle, ResolveReply)?.self
+            ) { group in
+                for (index, frame) in frames.enumerated() {
+                    group.addTask {
+                        // A frame its parent can reach was already searched through the parent.
+                        guard (try? await session.cdp.evaluate(Self.foreignFrame, in: frame, timeout: .seconds(2))) == "foreign",
+                              let reply = try? await self.resolve(tab, selector, in: frame) else { return nil }
+                        return (index, frame, reply)
+                    }
+                }
+                var results: [(Int, FrameHandle, ResolveReply)] = []
+                for await item in group {
+                    if let item { results.append(item) }
+                }
+                return results.sorted { $0.0 < $1.0 }
+            }
+            mainReply = try await main
+            childReplies = await children
         }
+        var replies: [(frame: FrameHandle?, reply: ResolveReply)] = [(nil, mainReply)]
+        replies.append(contentsOf: childReplies.map { ($0.frame, $0.reply) })
+
         if let ambiguous = replies.first(where: { $0.reply.isAmbiguous }) {
-            throw Failure(ambiguous.reply.error ?? "\(target) matches more than one element")
+            throw PageError.ambiguousTarget(ambiguous.reply.error ?? "\(target) matches more than one element")
         }
         let found = replies.filter { $0.reply.ok && $0.reply.ref != nil }
         if found.count > 1 {
             let labels = found.prefix(5).map { "\($0.reply.role ?? "element") \(($0.reply.name ?? "").debugDescription) [ref=\($0.reply.ref!)]" }
-            throw Failure("\(target) matches \(found.count) elements in different frames: \(labels.joined(separator: "; ")). "
+            throw PageError.ambiguousTarget("\(target) matches \(found.count) elements in different frames: \(labels.joined(separator: "; ")). "
                 + "Be more specific or use a ref from snapshot")
         }
         guard let hit = found.first, let ref = hit.reply.ref else {
-            throw Failure(replies[0].reply.error ?? "no element matches \(target)")
+            let message = replies[0].reply.error ?? "no element matches \(target)"
+            throw PageError.fromPageScript(message)
         }
-        if let frame = hit.frame { session.frameRefs[ref] = frame }
+        if let frame = hit.frame { session.recordFrameRef(ref, in: frame) }
         return (hit.frame, ref)
     }
 
     private func resolve(_ tab: Tab, _ selector: TargetSelector, in frame: FrameHandle?) async throws -> ResolveReply {
         let session = try tab.loadedSession()
-        let reply = try await session.cdp.evaluate(PageScripts.resolveTarget(selector, refSeed: session.refSeed), as: ResolveReply.self,
-                                                   in: frame, timeout: .seconds(5))
+        let reply = try await evalPageScript(tab, PageScripts.resolveTarget(selector, refSeed: session.refSeed),
+                                             as: ResolveReply.self, in: frame, ref: nil, timeout: .seconds(5))
         if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         return reply
     }
 
-    /// Runs a page script in a frame. A ref whose frame has gone (it navigated or was removed) reads as a stale ref.
+    /// Runs a page script in a frame. Translates CDP frame/context errors into typed `PageError`s at this single boundary.
     func run(_ tab: Tab, _ script: String, in frame: FrameHandle?, ref: String?, timeout: Duration = .seconds(30)) async throws -> String {
         let session = try tab.loadedSession()
         do {
             return try await session.cdp.evaluate(script, in: frame, timeout: timeout)
-        } catch let failure as Failure where frame != nil && failure.description == "the frame is gone" {
-            if let ref { session.frameRefs[ref] = nil }
-            throw Failure("ref \(ref ?? "") not found: the page changed; take a new snapshot")
+        } catch let failure as Failure {
+            let translated = PageError.fromCDP(failure, hasFrame: frame != nil, ref: ref)
+            if case PageError.staleRef = translated, let ref {
+                session.removeFrameRef(ref)
+            }
+            throw translated
         }
     }
 
