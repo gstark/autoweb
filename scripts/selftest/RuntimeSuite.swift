@@ -4,18 +4,11 @@ import Foundation
 // The product path end to end: the autoweb CLI inside Autoweb.app talks to the app over autoweb.sock. No CDP port and
 // no control channel: everything goes through CLI commands, and the local origin and proxy servers see the result.
 // Part A lets the CLI launch the app itself. Part B launches it with a stderr log, so the clean shutdown can be read.
-func runRuntimeSuite(appPath: String, appID: String) {
-    print("== runtime")
-    let tempBase = "/tmp/aw-selftest-runtime-\(getpid())"
-    let rootA = "\(tempBase)/a"
-    let rootB = "\(tempBase)/b"
-    let stderrB = "\(tempBase)/stderr-b.log"
-    let exePattern = "\(appPath)/Contents/MacOS/Autoweb"
-    defer {
-        for pid in matchingPIDs(pattern: appPath) { kill(pid, SIGKILL) }
-        removeTempDir(tempBase)
-    }
-    try? FileManager.default.createDirectory(atPath: tempBase, withIntermediateDirectories: true)
+func runRuntimeSuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "runtime", appPath: args.appPath, appID: args.appID)
+    defer { ctx.cleanup() }
+    let rootA = "\(ctx.tempBase)/a"
+    let rootB = ctx.root
 
     let origin: TestHTTPServer
     let proxy: TestHTTPServer
@@ -31,77 +24,40 @@ func runRuntimeSuite(appPath: String, appID: String) {
         _ = proxy.stop()
     }
     func at(_ path: String) -> String { "http://127.0.0.1:\(origin.port)\(path)" }
-
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let tracker = WindowTracker()
-    sampler.start()
-    var asns: [String?] = []
-    func sample(_ stage: String) {
-        tracker.sample(stage: stage, appPIDs: Set(matchingPIDs(pattern: appPath)))
-    }
-    // LaunchServices forgets an app's ASN once it exits, so it is learned while the app runs.
-    func learnASN() -> pid_t? {
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline {
-            if let pid = matchingPIDs(pattern: exePattern).first, let asn = runningASN(pid: pid) {
-                asns.append(asn)
-                return pid
-            }
-            usleep(50_000)
-        }
-        asns.append(nil)
-        return nil
-    }
-    func waitUntilGone(_ seconds: TimeInterval) -> [pid_t] {
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
-            if matchingPIDs(pattern: appPath).isEmpty { return [] }
-            usleep(100_000)
-        }
-        return matchingPIDs(pattern: appPath)
-    }
+    // A name only Chrome's resolver knows: the host rule maps it to the local origin, so the proxy checks need no
+    // internet, and the name is not loopback, which Chrome would send direct past any proxy.
+    func proxied(_ id: String) -> String { "http://proxy-target.test:\(origin.port)/?b=\(id)" }
 
     // MARK: A. The CLI launches the app in the background.
-    let cliA = RuntimeCLI(path: "\(appPath)/Contents/Helpers/autoweb", root: rootA)
+    let cliA = ctx.cli(root: rootA)
     let launched = cliA.run("open", at("/?b=launch"))
-    let pidA = learnASN()
+    let pidA = ctx.learnASN()
     check("cli-auto-launch", {
         guard launched.status == 0 else { return "open exited \(launched.status): \(launched.stderr)" }
         guard pidA != nil else { return "no Autoweb process (or no ASN) after the CLI launched it" }
         guard launched.stdout.contains("- Title: origin launch") else { return "unexpected reply: \(launched.stdout)" }
         return origin.requests.contains { $0.hasSuffix(" get launch") } ? nil : "the origin never saw the page load"
     }())
-    sample("after-auto-launch")
+    ctx.sample("after-auto-launch")
     let version = cliA.run("version")
     check("version", version.status == 0 && version.stdout.contains("### CLI\nautoweb ") && version.stdout.contains("### App\nAutoweb ")
         ? nil : "version printed '\(version.stdout)' (stderr '\(version.stderr)')")
-    let quitA = cliA.run("quit")
+    // The CLI launched this one without a stderr log, so there is no shutdown line to read.
     check("auto-launched-quit", {
-        guard quitA.status == 0 else { return "quit exited \(quitA.status): \(quitA.stderr)" }
-        let left = waitUntilGone(15)
-        return left.isEmpty ? nil : "Autoweb processes still running after quit: \(left)"
+        let quit = cliA.run("quit")
+        guard quit.status == 0 else { return "quit exited \(quit.status): \(quit.stderr)" }
+        return waitUntil(timeout: 15) { matchingPIDs(pattern: args.appPath).isEmpty }
+            ? nil : "Autoweb processes still running after quit: \(matchingPIDs(pattern: args.appPath))"
     }())
 
     // MARK: B. One instance with a stderr log carries the rest.
-    try? FileManager.default.createDirectory(atPath: rootB, withIntermediateDirectories: true)
-    let opened = runProcess("/usr/bin/open", ["-g", "-n", "--env", "AUTOWEB_ROOT=\(rootB)", "--stderr", stderrB, appPath])
-    let socketReady: Bool = {
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if FileManager.default.fileExists(atPath: "\(rootB)/autoweb.sock") { return true }
-            usleep(100_000)
-        }
-        return false
-    }()
-    guard opened.status == 0, socketReady, learnASN() != nil else {
-        fail("launch", "open exited \(opened.status), socket ready \(socketReady): \(opened.stderr) \(readFileText(stderrB))")
-        reportWindowNeverRaised(tracker)
-        reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    guard ctx.launchProductApp(root: rootB, extraArgs: ["--host-resolver-rules=MAP proxy-target.test 127.0.0.1"],
+                               checkName: "launch") != nil else {
+        ctx.finish()
         return
     }
-    let cli = RuntimeCLI(path: "\(appPath)/Contents/Helpers/autoweb", root: rootB)
-    sample("after-launch")
+    let cli = ctx.cli(root: rootB)
+    ctx.sample("after-launch")
 
     // MARK: Named profiles are shared; a workspace without one keeps nothing.
     check("shared-profile-cookies", {
@@ -133,7 +89,7 @@ func runRuntimeSuite(appPath: String, appID: String) {
         let res = cli.run("-w", "ws1", "-p", "other", "tab", "list")
         return res.status != 0 && res.stderr.contains("uses profile shared") ? nil : "expected a refusal, got \(res.status): \(res.stdout) \(res.stderr)"
     }())
-    sample("after-profiles")
+    ctx.sample("after-profiles")
 
     // MARK: A named profile's proxy applies live, fails closed, and keeps its password out of every reply and log.
     check("proxy-password-redacted", {
@@ -148,43 +104,44 @@ func runRuntimeSuite(appPath: String, appID: String) {
         let config = "\(rootB)/config.json"
         let log = "\(rootB)/logs/commands.log"
         guard readFileText(config).contains("hunter2") else { return "config.json does not keep the password the proxy needs" }
-        for file in [config, log] {
-            let mode = ((try? FileManager.default.attributesOfItem(atPath: file))?[.posixPermissions] as? Int) ?? -1
-            if mode != 0o600 { return "\(file) has mode \(String(mode, radix: 8)), expected 600" }
+        for file in [config, log] where fileMode(file) != 0o600 {
+            return "\(file) has mode \(octal(fileMode(file))), expected 600"
         }
         let leaks = [set.stdout, set.stderr, list.stdout, readFileText(log)].filter { $0.contains("hunter2") }
         return leaks.isEmpty ? nil : "the password appears in \(leaks.count) reply or log text(s)"
     }())
     check("proxy-live", {
-        let ws1 = cli.run("-w", "ws1", "tab", "new", "http://example.com/?rt=1")
-        let ws2 = cli.run("-w", "ws2", "tab", "new", "http://example.com/?rt=2")
+        let ws1 = cli.run("-w", "ws1", "tab", "new", proxied("rt1"))
+        let ws2 = cli.run("-w", "ws2", "tab", "new", proxied("rt2"))
         guard ws1.stdout.contains("- Title: via-proxy"), ws2.stdout.contains("- Title: via-proxy") else {
             return "shared tabs did not go through the proxy: ws1 '\(ws1.stdout) \(ws1.stderr)' ws2 '\(ws2.stdout) \(ws2.stderr)'"
         }
-        // The ephemeral workspace has no proxy; without the internet its load fails, but it must not reach the proxy.
-        _ = cli.run("-w", "eph1", "tab", "new", "http://example.com/?rt=eph")
+        // The ephemeral workspace has no proxy: it reaches the origin direct and never touches the proxy.
+        let eph = cli.run("-w", "eph1", "tab", "new", proxied("rteph"))
+        guard eph.stdout.contains("- Title: origin rteph") else { return "eph1 did not load direct: \(eph.stdout) \(eph.stderr)" }
         let seen = proxy.requests
-        for expected in ["proxy GET http://example.com/?rt=1", "proxy GET http://example.com/?rt=2"] where !seen.contains(expected) {
+        for expected in ["proxy GET \(proxied("rt1"))", "proxy GET \(proxied("rt2"))"] where !seen.contains(expected) {
             return "the proxy did not record \(expected): \(seen)"
         }
-        return seen.contains { $0.contains("rt=eph") } ? "eph1 went through shared's proxy" : nil
+        return seen.contains { $0.contains("rteph") } ? "eph1 went through shared's proxy" : nil
     }())
     check("proxy-fail-closed", {
         guard proxy.stop() else { return "the stopped proxy port still accepts connections" }
-        let res = cli.run("-w", "ws1", "tab", "new", "http://example.com/?rt=3")
+        let res = cli.run("-w", "ws1", "tab", "new", proxied("rt3"))
         if res.status == 0 { return "the load succeeded with the proxy down: \(res.stdout)" }
-        if res.stdout.contains("Example Domain") || res.stderr.contains("Example Domain") { return "Chrome went direct" }
+        if res.stdout.contains("origin rt3") || origin.requests.contains(where: { $0.hasSuffix(" get rt3") }) {
+            return "Chrome went direct"
+        }
         return res.stderr.contains("ERR_PROXY_CONNECTION_FAILED") ? nil : "unexpected failure: \(res.stderr)"
     }())
     check("proxy-unset-direct", {
         let unset = cli.run("profile", "proxy", "unset", "shared")
         guard unset.status == 0 else { return "unset: \(unset.stderr)" }
-        let res = cli.run("-w", "ws1", "tab", "new", "http://example.com/?rt=4")
-        return res.stdout.contains("- Title: Example Domain") ? nil
-            : "\(res.stdout) \(res.stderr) (this check needs the internet: http://example.com/ direct)"
+        let res = cli.run("-w", "ws1", "tab", "new", proxied("rt4"))
+        return res.stdout.contains("- Title: origin rt4") ? nil : "\(res.stdout) \(res.stderr)"
     }())
     print("NOTE the proxy saw \(proxy.requests)")
-    sample("after-proxy")
+    ctx.sample("after-proxy")
 
     check("profile-delete", {
         let refused = cli.run("profile", "delete", "shared")
@@ -220,7 +177,9 @@ func runRuntimeSuite(appPath: String, appID: String) {
     check("popup-without-gesture-refused", {
         let res = cli.run("-w", "pop", "open", at("/popup"))
         guard res.status == 0 else { return "open: \(res.stderr)" }
-        usleep(1_000_000)
+        // A negative check: a popup the app wrongly allowed needs a moment to become a tab. Its request reaching the
+        // origin would show it sooner, so the wait ends early in that case.
+        waitUntil(timeout: 1.0) { origin.requests.contains { $0.hasSuffix(" get popup-child") } }
         let list = cli.run("-w", "pop", "tab", "list").stdout
         let lines = list.split(separator: "\n").filter { $0.contains("<") }
         if lines.count != 1 { return "the page's own popup became a tab: \(list)" }
@@ -232,12 +191,13 @@ func runRuntimeSuite(appPath: String, appID: String) {
         let list = cli.run("ws", "list").stdout
         return list.contains("no workspaces are open") ? nil : "ws list after close-all: \(list)"
     }())
-    sample("after-lifecycle")
+    ctx.sample("after-lifecycle")
 
     // MARK: One workspace runs its commands in order; others run alongside.
     check("fifo-and-parallel", {
         let slow = cli.background("-w", "fa", "open", at("/slow?ms=3000&b=fa1"))
-        usleep(700_000)
+        // The queued command must go in while the slow page is loading, so wait for the origin to see it.
+        guard waitUntil(timeout: 10, { origin.arrival("slow fa1") != nil }) else { return "the slow page never reached the origin" }
         let queued = cli.background("-w", "fa", "tab", "new", at("/?b=fa2"))
         let other = cli.background("-w", "fb", "open", at("/?b=fb1"))
         let list = cli.background("ws", "list")
@@ -255,7 +215,7 @@ func runRuntimeSuite(appPath: String, appID: String) {
     }())
     check("queue-timeout", {
         let slow = cli.background("-w", "fa", "open", at("/slow?ms=6000&b=fa3"))
-        usleep(700_000)
+        guard waitUntil(timeout: 10, { origin.arrival("slow fa3") != nil }) else { return "the slow page never reached the origin" }
         let start = Date()
         let gaveUp = cli.run("-w", "fa", "--timeout", "2", "tab", "list")
         let waited = Date().timeIntervalSince(start)
@@ -280,70 +240,16 @@ func runRuntimeSuite(appPath: String, appID: String) {
         }
         return nil
     }())
-    sample("after-queue")
+    ctx.sample("after-queue")
 
     // MARK: quit answers, closes every browser and shuts CEF down.
-    let quit = cli.run("quit")
-    let left = waitUntilGone(15)
-    check("quit-clean", {
-        guard quit.status == 0, quit.stdout.contains("Autoweb is quitting") else { return "quit: \(quit.status) \(quit.stdout) \(quit.stderr)" }
-        if !left.isEmpty { return "Autoweb processes still running after quit: \(left)" }
-        let last = readFileText(stderrB).split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-        return last == "autoweb: shutdown" ? nil : "stderr did not end with 'autoweb: shutdown' (last line: '\(last)')"
-    }())
-    check("no-lingering-processes", matchingPIDs(pattern: appPath).isEmpty ? nil : "still running: \(matchingPIDs(pattern: appPath))")
-
-    reportWindowNeverRaised(tracker)
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    ctx.quitClean(cli: cli, prefix: "")
+    ctx.finish()
 }
 
 /// The tab id from a reply's Page section.
 private func tabID(_ text: String) -> Int? {
     text.split(separator: "\n").first { $0.hasPrefix("- Tab: ") }.flatMap { Int($0.dropFirst("- Tab: ".count)) }
-}
-
-/// Runs the CLI with its own AUTOWEB_ROOT and nothing from the caller's autoweb environment.
-private struct RuntimeCLI {
-    let path: String
-    let env: [String: String]
-
-    init(path: String, root: String) {
-        self.path = path
-        var env = ProcessInfo.processInfo.environment
-        env["AUTOWEB_WORKSPACE"] = nil
-        env["AUTOWEB_APP"] = nil
-        env["AUTOWEB_ROOT"] = root
-        self.env = env
-    }
-
-    func run(_ args: String...) -> ProcessResult {
-        runProcess(path, args, env: env)
-    }
-
-    final class Job: @unchecked Sendable {
-        private let group = DispatchGroup()
-        private var outcome: (result: ProcessResult, seconds: TimeInterval)?
-
-        init(_ body: @escaping () -> ProcessResult) {
-            group.enter()
-            DispatchQueue.global().async {
-                let start = Date()
-                let result = body()
-                self.outcome = (result, Date().timeIntervalSince(start))
-                self.group.leave()
-            }
-        }
-
-        func wait() -> (result: ProcessResult, seconds: TimeInterval) {
-            group.wait()
-            return outcome!
-        }
-    }
-
-    func background(_ args: String...) -> Job {
-        let path = path, env = env
-        return Job { runProcess(path, args, env: env) }
-    }
 }
 
 extension TestHTTPServer {
@@ -366,18 +272,13 @@ extension TestHTTPServer {
 //   /popup                   opens a window from its own script, without a click
 //   /?b=<id>                 titled "origin <id>"; recorded as "get <id>"
 private func makeRuntimeOrigin() throws -> TestHTTPServer {
-    func query(_ requestLine: String) -> (path: String, items: [String: String]) {
-        let parts = requestLine.split(separator: " ")
-        let target = parts.count == 3 ? URLComponents(string: String(parts[1])) : nil
-        let items = (target?.queryItems ?? []).reduce(into: [String: String]()) { $0[$1.name] = $1.value ?? "" }
-        return (target?.path ?? "", items)
-    }
-    var server: TestHTTPServer?
-    server = try TestHTTPServer(name: "runtime-origin", delay: { line in
-        let (path, items) = query(line)
+    // Weak, because the server holds this handler.
+    weak var server: TestHTTPServer?
+    let made = try TestHTTPServer(name: "runtime-origin", delay: { line in
+        let (path, items) = requestTarget(line)
         return path == "/slow" ? (Double(items["ms"] ?? "") ?? 0) / 1000 : 0
     }, respondWithHeaders: { line, headers in
-        let (path, items) = query(line)
+        let (path, items) = requestTarget(line)
         let id = items["b"] ?? ""
         let now = String(format: "%.3f", Date().timeIntervalSince1970)
         switch path {
@@ -401,6 +302,7 @@ private func makeRuntimeOrigin() throws -> TestHTTPServer {
             return ("200 OK", "<!doctype html><title>origin \(id)</title>", htmlType)
         }
     })
-    try server!.start()
-    return server!
+    server = made
+    try made.start()
+    return made
 }

@@ -5,17 +5,10 @@ import Foundation
 // console, net (list/show/clear/mock/mocks/unmock), cookie, state (save/load across workspaces),
 // screenshot (viewport, element, full-page, 2x), pdf (A4, single-page), viewport (resize, emulate),
 // and ask (non-activating AskBar resolved by page condition).
-func runCDPSuite(appPath: String, appID: String) {
-    print("== cdp")
-    let tempBase = "/tmp/aw-selftest-cdp-\(getpid())"
-    let root = "\(tempBase)/root"
-    let stderrLog = "\(tempBase)/stderr.log"
-    let exePattern = "\(appPath)/Contents/MacOS/Autoweb"
-    defer {
-        for pid in matchingPIDs(pattern: appPath) { kill(pid, SIGKILL) }
-        removeTempDir(tempBase)
-    }
-    try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+func runCDPSuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "cdp", appPath: args.appPath, appID: args.appID)
+    defer { ctx.cleanup() }
+    let tempBase = ctx.tempBase
 
     let server: TestHTTPServer
     do {
@@ -27,48 +20,12 @@ func runCDPSuite(appPath: String, appID: String) {
     defer { _ = server.stop() }
     func at(_ path: String) -> String { "http://127.0.0.1:\(server.port)\(path)" }
 
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let tracker = WindowTracker()
-    sampler.start()
-    var asns: [String?] = []
-    var secureLeaks: [String] = []
-    func sample(_ stage: String) {
-        let pids = Set(matchingPIDs(pattern: appPath))
-        tracker.sample(stage: stage, appPIDs: pids)
-        let holders = secureInputPIDs().intersection(pids)
-        if !holders.isEmpty { secureLeaks.append("\(stage): \(holders.sorted())") }
-    }
-
-    let opened = runProcess("/usr/bin/open", ["-g", "-n", "--env", "AUTOWEB_ROOT=\(root)", "--stderr", stderrLog, appPath])
-    let socketReady: Bool = {
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if FileManager.default.fileExists(atPath: "\(root)/autoweb.sock") { return true }
-            usleep(100_000)
-        }
-        return false
-    }()
-    let pid: pid_t? = {
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline {
-            if let pid = matchingPIDs(pattern: exePattern).first, let asn = runningASN(pid: pid) {
-                asns.append(asn)
-                return pid
-            }
-            usleep(50_000)
-        }
-        asns.append(nil)
-        return nil
-    }()
-    guard opened.status == 0, socketReady, pid != nil else {
-        fail("cdp-launch", "open exited \(opened.status), socket ready \(socketReady): \(opened.stderr) \(readFileText(stderrLog))")
-        reportWindowNeverRaised(tracker)
-        reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    guard ctx.launchProductApp(checkName: "cdp-launch") != nil else {
+        ctx.finish(secureInputCheck: "cdp-no-secure-input")
         return
     }
-
-    let cli = CDPCLI(path: "\(appPath)/Contents/Helpers/autoweb", root: root)
+    let cli = ctx.cli()
+    func sample(_ stage: String) { ctx.sample(stage) }
     func evalRaw(_ expr: String, workspace: String = "default") -> String {
         cli.run("-w", workspace, "--raw", "eval", expr).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -86,9 +43,12 @@ func runCDPSuite(appPath: String, appID: String) {
     check("cdp-console", {
         let emitted = cli.run("eval", "() => { console.log('alpha-log'); console.warn('beta-warn'); console.error('gamma-err'); setTimeout(() => { throw new Error('uncaught-boom'); }, 10); return 'ok'; }")
         guard emitted.status == 0 else { return "emit console: \(emitted.stderr)" }
-        usleep(200_000)
-        // Next command must report unread errors in ### Page.
-        let ping = cli.run("eval", "1+1")
+        // The next command must report unread errors in ### Page, once the page's timer has thrown.
+        var ping = ProcessResult(status: -1, stdout: "", stderr: "")
+        waitUntil(timeout: 3, pollInterval: 0.2) {
+            ping = cli.run("eval", "1+1")
+            return ping.stdout.contains("unread error")
+        }
         guard ping.status == 0, ping.stdout.contains("- Console: "), ping.stdout.contains("unread error") else {
             return "expected unread console error count in Page section: \(ping.stdout)"
         }
@@ -253,7 +213,7 @@ func runCDPSuite(appPath: String, appID: String) {
         let saved = cli.run("state", "save", statePath)
         guard saved.status == 0 else { return "state save: \(saved.stderr)" }
         guard fileMode(statePath) == 0o600 else {
-            return "state.json permissions \(String(fileMode(statePath) ?? 0, radix: 8)), expected 600"
+            return "state.json permissions \(octal(fileMode(statePath))), expected 600"
         }
         let stateText = readFileText(statePath)
         guard stateText.contains("auth_tok"), stateText.contains("user_pref"), stateText.contains("compact-mode") else {
@@ -298,7 +258,7 @@ func runCDPSuite(appPath: String, appID: String) {
         }
         for path in [shot1x, shot2x, shotEl, shotFull] {
             guard fileMode(path) == 0o600 else {
-                return "\(path) mode \(String(fileMode(path) ?? 0, radix: 8)), expected 600"
+                return "\(path) mode \(octal(fileMode(path))), expected 600"
             }
         }
         guard let d1 = pngDimensions(shot1x),
@@ -331,7 +291,7 @@ func runCDPSuite(appPath: String, appID: String) {
         }
         for path in [pdfA4, pdfSingle] {
             guard fileMode(path) == 0o600 else {
-                return "\(path) mode \(String(fileMode(path) ?? 0, radix: 8)), expected 600"
+                return "\(path) mode \(octal(fileMode(path))), expected 600"
             }
             guard let data = FileManager.default.contents(atPath: path),
                   data.starts(with: Data("%PDF-".utf8)) else {
@@ -383,7 +343,8 @@ func runCDPSuite(appPath: String, appID: String) {
             askResult = cli.run("ask", "Waiting for marker", "--text", "DONE_MARKER", "--timeout", "15")
             group.leave()
         }
-        // Sample window order while the AskBar is actually on screen.
+        // Sample window order while the AskBar is on screen. It lives in the window's content and gives no outside
+        // signal, so this waits a beat that is well inside the marker's 1 s delay.
         usleep(350_000)
         sample("during-ask")
         group.wait()
@@ -400,51 +361,8 @@ func runCDPSuite(appPath: String, appID: String) {
 
     // 10. Focus, window order, clean quit, and zero lingering processes.
     sample("before-quit")
-    check("cdp-no-secure-input", secureLeaks.isEmpty ? nil : secureLeaks.joined(separator: "; "))
-    let quit = cli.run("quit")
-    let left: [pid_t] = {
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if matchingPIDs(pattern: appPath).isEmpty { return [] }
-            usleep(100_000)
-        }
-        return matchingPIDs(pattern: appPath)
-    }()
-    check("cdp-quit-clean", {
-        guard quit.status == 0 else { return "quit: \(quit.status) \(quit.stderr)" }
-        if !left.isEmpty { return "Autoweb processes still running after quit: \(left)" }
-        let last = readFileText(stderrLog).split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-        return last == "autoweb: shutdown" ? nil : "stderr did not end with 'autoweb: shutdown' (last line: '\(last)')"
-    }())
-    check("cdp-no-lingering-processes", matchingPIDs(pattern: appPath).isEmpty ? nil : "still running: \(matchingPIDs(pattern: appPath))")
-
-    reportWindowNeverRaised(tracker)
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
-}
-
-private struct CDPCLI {
-    let path: String
-    let env: [String: String]
-
-    init(path: String, root: String) {
-        self.path = path
-        var env = ProcessInfo.processInfo.environment
-        env["AUTOWEB_WORKSPACE"] = nil
-        env["AUTOWEB_APP"] = nil
-        env["AUTOWEB_INSTANT"] = nil
-        env["AUTOWEB_ROOT"] = root
-        self.env = env
-    }
-
-    func run(_ args: String...) -> ProcessResult {
-        runProcess(path, args, env: env)
-    }
-}
-
-private func fileMode(_ path: String) -> mode_t? {
-    var st = stat()
-    guard lstat(path, &st) == 0 else { return nil }
-    return st.st_mode & 0o777
+    ctx.quitClean(cli: cli, prefix: "cdp-")
+    ctx.finish(secureInputCheck: "cdp-no-secure-input")
 }
 
 private func pngDimensions(_ path: String) -> (width: Int, height: Int)? {
@@ -481,9 +399,7 @@ private func makeCDPServer() throws -> TestHTTPServer {
     let js = "window.appLoaded = true;"
 
     let server = try TestHTTPServer(name: "cdp-pages") { requestLine in
-        let parts = requestLine.split(separator: " ")
-        let target = parts.count == 3 ? URLComponents(string: String(parts[1])) : nil
-        switch target?.path {
+        switch requestTarget(requestLine).path {
         case "/page":
             return ("200 OK", pageHTML, htmlType)
         case "/style.css":

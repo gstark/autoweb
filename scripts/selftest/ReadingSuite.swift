@@ -5,17 +5,10 @@ import Foundation
 // markdown and eval. Two local servers give two origins. The page server is 127.0.0.1:A; the frame server is reached as
 // 127.0.0.1:B (another origin, same site, so Chrome keeps it in the page's process) and as localhost:B (another site,
 // so Chrome puts it in a process of its own: an out-of-process iframe).
-func runReadingSuite(appPath: String, appID: String) {
-    print("== reading")
-    let tempBase = "/tmp/aw-selftest-reading-\(getpid())"
-    let root = "\(tempBase)/root"
-    let stderrLog = "\(tempBase)/stderr.log"
-    let exePattern = "\(appPath)/Contents/MacOS/Autoweb"
-    defer {
-        for pid in matchingPIDs(pattern: appPath) { kill(pid, SIGKILL) }
-        removeTempDir(tempBase)
-    }
-    try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+func runReadingSuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "reading", appPath: args.appPath, appID: args.appID)
+    defer { ctx.cleanup() }
+    let root = ctx.root
 
     let frames: TestHTTPServer
     let pages: TestHTTPServer
@@ -32,44 +25,12 @@ func runReadingSuite(appPath: String, appID: String) {
     }
     func at(_ path: String) -> String { "http://127.0.0.1:\(pages.port)\(path)" }
 
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let tracker = WindowTracker()
-    sampler.start()
-    var asns: [String?] = []
-    func sample(_ stage: String) {
-        tracker.sample(stage: stage, appPIDs: Set(matchingPIDs(pattern: appPath)))
-    }
-
-    let opened = runProcess("/usr/bin/open", ["-g", "-n", "--env", "AUTOWEB_ROOT=\(root)", "--stderr", stderrLog, appPath])
-    let socketReady: Bool = {
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if FileManager.default.fileExists(atPath: "\(root)/autoweb.sock") { return true }
-            usleep(100_000)
-        }
-        return false
-    }()
-    let pid: pid_t? = {
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline {
-            if let pid = matchingPIDs(pattern: exePattern).first, let asn = runningASN(pid: pid) {
-                asns.append(asn)
-                return pid
-            }
-            usleep(50_000)
-        }
-        asns.append(nil)
-        return nil
-    }()
-    guard opened.status == 0, socketReady, pid != nil else {
-        fail("reading-launch", "open exited \(opened.status), socket ready \(socketReady): \(opened.stderr) \(readFileText(stderrLog))")
-        reportWindowNeverRaised(tracker)
-        reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    guard ctx.launchProductApp(checkName: "reading-launch") != nil else {
+        ctx.finish()
         return
     }
-    let cli = ReadingCLI(path: "\(appPath)/Contents/Helpers/autoweb", root: root)
-    sample("after-launch")
+    let cli = ctx.cli()
+    ctx.sample("after-launch")
 
     // MARK: open and goto: headers, Basic auth, redirects.
     check("open-headers", {
@@ -106,7 +67,7 @@ func runReadingSuite(appPath: String, appID: String) {
         return res.stdout.contains("### Events\n- redirected from \(at("/redirect?b=r1")) to \(at("/page?b=redirected"))")
             ? nil : "no redirect event: \(res.stdout)"
     }())
-    sample("after-goto")
+    ctx.sample("after-goto")
 
     // MARK: back, forward, reload, history.
     check("back-forward", {
@@ -137,12 +98,13 @@ func runReadingSuite(appPath: String, appID: String) {
     check("tab-moved-event", {
         let res = cli.run("-w", "r", "goto", at("/later"))
         guard res.status == 0, res.stdout.contains("- Title: later") else { return "goto: \(res.stdout) \(res.stderr)" }
-        usleep(1_500_000)
+        // The page moves itself 800 ms after it loads; the move must happen between two commands.
+        guard waitUntil(timeout: 5, { pages.count("get moved") > 0 }) else { return "the page never moved itself" }
         let next = cli.run("-w", "r", "history")
         return next.stdout.contains("- tab moved from \(at("/later")) to \(at("/page?b=moved")) since the last command")
             ? nil : "no move event: \(next.stdout)"
     }())
-    sample("after-history")
+    ctx.sample("after-history")
 
     // MARK: snapshot across shadow DOM, a same-process cross-origin frame and an out-of-process one.
     var mainRef = "", oopifRef = "", processRef = ""
@@ -187,7 +149,7 @@ func runReadingSuite(appPath: String, appID: String) {
         let none = cli.run("-w", "r", "find", "no such words")
         return none.status != 0 && none.stderr.contains("nothing on the page matches") ? nil : "find nothing: \(none.stdout) \(none.stderr)"
     }())
-    sample("after-snapshot")
+    ctx.sample("after-snapshot")
 
     // MARK: eval and js.
     check("eval-sync-async", {
@@ -235,7 +197,7 @@ func runReadingSuite(appPath: String, appID: String) {
         let res = cli.run("-w", "r", "eval", "location.href = '/page?b=evalnav'")
         return res.status == 0 && res.stdout.contains("- Title: page evalnav") ? nil : "eval that navigates: \(res.stdout) \(res.stderr)"
     }())
-    sample("after-eval")
+    ctx.sample("after-eval")
 
     // MARK: snapshot --diff.
     check("snapshot-diff", {
@@ -270,28 +232,11 @@ func runReadingSuite(appPath: String, appID: String) {
         }
         return nil
     }())
-    sample("after-markdown")
+    ctx.sample("after-markdown")
 
     // MARK: quit.
-    let quit = cli.run("quit")
-    let left: [pid_t] = {
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if matchingPIDs(pattern: appPath).isEmpty { return [] }
-            usleep(100_000)
-        }
-        return matchingPIDs(pattern: appPath)
-    }()
-    check("reading-quit-clean", {
-        guard quit.status == 0 else { return "quit: \(quit.status) \(quit.stderr)" }
-        if !left.isEmpty { return "Autoweb processes still running after quit: \(left)" }
-        let last = readFileText(stderrLog).split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-        return last == "autoweb: shutdown" ? nil : "stderr did not end with 'autoweb: shutdown' (last line: '\(last)')"
-    }())
-    check("reading-no-lingering-processes", matchingPIDs(pattern: appPath).isEmpty ? nil : "still running: \(matchingPIDs(pattern: appPath))")
-
-    reportWindowNeverRaised(tracker)
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    ctx.quitClean(cli: cli, prefix: "reading-")
+    ctx.finish()
 }
 
 /// The ref on the first snapshot line containing `label`.
@@ -307,25 +252,6 @@ private func refs(in text: String) -> [String] {
     }
 }
 
-/// Runs the CLI with its own AUTOWEB_ROOT and nothing from the caller's autoweb environment.
-private struct ReadingCLI {
-    let path: String
-    let env: [String: String]
-
-    init(path: String, root: String) {
-        self.path = path
-        var env = ProcessInfo.processInfo.environment
-        env["AUTOWEB_WORKSPACE"] = nil
-        env["AUTOWEB_APP"] = nil
-        env["AUTOWEB_ROOT"] = root
-        self.env = env
-    }
-
-    func run(_ args: String...) -> ProcessResult {
-        runProcess(path, args, env: env)
-    }
-}
-
 extension TestHTTPServer {
     /// The last recorded entry that starts with `prefix`.
     func entry(_ prefix: String) -> String? {
@@ -337,27 +263,22 @@ extension TestHTTPServer {
     }
 }
 
-private func parse(_ requestLine: String) -> (path: String, items: [String: String]) {
-    let parts = requestLine.split(separator: " ")
-    let target = parts.count == 3 ? URLComponents(string: String(parts[1])) : nil
-    let items = (target?.queryItems ?? []).reduce(into: [String: String]()) { $0[$1.name] = $1.value ?? "" }
-    return (target?.path ?? "", items)
-}
-
 // The frame server. /inner?label=<l> is a small page whose heading, button and button id carry the label. Records
 // "auth-header <label> <Authorization>".
 private func makeFrameServer() throws -> TestHTTPServer {
-    var server: TestHTTPServer?
-    server = try TestHTTPServer(name: "reading-frames", delay: { _ in 0 }, respondWithHeaders: { line, headers in
-        let label = parse(line).items["label"] ?? ""
+    // Weak, because the server holds this handler.
+    weak var server: TestHTTPServer?
+    let made = try TestHTTPServer(name: "reading-frames", delay: { _ in 0 }, respondWithHeaders: { line, headers in
+        let label = requestTarget(line).query["label"] ?? ""
         server?.record("auth-header \(label) \(headers["authorization"] ?? "")")
         return ("200 OK", """
             <!doctype html><title>inner \(label)</title>
             <h2>Inner \(label)</h2><button id="inner-\(label)">Inner button \(label)</button>
             """, htmlType)
     })
-    try server!.start()
-    return server!
+    server = made
+    try made.start()
+    return made
 }
 
 // The page server. Records "get <b>", "headers <b> x-one=… x-two=…" and "auth <b> <Authorization>".
@@ -374,9 +295,9 @@ private func makePageServer(framePort: Int) throws -> TestHTTPServer {
     let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     let story = (1...6).map { "Sentence \($0) of a story about a river that runs quietly through a small town at the edge of the hills." }
         .joined(separator: " ")
-    var server: TestHTTPServer?
-    server = try TestHTTPServer(name: "reading-pages", delay: { _ in 0 }, respondWithHeaders: { line, headers in
-        let (path, items) = parse(line)
+    weak var server: TestHTTPServer?
+    let made = try TestHTTPServer(name: "reading-pages", delay: { _ in 0 }, respondWithHeaders: { line, headers in
+        let (path, items) = requestTarget(line)
         let id = items["b"] ?? ""
         switch path {
         case "/headers":
@@ -430,14 +351,15 @@ private func makePageServer(framePort: Int) throws -> TestHTTPServer {
             return ("200 OK", "<!doctype html><title>page \(id)</title><p>page \(id)</p>", htmlType)
         }
     })
-    server!.extraHeaders = { line in
-        let (path, _) = parse(line)
+    server = made
+    made.extraHeaders = { line in
+        let (path, _) = requestTarget(line)
         switch path {
         case "/secret": return ["WWW-Authenticate: Basic realm=\"reading\""]
         case "/redirect": return ["Location: /page?b=redirected"]
         default: return []
         }
     }
-    try server!.start()
-    return server!
+    try made.start()
+    return made
 }

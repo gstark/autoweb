@@ -8,20 +8,15 @@ import Foundation
 //      Autoweb never comes to the front.
 //   3. ext load stages a copy, the extension runs after a restart in a persistent profile and not in an ephemeral one,
 //      and ext remove deletes the copy.
-func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, extensionPath: String) {
-    print("== cdp-proxy")
-    let tempBase = "/tmp/aw-selftest-cdpproxy-\(getpid())"
-    let root = "\(tempBase)/root"
-    let exePattern = "\(appPath)/Contents/MacOS/Autoweb"
-    defer {
-        for pid in matchingPIDs(pattern: appPath) { kill(pid, SIGKILL) }
-        removeTempDir(tempBase)
-    }
-    try? FileManager.default.createDirectory(atPath: tempBase, withIntermediateDirectories: true)
+func runCDPProxySuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "cdp-proxy", appPath: args.appPath, appID: args.appID)
+    defer { ctx.cleanup() }
+    let root = ctx.root
+    let tempBase = ctx.tempBase
 
     let origin: TestHTTPServer
     do {
-        origin = try makeOriginServer(testPagePath: testPagePath)
+        origin = try makeOriginServer(testPagePath: args.testPagePath)
     } catch {
         fail("test-servers", "\(error)")
         return
@@ -29,68 +24,37 @@ func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, exte
     defer { _ = origin.stop() }
     func at(_ path: String) -> String { "http://127.0.0.1:\(origin.port)\(path)" }
 
-    let cli = ProxyCLI(path: "\(appPath)/Contents/Helpers/autoweb", root: root)
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let tracker = WindowTracker()
-    sampler.start()
-    var asns: [String?] = []
-    func sample(_ stage: String) {
-        tracker.sample(stage: stage, appPIDs: Set(matchingPIDs(pattern: appPath)))
-    }
-    // LaunchServices forgets an app's ASN once it exits, so it is learned while the app runs.
-    func learnASN() -> pid_t? {
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline {
-            if let pid = matchingPIDs(pattern: exePattern).first, let asn = runningASN(pid: pid) {
-                asns.append(asn)
-                return pid
-            }
-            usleep(50_000)
-        }
-        asns.append(nil)
-        return nil
-    }
-    func quitAndWait() -> String? {
-        let quit = cli.run("quit")
-        guard quit.status == 0 else { return "quit exited \(quit.status): \(quit.stderr)" }
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if matchingPIDs(pattern: appPath).isEmpty { return nil }
-            usleep(100_000)
-        }
-        return "Autoweb still runs 15 s after quit"
-    }
+    // SelftestCLI drops AUTOWEB_TEST_CDP_PORT and AUTOWEB_TEST_LOAD_EXTENSION with the rest of AUTOWEB_*.
+    let cli = ctx.cli()
+    func sample(_ stage: String) { ctx.sample(stage) }
 
     // MARK: 1. The proxy and the CLI commands
 
     let pageURL = at("/testpage?b=pw")
     let opened = cli.run("-w", "pw", "open", pageURL)
-    let pid = learnASN()
+    let pid = ctx.learnASN()
     sample("after-launch")
     guard opened.status == 0, let pid else {
-        _ = sampler.stop()
         fail("launch", "open exited \(opened.status): \(opened.stderr)")
+        ctx.finish()
         return
     }
 
     let stateFile = "\(root)/cdp.json"
     var state: [String: Any] = [:]
-    let stateDeadline = Date().addingTimeInterval(15)
-    while Date() < stateDeadline {
-        if let data = FileManager.default.contents(atPath: stateFile),
-           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], object["wsUrl"] != nil {
-            state = object
-            break
+    waitUntil(timeout: 15) {
+        guard let data = FileManager.default.contents(atPath: stateFile),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], object["wsUrl"] != nil else {
+            return false
         }
-        usleep(100_000)
+        state = object
+        return true
     }
     let proxyPort = state["port"] as? Int ?? 0
     let proxyURL = "http://127.0.0.1:\(proxyPort)"
     check("cdp-json-private", {
         guard proxyPort > 0 else { return "no cdp.json with port and wsUrl within 15 s: \(readFileText(stateFile))" }
-        let mode = ((try? FileManager.default.attributesOfItem(atPath: stateFile))?[.posixPermissions] as? Int) ?? -1
-        guard mode == 0o600 else { return "cdp.json has mode \(String(mode, radix: 8)), not 600" }
+        guard fileMode(stateFile) == 0o600 else { return "cdp.json has mode \(octal(fileMode(stateFile))), not 600" }
         guard state["url"] as? String == proxyURL else { return "url is \(state["url"] ?? "missing")" }
         guard (state["wsUrl"] as? String)?.hasPrefix("ws://127.0.0.1:\(proxyPort)/devtools/browser/") == true else {
             return "wsUrl is \(state["wsUrl"] ?? "missing")"
@@ -167,34 +131,28 @@ func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, exte
             return "\(error)".contains("Autoweb owns its browser") ? nil : "Browser.close: \(error)"
         }
     }())
-    check("proxy-browser-close-kept-app", matchingPIDs(pattern: exePattern).contains(pid) ? nil : "Autoweb exited")
+    check("proxy-browser-close-kept-app", matchingPIDs(pattern: ctx.exePattern).contains(pid) ? nil : "Autoweb exited")
     sample("after-proxy-checks")
 
     // MARK: 2. Playwright through the proxy
 
-    if let (node, script) = playwrightTools(testPagePath: testPagePath) {
+    if let (node, script) = playwrightTools() {
         let btfSampler = FrontmostSampler()
         btfSampler.record(frontmostASN())
         btfSampler.start()
-        let violationsBefore = tracker.violations.count
-        let run = runNode(node, script, config: [
+        let violationsBefore = ctx.tracker.violations.count
+        let run = runPlaywright(node: node, script: script, config: [
             "endpoint": proxyURL,
             "pageUrl": pageURL,
             "steps": ["connect", "find-page", "title", "evaluate", "click", "bring-to-front", "disconnect"],
         ])
+        run.logStderr("proxy")
         sample("after-playwright")
+        // A negative check: a window that bringToFront wrongly raised needs a moment to reorder.
         usleep(150_000)
         sample("after-playwright-settle")
         let btfASNs = btfSampler.stop()
-        let steps = run.json?["steps"] as? [String: Any] ?? [:]
-        func step(_ name: String) -> [String: Any]? {
-            guard let entry = steps[name] as? [String: Any], entry["ok"] as? Bool == true else { return nil }
-            return entry
-        }
-        func why(_ name: String) -> String {
-            (steps[name] as? [String: Any])?["error"] as? String
-                ?? "no result (exit \(run.status), stdout \(run.stdout.prefix(200)), stderr \(run.stderr.prefix(300)))"
-        }
+        let step = run.step, why = run.why
         check("pw-proxy-connect", step("connect") != nil && step("find-page") != nil
             ? nil : "connect: \(why("connect")); find-page: \(why("find-page"))")
         check("pw-proxy-read", {
@@ -208,10 +166,10 @@ func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, exte
         }())
         check("pw-proxy-bring-to-front", {
             guard step("bring-to-front") != nil else { return why("bring-to-front") }
-            if let asn = asns.last ?? nil, btfASNs.contains(where: { normalizedASN($0) == asn }) {
+            if let asn = ctx.asns.last ?? nil, btfASNs.contains(where: { normalizedASN($0) == asn }) {
                 return "Autoweb became the frontmost app around page.bringToFront()"
             }
-            let raised = Array(tracker.violations.dropFirst(violationsBefore))
+            let raised = Array(ctx.tracker.violations.dropFirst(violationsBefore))
             return raised.isEmpty ? nil : "the window changed: \(raised.joined(separator: "; "))"
         }())
         check("pw-proxy-disconnect-keeps-tab", {
@@ -229,7 +187,7 @@ func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, exte
     let extensionID = "autoweb-selftest-extension"
     let staged = "\(root)/extensions/\(extensionID)"
     do {
-        try FileManager.default.copyItem(atPath: extensionPath, toPath: source)
+        try FileManager.default.copyItem(atPath: args.extensionPath, toPath: source)
     } catch {
         fail("ext-setup", "\(error)")
     }
@@ -242,9 +200,8 @@ func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, exte
             return "ext load printed \(load.stdout)"
         }
         guard FileManager.default.fileExists(atPath: "\(staged)/manifest.json") else { return "no copy at \(staged)" }
-        for dir in ["\(root)/extensions", staged] {
-            let mode = ((try? FileManager.default.attributesOfItem(atPath: dir))?[.posixPermissions] as? Int) ?? -1
-            if mode != 0o700 { return "\(dir) has mode \(String(mode, radix: 8)), not 700" }
+        for dir in ["\(root)/extensions", staged] where fileMode(dir) != 0o700 {
+            return "\(dir) has mode \(octal(fileMode(dir))), not 700"
         }
         return nil
     }())
@@ -253,12 +210,12 @@ func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, exte
         && listBefore.stdout.contains("profile work") && listBefore.stdout.contains("inactive until Autoweb restarts")
         ? nil : "ext list printed \(listBefore.stdout) \(listBefore.stderr)")
 
-    check("ext-restart-quit", quitAndWait())
+    check("ext-restart-quit", ctx.quitAndWait(cli: cli))
 
     // The first page of a fresh launch can load before Chrome has the extension ready, so each try loads a new id.
     var persistent = (contentScript: false, blocked: false, detail: "no attempt")
     let workOpen = cli.run("-w", "work", "-p", "work", "open", at("/ext?b=work-0"))
-    _ = learnASN()
+    ctx.learnASN()
     sample("after-ext-relaunch")
     if workOpen.status != 0 {
         persistent.detail = "open in profile work: \(workOpen.stderr)"
@@ -272,6 +229,7 @@ func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, exte
                           !ran.contains("true") && !origin.requests.contains("blocked-js \(id)"),
                           "content script \(marker.trimmingCharacters(in: .whitespacesAndNewlines)), blocked script ran \(ran.trimmingCharacters(in: .whitespacesAndNewlines))")
             if persistent.contentScript { break }
+            // Chrome readies an extension a moment after the first load of a fresh launch; each try loads a new id.
             usleep(300_000)
         }
     }
@@ -310,30 +268,9 @@ func runCDPProxySuite(appPath: String, appID: String, testPagePath: String, exte
         return after == sourceBefore ? nil : "the source directory changed: \(sourceBefore) -> \(after)"
     }())
 
-    check("graceful-quit", quitAndWait())
+    check("graceful-quit", ctx.quitAndWait(cli: cli))
     check("cdp-json-removed", FileManager.default.fileExists(atPath: stateFile) ? "cdp.json is still there after quit" : nil)
-    reportWindowNeverRaised(tracker)
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
-}
-
-/// Runs the CLI with its own AUTOWEB_ROOT and none of the caller's autoweb or test environment.
-private struct ProxyCLI {
-    let path: String
-    let env: [String: String]
-
-    init(path: String, root: String) {
-        self.path = path
-        var env = ProcessInfo.processInfo.environment
-        for key in ["AUTOWEB_WORKSPACE", "AUTOWEB_APP", "AUTOWEB_TEST_CDP_PORT", "AUTOWEB_TEST_LOAD_EXTENSION"] {
-            env[key] = nil
-        }
-        env["AUTOWEB_ROOT"] = root
-        self.env = env
-    }
-
-    func run(_ args: String...) -> ProcessResult {
-        runProcess(path, args, env: env)
-    }
+    ctx.finish()
 }
 
 /// Every file under `dir` with its size and modification time, sorted.
@@ -379,42 +316,4 @@ private func httpJSON(port: Int, path: String) -> Any? {
     let reply = rawHTTP(port: port, "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n")
     guard let body = reply.components(separatedBy: "\r\n\r\n").dropFirst().first else { return nil }
     return try? JSONSerialization.jsonObject(with: Data(body.utf8))
-}
-
-/// Node and cdp-check.mjs, installing Playwright's package first when it is missing. Reports a failure and returns
-/// nil when either is not there.
-private func playwrightTools(testPagePath: String) -> (node: String, script: String)? {
-    let environment = ProcessInfo.processInfo.environment
-    let folder = URL(fileURLWithPath: testPagePath).deletingLastPathComponent().appendingPathComponent("playwright").path
-    let script = environment["AUTOWEB_SELFTEST_PW_SCRIPT"].flatMap { $0.isEmpty ? nil : $0 } ?? "\(folder)/cdp-check.mjs"
-    let node = environment["AUTOWEB_SELFTEST_NODE"].flatMap { $0.isEmpty ? nil : $0 }
-        ?? (environment["PATH"] ?? "").split(separator: ":").map { "\($0)/node" }.first { FileManager.default.isExecutableFile(atPath: $0) }
-    guard let node else {
-        fail("playwright-env", "node is not on PATH")
-        return nil
-    }
-    let packageFolder = URL(fileURLWithPath: script).deletingLastPathComponent().path
-    if !FileManager.default.fileExists(atPath: "\(packageFolder)/node_modules/playwright-core") {
-        let npm = URL(fileURLWithPath: node).deletingLastPathComponent().appendingPathComponent("npm").path
-        let install = runProcess(npm, ["ci", "--prefix", packageFolder])
-        if install.status != 0 {
-            fail("playwright-env", "npm ci in \(packageFolder) exited \(install.status): \(install.stderr.prefix(300))")
-            return nil
-        }
-    }
-    return (node, script)
-}
-
-private struct NodeRun {
-    let status: Int32
-    let json: [String: Any]?
-    let stdout: String
-    let stderr: String
-}
-
-private func runNode(_ node: String, _ script: String, config: [String: Any]) -> NodeRun {
-    let argument = (try? JSONSerialization.data(withJSONObject: config)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-    let result = runProcess(node, [script, argument])
-    let json = (try? JSONSerialization.jsonObject(with: Data(result.stdout.utf8))) as? [String: Any]
-    return NodeRun(status: result.status, json: json, stdout: result.stdout, stderr: result.stderr)
 }

@@ -6,10 +6,14 @@ import Network
 // server leaves Chrome no kept-alive socket to reuse.
 final class TestHTTPServer: @unchecked Sendable {
     typealias Reply = (status: String, body: String, contentType: String)
+    typealias Handler = (_ requestLine: String, _ headers: [String: String], _ body: Data) -> Reply
+
+    /// A larger Content-Length is answered without its body instead of buffering it.
+    private static let maxBody = 16 << 20
 
     private let queue: DispatchQueue
     private let listener: NWListener
-    private let respond: (_ requestLine: String, _ headers: [String: String]) -> Reply
+    private let respond: Handler
     private let delay: (String) -> TimeInterval
     private let lock = NSLock()
     private var connections: [ObjectIdentifier: NWConnection] = [:]
@@ -20,31 +24,33 @@ final class TestHTTPServer: @unchecked Sendable {
 
     // respond gets the request line, such as "GET /?b=a1 HTTP/1.1".
     convenience init(name: String, respond: @escaping (String) -> Reply) throws {
-        try self.init(name: name, delay: { _ in 0 }, respondWithHeaders: { line, _ in respond(line) })
+        try self.init(name: name, respond: { line, _, _ in respond(line) })
     }
 
-    // respondWithHeaders also gets the request headers, keyed by lowercased name. delay holds a reply back for that
-    // many seconds without blocking other requests, so a slow page cannot stall the server.
-    init(name: String, delay: @escaping (String) -> TimeInterval,
-         respondWithHeaders: @escaping (_ requestLine: String, _ headers: [String: String]) -> Reply) throws {
+    // respondWithHeaders also gets the request headers, keyed by lowercased name.
+    convenience init(name: String, delay: @escaping (String) -> TimeInterval,
+                     respondWithHeaders: @escaping (_ requestLine: String, _ headers: [String: String]) -> Reply) throws {
+        try self.init(name: name, delay: delay, respond: { line, headers, _ in respondWithHeaders(line, headers) })
+    }
+
+    // respond gets the request line, the headers keyed by lowercased name, and the body that Content-Length names.
+    // delay holds a reply back for that many seconds without blocking other requests, so a slow page cannot stall
+    // the server.
+    init(name: String, delay: @escaping (String) -> TimeInterval = { _ in 0 }, respond: @escaping Handler) throws {
         queue = DispatchQueue(label: "autoweb.selftest.\(name)")
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: params)
-        self.respond = respondWithHeaders
+        self.respond = respond
         self.delay = delay
     }
 
     var requests: [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recorded
+        lock.withLock { recorded }
     }
 
     func record(_ entry: String) {
-        lock.lock()
-        recorded.append(entry)
-        lock.unlock()
+        lock.withLock { recorded.append(entry) }
     }
 
     func start() throws {
@@ -65,7 +71,10 @@ final class TestHTTPServer: @unchecked Sendable {
             self?.accept(connection)
         }
         listener.start(queue: queue)
-        if ready.wait(timeout: .now() + 5) == .timedOut {
+        let timedOut = ready.wait(timeout: .now() + 5) == .timedOut
+        // A later state change must not signal a semaphore nobody waits on, and the handler must not outlive start().
+        queue.sync { listener.stateUpdateHandler = nil }
+        if timedOut {
             throw CDPError.timeout("listener did not become ready")
         }
         if let failure {
@@ -77,27 +86,18 @@ final class TestHTTPServer: @unchecked Sendable {
     // Cancels the listener and every open connection, then waits until the port refuses connections.
     func stop() -> Bool {
         listener.cancel()
-        lock.lock()
-        let open = Array(connections.values)
-        connections.removeAll()
-        lock.unlock()
+        let open = lock.withLock {
+            defer { connections.removeAll() }
+            return Array(connections.values)
+        }
         for connection in open {
             connection.cancel()
         }
-        let deadline = Date().addingTimeInterval(3.0)
-        while Date() < deadline {
-            if !portAcceptsConnections(port) {
-                return true
-            }
-            usleep(50_000)
-        }
-        return false
+        return waitUntil(timeout: 3.0, pollInterval: 0.05) { !portAcceptsConnections(port) }
     }
 
     private func accept(_ connection: NWConnection) {
-        lock.lock()
-        connections[ObjectIdentifier(connection)] = connection
-        lock.unlock()
+        lock.withLock { connections[ObjectIdentifier(connection)] = connection }
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .cancelled:
@@ -111,9 +111,7 @@ final class TestHTTPServer: @unchecked Sendable {
     }
 
     private func forget(_ connection: NWConnection) {
-        lock.lock()
-        connections.removeValue(forKey: ObjectIdentifier(connection))
-        lock.unlock()
+        _ = lock.withLock { connections.removeValue(forKey: ObjectIdentifier(connection)) }
     }
 
     private func receive(on connection: NWConnection, buffer: Data) {
@@ -123,27 +121,37 @@ final class TestHTTPServer: @unchecked Sendable {
             if let data {
                 buffer.append(data)
             }
-            if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
-                let head = String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self)
-                let lines = head.components(separatedBy: "\r\n")
-                let requestLine = lines.first ?? ""
-                var headers: [String: String] = [:]
-                for line in lines.dropFirst() {
-                    guard let colon = line.firstIndex(of: ":") else { continue }
-                    headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                }
-                let reply = self.respond(requestLine, headers)
-                let wait = self.delay(requestLine)
-                let extra = self.extraHeaders(requestLine)
-                if wait > 0 {
-                    self.queue.asyncAfter(deadline: .now() + wait) { self.reply(on: connection, reply, extra: extra) }
+            let ended = isComplete || error != nil
+            guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+                if ended {
+                    connection.cancel()
                 } else {
-                    self.reply(on: connection, reply, extra: extra)
+                    self.receive(on: connection, buffer: buffer)
                 }
-            } else if isComplete || error != nil {
-                connection.cancel()
-            } else {
+                return
+            }
+            let head = String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self)
+            let lines = head.components(separatedBy: "\r\n")
+            let requestLine = lines.first ?? ""
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                guard let colon = line.firstIndex(of: ":") else { continue }
+                headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            }
+            let body = Data(buffer[end.upperBound...])
+            let length = min(Int(headers["content-length"] ?? "") ?? 0, Self.maxBody)
+            // A POST body can come in later packets than its headers.
+            if body.count < length, !ended {
                 self.receive(on: connection, buffer: buffer)
+                return
+            }
+            let reply = self.respond(requestLine, headers, body.prefix(max(length, 0)))
+            let wait = self.delay(requestLine)
+            let extra = self.extraHeaders(requestLine)
+            if wait > 0 {
+                self.queue.asyncAfter(deadline: .now() + wait) { self.reply(on: connection, reply, extra: extra) }
+            } else {
+                self.reply(on: connection, reply, extra: extra)
             }
         }
     }
@@ -160,6 +168,14 @@ final class TestHTTPServer: @unchecked Sendable {
             connection.cancel()
         })
     }
+}
+
+/// The path and query items of a request line such as "GET /page?b=a1 HTTP/1.1".
+func requestTarget(_ requestLine: String) -> (path: String, query: [String: String]) {
+    let parts = requestLine.split(separator: " ")
+    let target = parts.count == 3 ? URLComponents(string: String(parts[1])) : nil
+    let query = (target?.queryItems ?? []).reduce(into: [String: String]()) { $0[$1.name] = $1.value ?? "" }
+    return (target?.path ?? "", query)
 }
 
 func portAcceptsConnections(_ port: Int) -> Bool {
@@ -187,21 +203,22 @@ let htmlType = "text/html; charset=utf-8"
 //   /ext?b=<id>                  loads /autoweb-blocked.js?b=<id>, which the test extension's rule must block
 //   /autoweb-blocked.js?b=<id>   sets window.blockedScriptRan and is recorded as "blocked-js <id>"
 //   /testpage?b=<id>             serves testpage.html when testPagePath was given
+//   anything else                titled "origin"
 func makeOriginServer(testPagePath: String? = nil) throws -> TestHTTPServer {
     let testPageHTML = try testPagePath.map { try String(contentsOfFile: $0, encoding: .utf8) }
-    var server: TestHTTPServer?
-    server = try TestHTTPServer(name: "origin") { requestLine in
-        let parts = requestLine.split(separator: " ")
-        let target = parts.count == 3 ? URLComponents(string: String(parts[1])) : nil
-        let id = target?.queryItems?.first(where: { $0.name == "b" })?.value ?? ""
-        switch target?.path {
+    // Weak, because the server holds this handler: a strong capture would keep every server alive for the whole run.
+    weak var weakServer: TestHTTPServer?
+    let server = try TestHTTPServer(name: "origin") { requestLine in
+        let (path, query) = requestTarget(requestLine)
+        let id = query["b"] ?? ""
+        switch path {
         case "/ext":
             return ("200 OK", """
                 <!doctype html><title>ext</title><p>ext</p>
                 <script src="/autoweb-blocked.js?b=\(id)"></script>
                 """, htmlType)
         case "/autoweb-blocked.js":
-            server?.record("blocked-js \(id)")
+            weakServer?.record("blocked-js \(id)")
             return ("200 OK", "window.blockedScriptRan = true;", "text/javascript; charset=utf-8")
         case "/testpage":
             if let testPageHTML {
@@ -212,20 +229,21 @@ func makeOriginServer(testPagePath: String? = nil) throws -> TestHTTPServer {
             return ("200 OK", "<!doctype html><title>origin</title><p>origin</p>", htmlType)
         }
     }
-    try server!.start()
-    return server!
+    weakServer = server
+    try server.start()
+    return server
 }
 
 // A fake HTTP proxy. It answers every absolute-URI request itself with a via-proxy page and records it, so a page
 // that shows via-proxy went through it. It never connects anywhere: a CONNECT gets 502.
 func makeProxyServer() throws -> TestHTTPServer {
-    var server: TestHTTPServer?
-    server = try TestHTTPServer(name: "proxy") { requestLine in
+    weak var weakServer: TestHTTPServer?
+    let server = try TestHTTPServer(name: "proxy") { requestLine in
         let parts = requestLine.split(separator: " ")
         guard parts.count == 3 else {
             return ("400 Bad Request", "bad request", htmlType)
         }
-        server?.record("proxy \(parts[0]) \(parts[1])")
+        weakServer?.record("proxy \(parts[0]) \(parts[1])")
         if parts[0] == "CONNECT" {
             return ("502 Bad Gateway", "", htmlType)
         }
@@ -234,6 +252,7 @@ func makeProxyServer() throws -> TestHTTPServer {
         }
         return ("400 Bad Request", "not a proxy request", htmlType)
     }
-    try server!.start()
-    return server!
+    weakServer = server
+    try server.start()
+    return server
 }

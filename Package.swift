@@ -26,6 +26,8 @@ let coreTargets: [Target] = [
     .target(name: "AutowebCore", plugins: [.plugin(name: "EmbedAssets")]),
     .executableTarget(name: "autoweb", dependencies: ["AutowebCore"]),
     .testTarget(name: "AutowebCoreTests", dependencies: ["AutowebCore"]),
+    // Drives a built test copy of Autoweb.app from outside; scripts/selftest.sh builds the app and then this.
+    .executableTarget(name: "selftest", dependencies: ["AutowebCore"], path: "scripts/selftest", exclude: ["extension"]),
 ]
 
 // `swift test` builds every target in the package. Without .cef the C++ targets cannot compile, so they are left

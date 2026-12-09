@@ -6,24 +6,19 @@ import Foundation
 // hook: its service worker, its content script in each kind of request context, its declarativeNetRequest rule, and
 // no Chrome toolbar or extension UI in the window. It must run in the global context and a persistent profile, and
 // never in an ephemeral one.
-func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
-    print("== extensions")
-    let tempBase = "/tmp/aw-selftest-ext-\(getpid())"
-    // Chrome writes indexed rulesets (_metadata/) into an unpacked extension's directory, so it loads a copy.
-    let extensionCopy = "\(tempBase)/extension"
-    let app = AppInstance(appPath: appPath, bundleID: appID, root: "\(tempBase)/root",
-                          extraEnv: ["AUTOWEB_TEST_LOAD_EXTENSION": extensionCopy])
+func runExtensionSuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "extensions", appPath: args.appPath, appID: args.appID)
     var clients: [CDPClient] = []
     defer {
         clients.forEach { $0.close() }
-        app.forceKill()
-        removeTempDir(tempBase)
+        ctx.cleanup()
     }
+    // Chrome writes indexed rulesets (_metadata/) into an unpacked extension's directory, so it loads a copy.
+    let extensionCopy = "\(ctx.tempBase)/extension"
 
     let origin: TestHTTPServer
     do {
-        try FileManager.default.createDirectory(atPath: tempBase, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(atPath: extensionPath, toPath: extensionCopy)
+        try FileManager.default.copyItem(atPath: args.extensionPath, toPath: extensionCopy)
         origin = try makeOriginServer()
     } catch {
         fail("test-servers", "\(error)")
@@ -31,42 +26,33 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
     }
     defer { _ = origin.stop() }
     func extURL(_ id: String) -> String { "http://127.0.0.1:\(origin.port)/ext?b=\(id)" }
+    let startURL = "http://127.0.0.1:\(origin.port)/"
 
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let tracker = WindowTracker()
-    sampler.start()
-    func sample(_ stage: String) {
-        tracker.sample(stage: stage, appPIDs: app.pids())
-    }
-
-    if let error = app.launch() {
-        _ = sampler.stop()
+    let app = ctx.launchSpikeApp(startURL: startURL, extraEnv: ["AUTOWEB_TEST_LOAD_EXTENSION": extensionCopy])
+    if let error = app.launchError {
         fail("launch", error)
         return
     }
-    guard let mainWS = waitForPageWebSocket(port: app.cdpPort, timeout: 15.0, matching: { $0.hasPrefix("https://example.com") }) else {
-        _ = sampler.stop()
-        fail("launch", "no https://example.com page target within 15 s")
+    guard let mainWS = waitForPageWebSocket(port: app.cdpPort, timeout: 15.0, matching: { $0 == startURL }) else {
+        fail("launch", "no \(startURL) page target within 15 s")
         return
     }
     let main = CDPClient(wsURL: mainWS)
     clients.append(main)
-    sample("after-launch")
+    ctx.sample("after-launch")
 
     // 1. The extension's service worker runs: a chrome-extension:// worker target for our script, whose manifest is
     // ours and whose onInstalled handler wrote extension storage.
     let workerFailure: String? = {
-        let deadline = Date().addingTimeInterval(15.0)
         var found: [String: Any]?
-        while found == nil, Date() < deadline {
+        waitUntil(timeout: 15.0, pollInterval: 0.25) {
             found = cdpTargets(port: app.cdpPort).first { target in
                 let type = target["type"] as? String ?? ""
                 let url = target["url"] as? String ?? ""
                 return ["service_worker", "background_page"].contains(type)
                     && url.hasPrefix("chrome-extension://") && url.hasSuffix("/autoweb-selftest-sw.js")
             }
-            if found == nil { usleep(250_000) }
+            return found != nil
         }
         guard let found, let url = found["url"] as? String, let id = URL(string: url)?.host else {
             let others = cdpTargets(port: app.cdpPort)
@@ -85,8 +71,7 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
         // early fails with "chrome is not defined". onInstalled may also not have written storage yet.
         let expected = #"{"name":"Autoweb Selftest Extension","installed":true}"#
         var value = ""
-        let evalDeadline = Date().addingTimeInterval(5.0)
-        repeat {
+        waitUntil(timeout: 5.0, pollInterval: 0.2) {
             do {
                 let res = try client.call("Runtime.evaluate", params: [
                     "expression": """
@@ -102,9 +87,8 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
             } catch {
                 value = "evaluate in the worker: \(error)"
             }
-            if value == expected { break }
-            usleep(200_000)
-        } while Date() < evalDeadline
+            return value == expected
+        }
         if value != expected {
             return "the worker reports \(value)"
         }
@@ -128,7 +112,7 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
             result.loadError = "\(extURL(id)) did not load (href \(client.string("location.href")))"
             return result
         }
-        // A blocked script never runs and a content script runs at document_start, so a short settle is enough.
+        // A negative check: a script the rule failed to block needs a moment to run after the load event.
         usleep(300_000)
         result.contentScript = client.string("String(document.documentElement.dataset.autowebExtension)") == "content-script"
         result.blockedScriptRan = client.string("String(window.blockedScriptRan)") == "true"
@@ -146,7 +130,7 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
         }
     }()
     results.append(measure("global (main)", "main", main, navError.map { "Page.navigate: \($0)" }))
-    sample("after-main")
+    ctx.sample("after-main")
 
     for (id, spec) in [("alpha", "persistent:alpha"), ("beta", "ephemeral:beta")] {
         let url = extURL(id)
@@ -162,7 +146,7 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
             error = "no CDP page target for \(url) within 10 s"
         }
         results.append(measure("\(spec) (\(id))", id, client, error))
-        sample("after-open-\(id)")
+        ctx.sample("after-open-\(id)")
     }
 
     func describe(_ r: ContextResult) -> String {
@@ -217,7 +201,7 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
             let detail = windows.map { "id=\($0[kCGWindowNumber as String] ?? "?") layer=\($0[kCGWindowLayer as String] ?? "?")" }
             return "expected 1 on-screen window, found \(windows.count) \(detail)"
         }
-        let shot = "\(tempBase)/extensions-window.png"
+        let shot = "\(ctx.tempBase)/extensions-window.png"
         let capture = runProcess("/usr/sbin/screencapture", ["-x", "-o", "-l\(id)", shot])
         if capture.status == 0 {
             print("NOTE window screenshot \(shot)")
@@ -233,18 +217,17 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
         return gap < 40 ? nil : "the page is \(gap) points shorter than the window: something sits above it"
     }()
     check("ext-no-toolbar", noToolbar)
-    sample("after-screenshot")
+    ctx.sample("after-screenshot")
 
-    let cefLog = readFileText("\(tempBase)/root/cef/cef.log")
+    let cefLog = readFileText("\(ctx.root)/cef/cef.log")
         .split(separator: "\n")
         .filter { $0.localizedCaseInsensitiveContains("extension") || $0.localizedCaseInsensitiveContains("manifest") }
     for line in cefLog.prefix(12) {
         print("NOTE cef.log \(line)")
     }
 
-    reportWindowNeverRaised(tracker)
     clients.forEach { $0.close() }
     clients.removeAll()
     check("graceful-quit", app.quit())
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: [app.asn])
+    ctx.finish()
 }

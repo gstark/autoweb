@@ -4,17 +4,11 @@ import Foundation
 // Agent input through the real autoweb CLI: trusted clicks, keys and wheel at human pace and --instant, actionability
 // and occlusion, fill with a secret, wait, JavaScript dialogs, upload and download. None of it may raise the window,
 // activate the app, open a native dialog or panel, or hold Secure Event Input.
-func runInputSuite(appPath: String, appID: String) {
-    print("== input")
-    let tempBase = "/tmp/aw-selftest-input-\(getpid())"
-    let root = "\(tempBase)/root"
-    let stderrLog = "\(tempBase)/stderr.log"
-    let exePattern = "\(appPath)/Contents/MacOS/Autoweb"
-    defer {
-        for pid in matchingPIDs(pattern: appPath) { kill(pid, SIGKILL) }
-        removeTempDir(tempBase)
-    }
-    try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+func runInputSuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "input", appPath: args.appPath, appID: args.appID)
+    defer { ctx.cleanup() }
+    let root = ctx.root
+    let tempBase = ctx.tempBase
 
     let pages: TestHTTPServer
     do {
@@ -26,47 +20,12 @@ func runInputSuite(appPath: String, appID: String) {
     defer { _ = pages.stop() }
     func at(_ path: String) -> String { "http://127.0.0.1:\(pages.port)\(path)" }
 
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let tracker = WindowTracker()
-    sampler.start()
-    var asns: [String?] = []
-    var secureLeaks: [String] = []
-    func sample(_ stage: String) {
-        let pids = Set(matchingPIDs(pattern: appPath))
-        tracker.sample(stage: stage, appPIDs: pids)
-        let holders = secureInputPIDs().intersection(pids)
-        if !holders.isEmpty { secureLeaks.append("\(stage): \(holders.sorted())") }
-    }
-
-    let opened = runProcess("/usr/bin/open", ["-g", "-n", "--env", "AUTOWEB_ROOT=\(root)", "--stderr", stderrLog, appPath])
-    let socketReady: Bool = {
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if FileManager.default.fileExists(atPath: "\(root)/autoweb.sock") { return true }
-            usleep(100_000)
-        }
-        return false
-    }()
-    let pid: pid_t? = {
-        let deadline = Date().addingTimeInterval(5)
-        while Date() < deadline {
-            if let pid = matchingPIDs(pattern: exePattern).first, let asn = runningASN(pid: pid) {
-                asns.append(asn)
-                return pid
-            }
-            usleep(50_000)
-        }
-        asns.append(nil)
-        return nil
-    }()
-    guard opened.status == 0, socketReady, pid != nil else {
-        fail("input-launch", "open exited \(opened.status), socket ready \(socketReady): \(opened.stderr) \(readFileText(stderrLog))")
-        reportWindowNeverRaised(tracker)
-        reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    guard ctx.launchProductApp(checkName: "input-launch") != nil else {
+        ctx.finish(secureInputCheck: "input-no-secure-input")
         return
     }
-    let cli = InputCLI(path: "\(appPath)/Contents/Helpers/autoweb", root: root)
+    let cli = ctx.cli()
+    func sample(_ stage: String) { ctx.sample(stage) }
     func js(_ expression: String) -> String { cli.run("--raw", "eval", expression).stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// The page's input log since the last reset, as "type:id:trusted" entries.
     func events(_ types: String) -> [String] {
@@ -76,7 +35,7 @@ func runInputSuite(appPath: String, appID: String) {
     func resetLog() { _ = js("(log.length = 0, true)") }
     func timed(_ args: String...) -> (ProcessResult, Double) {
         let start = Date()
-        let result = runProcess(cli.path, args, env: cli.env)
+        let result = cli.run(args)
         return (result, Date().timeIntervalSince(start))
     }
 
@@ -109,7 +68,7 @@ func runInputSuite(appPath: String, appID: String) {
         // AUTOWEB_INSTANT=1 does what --instant does.
         _ = cli.run("--instant", "press", "Meta+a")
         let start = Date()
-        let env = runProcess(cli.path, ["type", "slow and steady"], env: cli.env.merging(["AUTOWEB_INSTANT": "1"]) { $1 })
+        let env = ctx.cli(extraEnv: ["AUTOWEB_INSTANT": "1"]).run("type", "slow and steady")
         let envSeconds = Date().timeIntervalSince(start)
         guard env.status == 0 else { return "AUTOWEB_INSTANT=1 type: \(env.stderr)" }
         guard humanSeconds > instantSeconds + 1 else { return "human typing \(humanSeconds) s is not slower than --instant \(instantSeconds) s" }
@@ -283,9 +242,8 @@ func runInputSuite(appPath: String, appID: String) {
         let shown = js("document.querySelectorAll('div[aria-hidden=\"true\"][style*=\"pointer-events\"]').length")
         guard shown == "1" else { return "no outline on the page: \(shown)" }
         guard cli.run("snapshot").stdout == before else { return "the outline shows in the snapshot" }
-        usleep(2_500_000)
-        let left = js("document.querySelectorAll('div[aria-hidden=\"true\"][style*=\"pointer-events\"]').length")
-        return left == "0" ? nil : "the outline is still there after 2.5 s"
+        let outline = "document.querySelectorAll('div[aria-hidden=\"true\"][style*=\"pointer-events\"]').length"
+        return waitUntil(timeout: 4, pollInterval: 0.25, { js(outline) == "0" }) ? nil : "the outline is still there after 4 s"
     }())
     sample("after-mouse")
 
@@ -399,46 +357,8 @@ func runInputSuite(appPath: String, appID: String) {
 
     // MARK: Focus and quit.
     sample("before-quit")
-    check("input-no-secure-input", secureLeaks.isEmpty ? nil : secureLeaks.joined(separator: "; "))
-    let quit = cli.run("quit")
-    let left: [pid_t] = {
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if matchingPIDs(pattern: appPath).isEmpty { return [] }
-            usleep(100_000)
-        }
-        return matchingPIDs(pattern: appPath)
-    }()
-    check("input-quit-clean", {
-        guard quit.status == 0 else { return "quit: \(quit.status) \(quit.stderr)" }
-        if !left.isEmpty { return "Autoweb processes still running after quit: \(left)" }
-        let last = readFileText(stderrLog).split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-        return last == "autoweb: shutdown" ? nil : "stderr did not end with 'autoweb: shutdown' (last line: '\(last)')"
-    }())
-    check("input-no-lingering-processes", matchingPIDs(pattern: appPath).isEmpty ? nil : "still running: \(matchingPIDs(pattern: appPath))")
-
-    reportWindowNeverRaised(tracker)
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
-}
-
-/// Runs the CLI with its own AUTOWEB_ROOT and nothing from the caller's autoweb environment.
-private struct InputCLI {
-    let path: String
-    let env: [String: String]
-
-    init(path: String, root: String) {
-        self.path = path
-        var env = ProcessInfo.processInfo.environment
-        env["AUTOWEB_WORKSPACE"] = nil
-        env["AUTOWEB_APP"] = nil
-        env["AUTOWEB_INSTANT"] = nil
-        env["AUTOWEB_ROOT"] = root
-        self.env = env
-    }
-
-    func run(_ args: String...) -> ProcessResult {
-        runProcess(path, args, env: env)
-    }
+    ctx.quitClean(cli: cli, prefix: "input-")
+    ctx.finish(secureInputCheck: "input-no-secure-input")
 }
 
 // The input pages.
@@ -488,12 +408,10 @@ private func makeInputServer() throws -> TestHTTPServer {
         document.querySelector('#pdst').addEventListener('mouseup', () => { if (pressed) document.querySelector('#pdst').textContent = 'pointer dropped'; pressed = false; });
         </script>
         """
-    var server: TestHTTPServer?
-    server = try TestHTTPServer(name: "input-pages", delay: { $0.contains("/slow.png") ? 1.0 : 0 }, respondWithHeaders: { line, _ in
-        let parts = line.split(separator: " ")
-        let target = parts.count == 3 ? URLComponents(string: String(parts[1])) : nil
-        let id = target?.queryItems?.first { $0.name == "b" }?.value ?? ""
-        switch target?.path {
+    let server = try TestHTTPServer(name: "input-pages", delay: { $0.contains("/slow.png") ? 1.0 : 0 }, respondWithHeaders: { line, _ in
+        let (path, query) = requestTarget(line)
+        let id = query["b"] ?? ""
+        switch path {
         case "/input":
             return ("200 OK", input, htmlType)
         case "/slow":
@@ -506,9 +424,9 @@ private func makeInputServer() throws -> TestHTTPServer {
             return ("200 OK", "<!doctype html><title>page \(id)</title><p>page \(id)</p>", htmlType)
         }
     })
-    server!.extraHeaders = { line in
+    server.extraHeaders = { line in
         line.contains("/report.csv") ? ["Content-Disposition: attachment; filename=\"report.csv\""] : []
     }
-    try server!.start()
-    return server!
+    try server.start()
+    return server
 }

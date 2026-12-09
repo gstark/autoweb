@@ -10,33 +10,16 @@ import Foundation
 //   (a value tracker that ignores programmatic sets) all take the login, and the password stays out of eval and
 //   snapshot replies afterwards.
 // Another app keeps focus throughout: Autoweb must never come to the front or raise its window, and must quit cleanly.
-func runLogin1PasswordSuite(appPath: String, appID: String) {
-    print("== login-1p")
-    let tempBase = "/tmp/aw-selftest-l1p-\(getpid())"
-    let root = "\(tempBase)/root"
-    let opDir = "\(tempBase)/op"
-    let exePattern = "\(appPath)/Contents/MacOS/Autoweb"
-    try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+func runLogin1PasswordSuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "login-1p", appPath: args.appPath, appID: args.appID)
+    defer { ctx.cleanup() }
+    let opDir = "\(ctx.tempBase)/op"
     try? FileManager.default.createDirectory(atPath: opDir, withIntermediateDirectories: true)
-    let frameKey: String = {
-        let resolved = realpath(root, nil).map { pointer in
-            defer { free(pointer) }
-            return String(cString: pointer)
-        } ?? root
-        return "autoweb.root.\(String(resolved.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "_" })).windowFrame"
-    }()
-    defer {
-        for pid in matchingPIDs(pattern: appPath) { kill(pid, SIGKILL) }
-        _ = runProcess("/usr/bin/defaults", ["delete", appID, frameKey])
-        removeTempDir(tempBase)
-    }
 
     let server: TestHTTPServer
     do {
         server = try TestHTTPServer(name: "l1p") { requestLine in
-            let parts = requestLine.split(separator: " ")
-            let path = parts.count == 3 ? String(parts[1]) : "/"
-            return Login1PasswordPages.reply(path)
+            Login1PasswordPages.reply(requestTarget(requestLine).path)
         }
         server.extraHeaders = { line in line.hasPrefix("GET /app ") ? ["Location: /login?next=/app"] : [] }
         try server.start()
@@ -88,50 +71,16 @@ func runLogin1PasswordSuite(appPath: String, appID: String) {
         """
     FileManager.default.createFile(atPath: op, contents: Data(script.utf8), attributes: [.posixPermissions: 0o700])
 
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let tracker = WindowTracker()
-    sampler.start()
-    var asns: [String?] = []
-    func sample(_ stage: String) { tracker.sample(stage: stage, appPIDs: Set(matchingPIDs(pattern: appPath))) }
-
-    var env = ProcessInfo.processInfo.environment
-    env["AUTOWEB_WORKSPACE"] = nil
-    env["AUTOWEB_APP"] = nil
-    env["AUTOWEB_ROOT"] = root
-    let cliPath = "\(appPath)/Contents/Helpers/autoweb"
-    func cli(_ args: [String]) -> ProcessResult { runProcess(cliPath, args, env: env) }
-    func ok(_ args: [String]) -> String? {
-        let res = cli(args)
-        return res.status == 0 ? nil : "\(args.joined(separator: " ")): \(res.stdout) \(res.stderr)"
-    }
-    func raw(_ args: [String]) -> String {
-        cli(args + ["--raw"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    let log = "\(tempBase)/app.log"
-    let opened = runProcess("/usr/bin/open", ["-g", "-n", "--env", "AUTOWEB_ROOT=\(root)", "--env", "AUTOWEB_TEST_OP_BIN=\(op)",
-                                              "--stderr", log, appPath])
-    let socketDeadline = Date().addingTimeInterval(15)
-    while Date() < socketDeadline, !FileManager.default.fileExists(atPath: "\(root)/autoweb.sock") { usleep(100_000) }
-    let pidDeadline = Date().addingTimeInterval(5)
-    var launched = false
-    while Date() < pidDeadline {
-        if let pid = matchingPIDs(pattern: exePattern).first, let asn = runningASN(pid: pid) {
-            asns.append(asn)
-            launched = true
-            break
-        }
-        usleep(50_000)
-    }
-    guard opened.status == 0, launched, FileManager.default.fileExists(atPath: "\(root)/autoweb.sock") else {
-        fail("l1p-launch", "open exited \(opened.status): \(opened.stderr) \(readFileText(log))")
-        reportWindowNeverRaised(tracker)
-        reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    guard ctx.launchProductApp(extraEnv: ["AUTOWEB_TEST_OP_BIN": op], checkName: "l1p-launch") != nil else {
+        ctx.finish()
         return
     }
-    pass("l1p-launch")
-    sample("after-launch")
+    ctx.sample("after-launch")
+    let shell = ctx.cli()
+    let log = ctx.defaultLog
+    func cli(_ args: [String]) -> ProcessResult { shell.run(args) }
+    func ok(_ args: [String]) -> String? { shell.ok(args) }
+    func raw(_ args: [String]) -> String { shell.raw(args) }
 
     /// Runs the person's fill through the test notification and returns the app's answer ("ok ..." or "error=...").
     func fill(_ workspace: String, _ item: String) -> String {
@@ -139,17 +88,18 @@ func runLogin1PasswordSuite(appPath: String, appID: String) {
         let count = { (text: String) in text.components(separatedBy: "\n").filter { $0.hasPrefix(prefix) }.count }
         let before = count(readFileText(log))
         DistributedNotificationCenter.default().postNotificationName(
-            NSNotification.Name("\(appID).onepassword-fill"), object: nil,
+            NSNotification.Name("\(args.appID).onepassword-fill"), object: nil,
             userInfo: ["workspace": workspace, "item": item], deliverImmediately: true)
-        let deadline = Date().addingTimeInterval(25)
-        while Date() < deadline {
+        var answer = "no answer within 25 s"
+        waitUntil(timeout: 25) {
             let text = readFileText(log)
-            if count(text) > before, let line = text.components(separatedBy: "\n").last(where: { $0.hasPrefix(prefix) }) {
-                return String(line.dropFirst(prefix.count))
+            guard count(text) > before, let line = text.components(separatedBy: "\n").last(where: { $0.hasPrefix(prefix) }) else {
+                return false
             }
-            usleep(100_000)
+            answer = String(line.dropFirst(prefix.count))
+            return true
         }
-        return "no answer within 25 s"
+        return answer
     }
     func base64(_ text: String) -> String { Data(text.utf8).base64EncodedString() }
 
@@ -188,7 +138,7 @@ func runLogin1PasswordSuite(appPath: String, appID: String) {
         return snap.stdout.contains("- Login:") ? "article snapshot flagged: \(snap.stdout)" : nil
     }())
     check("l1p-detect-close", ok(["ws", "close", "ld"]))
-    sample("after-detection")
+    ctx.sample("after-detection")
 
     // MARK: 1Password autofill
 
@@ -242,24 +192,15 @@ func runLogin1PasswordSuite(appPath: String, appID: String) {
         let want = #"{"username":"react-user","passwordLength":\#(reactPassword.count),"events":true}"#
         return state == want ? nil : "the component's state is \(state), not \(want)"
     }())
-    sample("after-autofill")
+    ctx.sample("after-autofill")
     check("l1p-fill-close", ok(["ws", "close", "fill"]))
 
     // MARK: quit
 
-    check("l1p-quit-clean", {
-        let res = cli(["quit"])
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline, !matchingPIDs(pattern: appPath).isEmpty { usleep(100_000) }
-        guard res.status == 0, res.stdout.contains("Autoweb is quitting") else { return "quit: \(res.status) \(res.stdout) \(res.stderr)" }
-        let last = readFileText(log).split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-        return last == "autoweb: shutdown" ? nil : "stderr did not end with 'autoweb: shutdown' (last line: '\(last)')"
-    }())
-    check("l1p-no-lingering-processes", matchingPIDs(pattern: appPath).isEmpty ? nil : "still running: \(matchingPIDs(pattern: appPath))")
+    ctx.quitClean(cli: shell, prefix: "l1p-")
     let opLeft = runProcess("/usr/bin/pgrep", ["-f", op]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     check("l1p-no-lingering-op", opLeft.isEmpty ? nil : "op stand-in still running: \(opLeft)")
-    reportWindowNeverRaised(tracker)
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    ctx.finish()
 }
 
 /// The test server's pages.

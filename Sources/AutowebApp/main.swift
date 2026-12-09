@@ -101,8 +101,9 @@ guard AWCEFRuntime.start(
 }
 let profiles = MainActor.assumeIsolated { ProfileStore(cacheRoot: cefRoot, config: config) }
 
-// The CDP and extension selftests drive a fixed example.com browser through TestControl in a plain window whose
-// content is that browser alone. Every other launch, test builds included, gets the full window, starts empty and
+// The CDP and extension selftests drive one browser through TestControl in a plain window whose content is that
+// browser alone. It opens AUTOWEB_TEST_START_URL (https://example.com when unset), so the selftests can start on a
+// local server and run offline. Every other launch, test builds included, gets the full window, starts empty and
 // leaves its tabs to the CLI and the person.
 let isSpike = isTestBundle && (testCDPPort > 0 || testExtensionPath != nil)
 let model = MainActor.assumeIsolated { BrowserModel() }
@@ -127,7 +128,9 @@ let window: NSWindow = mainWindow?.window ?? {
 let testControl: TestControl? = MainActor.assumeIsolated {
     guard isSpike else { return nil }
     // The main browser uses CEF's global context.
-    let mainView = AWBrowserView(frame: window.contentView!.bounds, url: "https://example.com", profile: nil)
+    let startURL = ProcessInfo.processInfo.environment["AUTOWEB_TEST_START_URL"]
+        .flatMap { $0.isEmpty ? nil : $0 } ?? "https://example.com"
+    let mainView = AWBrowserView(frame: window.contentView!.bounds, url: startURL, profile: nil)
     window.contentView!.addSubview(mainView)
     mainView.isActive = true
     return TestControl.start(window: window, mainView: mainView, profiles: profiles)

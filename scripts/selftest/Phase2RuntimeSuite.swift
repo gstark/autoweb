@@ -10,36 +10,20 @@ import Foundation
 //   until one is used, and a used tab gets its sessionStorage back.
 // - a corrupt workspaces.json is kept aside as workspaces.json.bad-<time>, logged 0600, and never overwritten.
 // Another app keeps focus throughout: Autoweb must never come to the front or raise its window, and must quit cleanly.
-func runPhase2RuntimeSuite(appPath: String, appID: String) {
-    print("== phase2-runtime")
-    let tempBase = "/tmp/aw-selftest-p2rt-\(getpid())"
-    let root = "\(tempBase)/root"
-    let badRoot = "\(tempBase)/bad-root"
-    let exePattern = "\(appPath)/Contents/MacOS/Autoweb"
+func runPhase2RuntimeSuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "phase2-runtime", appPath: args.appPath, appID: args.appID)
+    defer { ctx.cleanup() }
+    let root = ctx.root
+    let badRoot = "\(ctx.tempBase)/bad-root"
     // pgrep reads a pattern as a regular expression: the dots stand for the parentheses around Renderer.
-    let rendererPattern = "\(appPath)/Contents/Frameworks/Autoweb Helper .Renderer."
-    try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
-    try? FileManager.default.createDirectory(atPath: badRoot, withIntermediateDirectories: true)
-    let frameKeys = [root, badRoot].map { path -> String in
-        let resolved = realpath(path, nil).map { pointer in
-            defer { free(pointer) }
-            return String(cString: pointer)
-        } ?? path
-        return "autoweb.root.\(String(resolved.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "_" })).windowFrame"
-    }
-    defer {
-        for pid in matchingPIDs(pattern: appPath) { kill(pid, SIGKILL) }
-        for key in frameKeys { _ = runProcess("/usr/bin/defaults", ["delete", appID, key]) }
-        removeTempDir(tempBase)
-    }
+    let rendererPattern = "\(args.appPath)/Contents/Frameworks/Autoweb Helper .Renderer."
+    ctx.registerRoot(badRoot)
 
     let pageA: TestHTTPServer
     let pageB: TestHTTPServer
     do {
         pageA = try TestHTTPServer(name: "p2rt-a") { requestLine in
-            let parts = requestLine.split(separator: " ")
-            let target = parts.count == 3 ? URLComponents(string: String(parts[1])) : nil
-            let id = target?.queryItems?.first(where: { $0.name == "b" })?.value ?? ""
+            let id = requestTarget(requestLine).query["b"] ?? ""
             return ("200 OK", """
                 <!doctype html><title>p2rt \(id)</title>
                 <input id="src" value="select-me-456"> <input id="dst">
@@ -67,73 +51,18 @@ func runPhase2RuntimeSuite(appPath: String, appID: String) {
     func atA(_ id: String) -> String { "http://127.0.0.1:\(pageA.port)/?b=\(id)" }
     let atB = "http://127.0.0.1:\(pageB.port)/"
 
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let tracker = WindowTracker()
-    sampler.start()
-    var asns: [String?] = []
-    func sample(_ stage: String) { tracker.sample(stage: stage, appPIDs: Set(matchingPIDs(pattern: appPath))) }
-
-    func cliEnv(_ root: String) -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
-        env["AUTOWEB_WORKSPACE"] = nil
-        env["AUTOWEB_APP"] = nil
-        env["AUTOWEB_ROOT"] = root
-        return env
-    }
-    let cliPath = "\(appPath)/Contents/Helpers/autoweb"
-    func cli(_ args: [String], root: String = root) -> ProcessResult { runProcess(cliPath, args, env: cliEnv(root)) }
-
-    /// Opens the app on `root` in the background and waits for its socket. nil on success.
-    func launch(_ root: String, log: String) -> String? {
-        let opened = runProcess("/usr/bin/open", ["-g", "-n", "--env", "AUTOWEB_ROOT=\(root)", "--stderr", log, appPath])
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline, !FileManager.default.fileExists(atPath: "\(root)/autoweb.sock") { usleep(100_000) }
-        var pid: pid_t?
-        let pidDeadline = Date().addingTimeInterval(5)
-        while Date() < pidDeadline {
-            if let found = matchingPIDs(pattern: exePattern).first, let asn = runningASN(pid: found) {
-                asns.append(asn)
-                pid = found
-                break
-            }
-            usleep(50_000)
-        }
-        if pid == nil { asns.append(nil) }
-        guard opened.status == 0, FileManager.default.fileExists(atPath: "\(root)/autoweb.sock"), pid != nil else {
-            return "open exited \(opened.status): \(opened.stderr) \(readFileText(log))"
-        }
-        return nil
-    }
-
-    /// `quit` through the CLI; nil once every process is gone and the log ends with the shutdown line.
-    func quit(_ root: String, log: String) -> String? {
-        let res = cli(["quit"], root: root)
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline, !matchingPIDs(pattern: appPath).isEmpty { usleep(100_000) }
-        guard res.status == 0, res.stdout.contains("Autoweb is quitting") else { return "quit: \(res.status) \(res.stdout) \(res.stderr)" }
-        let left = matchingPIDs(pattern: appPath)
-        if !left.isEmpty { return "Autoweb processes still running after quit: \(left)" }
-        let last = readFileText(log).split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
-        return last == "autoweb: shutdown" ? nil : "stderr did not end with 'autoweb: shutdown' (last line: '\(last)')"
-    }
-
-    func mode(_ path: String) -> Int {
-        ((try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? Int) ?? -1
-    }
+    let main = ctx.cli()
+    let bad = ctx.cli(root: badRoot)
+    func cli(_ args: [String]) -> ProcessResult { main.run(args) }
 
     // The Mac's clipboard, compared and never printed: it may hold the person's own secrets.
     let pasteboardBefore = runProcess("/usr/bin/pbpaste", []).stdout
 
-    let firstLog = "\(tempBase)/first.log"
-    if let problem = launch(root, log: firstLog) {
-        fail("p2rt-launch", problem)
-        reportWindowNeverRaised(tracker)
-        reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    guard ctx.launchProductApp(logPath: "\(ctx.tempBase)/first.log", checkName: "p2rt-launch") != nil else {
+        ctx.finish()
         return
     }
-    pass("p2rt-launch")
-    sample("after-launch")
+    ctx.sample("after-launch")
 
     // MARK: config
 
@@ -165,20 +94,15 @@ func runPhase2RuntimeSuite(appPath: String, appID: String) {
         guard now.value == "on", now.all.contains("default") else { return "default level: \(now.all)" }
         let bad = cli(["config", "set", "unload-minutes", "0"])
         guard bad.status != 0, bad.stderr.contains("between 1 and 1440") else { return "unload-minutes 0: \(bad.stdout) \(bad.stderr)" }
-        return mode("\(root)/config.json") == 0o600 ? nil : "config.json mode is \(String(mode("\(root)/config.json"), radix: 8))"
+        return fileMode("\(root)/config.json") == 0o600 ? nil : "config.json mode is \(octal(fileMode("\(root)/config.json")))"
     }())
-    sample("after-config")
+    ctx.sample("after-config")
 
     // MARK: clipboard
 
     check("p2rt-clipboard-isolated", {
-        func ok(_ args: [String]) -> String? {
-            let res = cli(["-w", "clip"] + args)
-            return res.status == 0 ? nil : "\(args.joined(separator: " ")): \(res.stdout) \(res.stderr)"
-        }
-        func raw(_ args: [String]) -> String {
-            cli(["-w", "clip"] + args + ["--raw"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        func ok(_ args: [String]) -> String? { main.ok(["-w", "clip"] + args) }
+        func raw(_ args: [String]) -> String { main.raw(["-w", "clip"] + args) }
         if let problem = ok(["open", atA("clip")]) { return problem }
         // The CLI's text pastes into a field of the page.
         if let problem = ok(["clipboard", "set", "agent-clip-123"]) { return problem }
@@ -197,14 +121,17 @@ func runPhase2RuntimeSuite(appPath: String, appID: String) {
         guard raw(["clipboard", "get"]) == "select-me-456" else { return "after Meta+c: \(raw(["clipboard", "get"]))" }
         // A page of another origin may not read what this one copied.
         if let problem = ok(["goto", atB]) ?? ok(["click", "#read"]) { return problem }
-        usleep(300_000)
-        let read = raw(["eval", "document.getElementById('out').textContent"])
+        var read = ""
+        waitUntil(timeout: 3) {
+            read = raw(["eval", "document.getElementById('out').textContent"])
+            return read != "none"
+        }
         guard read.hasPrefix("denied:") else { return "cross-origin read gave '\(read)'" }
         return nil
     }())
     check("p2rt-host-pasteboard-unchanged",
           runProcess("/usr/bin/pbpaste", []).stdout == pasteboardBefore ? nil : "the Mac's clipboard changed during the agent's copies")
-    sample("after-clipboard")
+    ctx.sample("after-clipboard")
 
     // MARK: persistence
 
@@ -227,20 +154,16 @@ func runPhase2RuntimeSuite(appPath: String, appID: String) {
         restoredTabID = id
         return nil
     }())
-    check("p2rt-quit-clean", quit(root, log: firstLog))
+    check("p2rt-quit-clean", ctx.quitAndWait(cli: main))
     check("p2rt-workspaces-file", {
         let path = "\(root)/workspaces.json"
-        guard mode(path) == 0o600 else { return "workspaces.json mode is \(String(mode(path), radix: 8))" }
+        guard fileMode(path) == 0o600 else { return "workspaces.json mode is \(octal(fileMode(path)))" }
         let text = readFileText(path)
         return text.contains("\"keep\"") && text.contains("p2keep") && text.contains("?b=two") ? nil : "workspaces.json: \(text)"
     }())
 
-    let secondLog = "\(tempBase)/second.log"
-    if let problem = launch(root, log: secondLog) {
-        fail("p2rt-relaunch", problem)
-    } else {
-        pass("p2rt-relaunch")
-        sample("after-relaunch")
+    if ctx.launchProductApp(logPath: "\(ctx.tempBase)/second.log", checkName: "p2rt-relaunch") != nil {
+        ctx.sample("after-relaunch")
         check("p2rt-lazy-restore", {
             let list = cli(["ws", "list"]).stdout
             guard list.contains("- keep: profile p2keep, 2 tab(s)"), list.contains("(unloaded)") else { return "ws list: \(list)" }
@@ -261,38 +184,34 @@ func runPhase2RuntimeSuite(appPath: String, appID: String) {
             guard unloaded.count == 1, unloaded[0].contains("?b=two") else { return "only the used tab should load: \(tabs)" }
             return matchingPIDs(pattern: rendererPattern).isEmpty ? "no renderer after the tab was used" : nil
         }())
-        sample("after-restore")
-        check("p2rt-requit-clean", quit(root, log: secondLog))
+        ctx.sample("after-restore")
+        check("p2rt-requit-clean", ctx.quitAndWait(cli: main))
     }
 
     // MARK: corrupt workspaces.json
 
-    let badLog = "\(tempBase)/bad.log"
     FileManager.default.createFile(atPath: "\(badRoot)/.autoweb-root", contents: Data("autoweb\n".utf8))
     FileManager.default.createFile(atPath: "\(badRoot)/workspaces.json", contents: Data("{corrupt".utf8))
-    if let problem = launch(badRoot, log: badLog) {
-        fail("p2rt-corrupt-launch", problem)
-    } else {
-        pass("p2rt-corrupt-launch")
-        sample("after-corrupt-launch")
+    if ctx.launchProductApp(root: badRoot, logPath: "\(ctx.tempBase)/bad.log", checkName: "p2rt-corrupt-launch") != nil {
+        ctx.sample("after-corrupt-launch")
         check("p2rt-corrupt-quarantined", {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: badRoot)) ?? []
             guard let backup = names.first(where: { $0.hasPrefix("workspaces.json.bad-") }) else { return "no backup in \(names)" }
             guard readFileText("\(badRoot)/\(backup)") == "{corrupt" else { return "the backup does not hold the original" }
             let log = "\(badRoot)/logs/workspaces.log"
-            guard mode(log) == 0o600, readFileText(log).contains("corrupt") else {
-                return "workspaces.log mode \(String(mode(log), radix: 8)): \(readFileText(log))"
+            guard fileMode(log) == 0o600, readFileText(log).contains("corrupt") else {
+                return "workspaces.log mode \(octal(fileMode(log))): \(readFileText(log))"
             }
             // Saving stays paused: a new workspace never writes over the person's file.
-            let opened = cli(["-w", "after", "open"], root: badRoot)
+            let opened = bad.run("-w", "after", "open")
             guard opened.status == 0 else { return "open: \(opened.stdout) \(opened.stderr)" }
+            // A negative check: the app saves workspaces.json shortly after a change, so give a wrong save its chance.
             usleep(1_500_000)
             return FileManager.default.fileExists(atPath: "\(badRoot)/workspaces.json") ? "workspaces.json was written again" : nil
         }())
-        check("p2rt-corrupt-quit-clean", quit(badRoot, log: badLog))
+        check("p2rt-corrupt-quit-clean", ctx.quitAndWait(cli: bad))
     }
 
-    check("p2rt-no-lingering-processes", matchingPIDs(pattern: appPath).isEmpty ? nil : "still running: \(matchingPIDs(pattern: appPath))")
-    reportWindowNeverRaised(tracker)
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    check("p2rt-no-lingering-processes", ctx.lingeringProblem())
+    ctx.finish()
 }

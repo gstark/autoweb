@@ -473,14 +473,7 @@ extension CDPClient {
     // Polls until the expression returns true, because page loads and cross-process state (cookies, storage,
     // visibility) settle asynchronously.
     func waitFor(_ expression: String, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if (try? evaluate(expression)) as? Bool == true {
-                return true
-            }
-            usleep(100_000)
-        }
-        return false
+        waitUntil(timeout: timeout) { (try? evaluate(expression)) as? Bool == true }
     }
 
     func string(_ expression: String) -> String {
@@ -515,22 +508,106 @@ func cdpTargets(port: Int) -> [[String: Any]] {
 }
 
 func waitForPageWebSocket(port: Int, timeout: TimeInterval, matching: (String) -> Bool) -> URL? {
-    let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
-        for target in pageTargets(port: port) {
-            if let url = target["url"] as? String, matching(url),
-               let ws = target["webSocketDebuggerUrl"] as? String {
-                return URL(string: ws)
-            }
-        }
-        usleep(150_000)
+    var found: URL?
+    waitUntil(timeout: timeout, pollInterval: 0.15) {
+        let target = pageTargets(port: port).first { ($0["url"] as? String).map(matching) == true }
+        found = (target?["webSocketDebuggerUrl"] as? String).flatMap(URL.init(string:))
+        return found != nil
     }
-    return nil
+    return found
+}
+
+// MARK: - Shared helpers
+
+/// Polls until `condition` holds or `timeout` passes, and returns whether it held. Loads, quits and log lines settle
+/// asynchronously, and a poll returns as soon as they do instead of sleeping for the worst case.
+@discardableResult
+func waitUntil(timeout: TimeInterval, pollInterval: TimeInterval = 0.1, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while true {
+        if condition() { return true }
+        if Date() >= deadline { return false }
+        usleep(useconds_t(pollInterval * 1_000_000))
+    }
+}
+
+/// The permission bits of `path` itself (lstat, so a symlink is not followed), or nil when it does not exist.
+func fileMode(_ path: String) -> UInt16? {
+    var st = stat()
+    guard lstat(path, &st) == 0 else { return nil }
+    return UInt16(st.st_mode & 0o777)
+}
+
+/// A mode for a failure message: "600", or "missing".
+func octal(_ mode: UInt16?) -> String {
+    mode.map { String($0, radix: 8) } ?? "missing"
+}
+
+// MARK: - CLI
+
+/// Runs the autoweb CLI inside the test app with its own AUTOWEB_ROOT. Every other AUTOWEB_ variable of the caller
+/// (a workspace, an app path, a test CDP port, AUTOWEB_INSTANT) is dropped, so the person's shell cannot change a result.
+struct SelftestCLI: Sendable {
+    let path: String
+    let env: [String: String]
+
+    init(appPath: String, root: String, extraEnv: [String: String] = [:]) {
+        path = "\(appPath)/Contents/Helpers/autoweb"
+        var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("AUTOWEB_") }
+        env["AUTOWEB_ROOT"] = root
+        env.merge(extraEnv) { $1 }
+        self.env = env
+    }
+
+    func run(_ args: String...) -> ProcessResult {
+        run(args)
+    }
+
+    func run(_ args: [String]) -> ProcessResult {
+        runProcess(path, args, env: env)
+    }
+
+    /// nil when the command exits 0, otherwise the command and its output.
+    func ok(_ args: [String]) -> String? {
+        let res = run(args)
+        return res.status == 0 ? nil : "\(args.joined(separator: " ")): \(res.stdout) \(res.stderr)"
+    }
+
+    /// The command's --raw stdout, trimmed.
+    func raw(_ args: [String]) -> String {
+        run(args + ["--raw"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func background(_ args: String...) -> BackgroundCLIJob {
+        let path = path, env = env
+        return BackgroundCLIJob { runProcess(path, args, env: env) }
+    }
+}
+
+/// One CLI command running on another thread, with how long it took.
+final class BackgroundCLIJob: @unchecked Sendable {
+    private let group = DispatchGroup()
+    private var outcome: (result: ProcessResult, seconds: TimeInterval)?
+
+    init(_ body: @escaping @Sendable () -> ProcessResult) {
+        group.enter()
+        DispatchQueue.global().async {
+            let start = Date()
+            let result = body()
+            self.outcome = (result, Date().timeIntervalSince(start))
+            self.group.leave()
+        }
+    }
+
+    func wait() -> (result: ProcessResult, seconds: TimeInterval) {
+        group.wait()
+        return outcome!
+    }
 }
 
 // MARK: - App instance
 
-// One launched copy of the test app with its own AUTOWEB_ROOT, CDP port and stderr log.
+// One copy of the test app in the plain spike window (TestControl), with its own AUTOWEB_ROOT, CDP port and stderr log.
 final class AppInstance {
     let appPath: String
     let bundleID: String
@@ -538,23 +615,28 @@ final class AppInstance {
     let stderrPath: String
     let cdpPort: Int
     let extraEnv: [String: String]
+    let extraArgs: [String]
     private(set) var mainPID: pid_t?
     private(set) var asn: String?
+    private(set) var launchError: String?
 
     var exePattern: String { "\(appPath)/Contents/MacOS/Autoweb" }
 
-    // extraEnv reaches the app through open --env: open -n does not pass the selftest's environment on.
+    // extraEnv reaches the app through open --env: open -n does not pass the selftest's environment on. extraArgs are
+    // Chromium switches, such as --host-resolver-rules.
     init(appPath: String, bundleID: String, root: String, logName: String = "stderr.log",
-         extraEnv: [String: String] = [:]) {
+         extraEnv: [String: String] = [:], extraArgs: [String] = []) {
         self.appPath = appPath
         self.bundleID = bundleID
         self.root = root
         self.stderrPath = "\(root)/\(logName)"
         self.cdpPort = pickFreePort()
         self.extraEnv = extraEnv
+        self.extraArgs = extraArgs
     }
 
     // Returns an error message, or nil once the app runs and its ASN is known.
+    @discardableResult
     func launch() -> String? {
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         // The stderr log lives in the root, and Autoweb refuses a non-empty root that it does not recognize as its own.
@@ -563,23 +645,29 @@ final class AppInstance {
         for (key, value) in extraEnv.sorted(by: { $0.key < $1.key }) {
             args += ["--env", "\(key)=\(value)"]
         }
-        let res = runProcess("/usr/bin/open", args + ["--stderr", stderrPath, appPath])
-        if res.status != 0 {
-            return "open exited \(res.status): \(res.stderr)"
+        args += ["--stderr", stderrPath, appPath]
+        if !extraArgs.isEmpty {
+            args += ["--args"] + extraArgs
         }
-        let pidDeadline = Date().addingTimeInterval(5.0)
-        while mainPID == nil, Date() < pidDeadline {
+        let res = runProcess("/usr/bin/open", args)
+        if res.status != 0 {
+            launchError = "open exited \(res.status): \(res.stderr)"
+            return launchError
+        }
+        waitUntil(timeout: 5.0, pollInterval: 0.05) {
             mainPID = matchingPIDs(pattern: exePattern).first
-            if mainPID == nil { usleep(50_000) }
+            return mainPID != nil
         }
         // LaunchServices forgets an app's ASN once it exits, so the ASN must be learned while the app runs;
         // resolving the sampled ASNs only at the end would never match Autoweb.
-        let asnDeadline = Date().addingTimeInterval(5.0)
-        while let pid = mainPID, asn == nil, Date() < asnDeadline {
-            asn = runningASN(pid: pid)
-            if asn == nil { usleep(50_000) }
+        if let pid = mainPID {
+            waitUntil(timeout: 5.0, pollInterval: 0.05) {
+                asn = runningASN(pid: pid)
+                return asn != nil
+            }
         }
-        return mainPID == nil ? "the Autoweb process did not appear" : nil
+        launchError = mainPID == nil ? "the Autoweb process did not appear" : nil
+        return launchError
     }
 
     func pids() -> Set<pid_t> {
@@ -591,15 +679,8 @@ final class AppInstance {
     }
 
     func waitForLog(timeout: TimeInterval, _ predicate: (String) -> Bool) -> String? {
-        let deadline = Date().addingTimeInterval(timeout)
-        repeat {
-            let text = log()
-            if predicate(text) {
-                return text
-            }
-            usleep(50_000)
-        } while Date() < deadline
-        return nil
+        var text = ""
+        return waitUntil(timeout: timeout, pollInterval: 0.05, { text = log(); return predicate(text) }) ? text : nil
     }
 
     // Sends one control command and returns "ok", "error=<message>", or a timeout description.
@@ -623,27 +704,11 @@ final class AppInstance {
             return "main Autoweb PID not found"
         }
         kill(pid, SIGTERM)
-        let deadline = Date().addingTimeInterval(timeout)
-        var allExited = false
-        while Date() < deadline {
-            if pids().isEmpty {
-                allExited = true
-                break
-            }
-            usleep(100_000)
-        }
-        let lastLine = log()
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .last ?? ""
+        let allExited = waitUntil(timeout: timeout) { pids().isEmpty }
         if !allExited {
             return "Autoweb processes still running after \(Int(timeout)) s (PIDs: \(pids().sorted()))"
         }
-        if lastLine != "autoweb: shutdown" {
-            return "stderr did not end with 'autoweb: shutdown' (last line: '\(lastLine)')"
-        }
-        return nil
+        return shutdownLogProblem(stderrPath)
     }
 
     func forceKill() {
@@ -651,10 +716,304 @@ final class AppInstance {
         for pid in remaining {
             kill(pid, SIGKILL)
         }
-        if !remaining.isEmpty {
-            usleep(200_000)
+        waitUntil(timeout: 3.0, pollInterval: 0.05) { pids().isEmpty }
+    }
+}
+
+/// nil when the app's stderr log ends with its shutdown line.
+func shutdownLogProblem(_ logPath: String) -> String? {
+    let last = readFileText(logPath)
+        .split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .last { !$0.isEmpty } ?? ""
+    return last == "autoweb: shutdown" ? nil : "stderr did not end with 'autoweb: shutdown' (last line: '\(last)')"
+}
+
+// MARK: - Suite context
+
+/// What every suite shares: its temporary folder and root, the frontmost and window samplers that start before the
+/// first launch, the ASNs of each app it ran, and a cleanup that leaves no process, folder or window-frame default.
+final class SelftestContext {
+    let name: String
+    let appPath: String
+    let appID: String
+    let tempBase: String
+    let root: String
+    /// The stderr log of a product launch that names no other.
+    let defaultLog: String
+    let sampler = FrontmostSampler()
+    let tracker: WindowTracker
+    var asns: [String?] = []
+    var secureInputLeaks: [String] = []
+    private(set) var trackedFrameKeys: Set<String> = []
+    private(set) var spikeInstances: [AppInstance] = []
+    /// The stderr log of the last product launch, read by quitAndWait for the shutdown line.
+    private(set) var lastLogPath: String?
+
+    var exePattern: String { "\(appPath)/Contents/MacOS/Autoweb" }
+
+    init(name: String, appPath: String, appID: String) {
+        self.name = name
+        self.appPath = appPath
+        self.appID = appID
+        tempBase = "/tmp/aw-selftest-\(name)-\(getpid())"
+        root = "\(tempBase)/root"
+        defaultLog = "\(tempBase)/stderr.log"
+        sampler.record(frontmostASN())
+        tracker = WindowTracker()
+        // Sampling starts before launch, so even a brief activation at startup is caught.
+        sampler.start()
+        registerRoot(root)
+    }
+
+    /// Creates `path` and remembers the window-frame default the app keeps under its resolved name, for cleanup.
+    func registerRoot(_ path: String) {
+        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        // realpath, because the app names the key after /private/tmp/..., not /tmp/...
+        let resolved = realpath(path, nil).map { pointer in
+            defer { free(pointer) }
+            return String(cString: pointer)
+        } ?? path
+        let sanitized = String(resolved.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "_" })
+        trackedFrameKeys.insert("autoweb.root.\(sanitized).windowFrame")
+    }
+
+    func cli(root: String? = nil, extraEnv: [String: String] = [:]) -> SelftestCLI {
+        let root = root ?? self.root
+        registerRoot(root)
+        return SelftestCLI(appPath: appPath, root: root, extraEnv: extraEnv)
+    }
+
+    /// Opens the full app in the background, as the CLI would, with its stderr kept for the shutdown line. Reports
+    /// `checkName` and returns the main PID once the socket is up and the ASN is known.
+    @discardableResult
+    func launchProductApp(root: String? = nil, logPath: String? = nil, extraEnv: [String: String] = [:],
+                          extraArgs: [String] = [], checkName: String) -> pid_t? {
+        let root = root ?? self.root
+        let log = logPath ?? defaultLog
+        registerRoot(root)
+        lastLogPath = log
+        var args = ["-g", "-n", "--env", "AUTOWEB_ROOT=\(root)"]
+        for (key, value) in extraEnv.sorted(by: { $0.key < $1.key }) {
+            args += ["--env", "\(key)=\(value)"]
+        }
+        args += ["--stderr", log, appPath]
+        if !extraArgs.isEmpty {
+            args += ["--args"] + extraArgs
+        }
+        let opened = runProcess("/usr/bin/open", args)
+        guard opened.status == 0 else {
+            asns.append(nil)
+            fail(checkName, "open exited \(opened.status): \(opened.stderr)")
+            return nil
+        }
+        let socketReady = waitUntil(timeout: 15) { FileManager.default.fileExists(atPath: "\(root)/autoweb.sock") }
+        let pid = learnASN()
+        guard socketReady, let pid else {
+            fail(checkName, "socket ready \(socketReady), PID \(pid.map(String.init) ?? "none"): \(readFileText(log))")
+            return nil
+        }
+        pass(checkName)
+        return pid
+    }
+
+    /// The running app's PID, once its ASN is known. LaunchServices forgets an app's ASN once it exits, so it is
+    /// learned while the app runs, including for an app the CLI launched itself.
+    @discardableResult
+    func learnASN(timeout: TimeInterval = 5) -> pid_t? {
+        var found: (pid: pid_t, asn: String)?
+        waitUntil(timeout: timeout, pollInterval: 0.05) {
+            guard let pid = matchingPIDs(pattern: exePattern).first, let asn = runningASN(pid: pid) else { return false }
+            found = (pid, asn)
+            return true
+        }
+        asns.append(found?.asn)
+        return found?.pid
+    }
+
+    /// Launches the plain spike window (TestControl) with its own CDP port. startURL is the main browser's first page.
+    /// The caller reads launchError.
+    func launchSpikeApp(root: String? = nil, logName: String = "stderr.log", startURL: String?,
+                        extraEnv: [String: String] = [:], extraArgs: [String] = []) -> AppInstance {
+        let root = root ?? self.root
+        registerRoot(root)
+        var env = extraEnv
+        if let startURL {
+            env["AUTOWEB_TEST_START_URL"] = startURL
+        }
+        let app = AppInstance(appPath: appPath, bundleID: appID, root: root, logName: logName, extraEnv: env,
+                              extraArgs: extraArgs)
+        spikeInstances.append(app)
+        app.launch()
+        asns.append(app.asn)
+        return app
+    }
+
+    func sample(_ stage: String, checkSecureInput: Bool = true) {
+        let pids = Set(matchingPIDs(pattern: appPath))
+        tracker.sample(stage: stage, appPIDs: pids)
+        guard checkSecureInput else { return }
+        let holders = secureInputPIDs().intersection(pids)
+        if !holders.isEmpty {
+            secureInputLeaks.append("\(stage): \(holders.sorted())")
         }
     }
+
+    /// `quit` through the CLI. nil once it answered, every process is gone and the log of the last product launch
+    /// ends with the shutdown line.
+    func quitAndWait(cli: SelftestCLI, timeout: TimeInterval = 15) -> String? {
+        let res = cli.run("quit")
+        let gone = waitUntil(timeout: timeout) { matchingPIDs(pattern: appPath).isEmpty }
+        guard res.status == 0, res.stdout.contains("Autoweb is quitting") else {
+            return "quit: \(res.status) \(res.stdout) \(res.stderr)"
+        }
+        guard gone else {
+            return "Autoweb processes still running \(Int(timeout)) s after quit: \(matchingPIDs(pattern: appPath))"
+        }
+        return lastLogPath.flatMap(shutdownLogProblem)
+    }
+
+    /// Reports `<prefix>quit-clean` and `<prefix>no-lingering-processes`.
+    func quitClean(cli: SelftestCLI, timeout: TimeInterval = 15, prefix: String) {
+        check("\(prefix)quit-clean", quitAndWait(cli: cli, timeout: timeout))
+        check("\(prefix)no-lingering-processes", lingeringProblem())
+    }
+
+    func lingeringProblem() -> String? {
+        let left = matchingPIDs(pattern: appPath)
+        return left.isEmpty ? nil : "still running: \(left)"
+    }
+
+    /// Reports window-never-raised, the Secure Event Input samples, and never-frontmost. Secure Event Input that some
+    /// sample caught fails the suite even when it names no check of its own.
+    func finish(secureInputCheck: String? = nil) {
+        reportWindowNeverRaised(tracker)
+        let leaks = secureInputLeaks.isEmpty ? nil : "Autoweb held Secure Event Input: \(secureInputLeaks.joined(separator: "; "))"
+        if let secureInputCheck {
+            check(secureInputCheck, leaks)
+        } else if let leaks {
+            fail("\(name)-no-secure-input", leaks)
+        }
+        reportNeverFrontmost(sampler: sampler, appID: appID, asns: asns)
+    }
+
+    /// Kills whatever still runs from the test app, deletes the window frame of every root, and removes tempBase.
+    func cleanup() {
+        _ = sampler.stop()
+        let left = matchingPIDs(pattern: appPath)
+        for pid in left {
+            kill(pid, SIGKILL)
+        }
+        // The folder goes only after the processes that write into it.
+        waitUntil(timeout: 3, pollInterval: 0.05) { matchingPIDs(pattern: appPath).isEmpty }
+        for key in trackedFrameKeys.sorted() {
+            _ = runProcess("/usr/bin/defaults", ["delete", appID, key])
+        }
+        removeTempDir(tempBase)
+    }
+}
+
+// MARK: - Playwright
+
+/// Node and cdp-check.mjs from AUTOWEB_SELFTEST_NODE and AUTOWEB_SELFTEST_PW_SCRIPT, which scripts/selftest.sh sets
+/// for every suite that needs Playwright. Reports a failure and returns nil when either is missing.
+func playwrightTools() -> (node: String, script: String)? {
+    let environment = ProcessInfo.processInfo.environment
+    guard let node = environment["AUTOWEB_SELFTEST_NODE"], !node.isEmpty,
+          let script = environment["AUTOWEB_SELFTEST_PW_SCRIPT"], !script.isEmpty else {
+        fail("playwright-env", "AUTOWEB_SELFTEST_NODE and AUTOWEB_SELFTEST_PW_SCRIPT must be set (scripts/selftest.sh sets them)")
+        return nil
+    }
+    return (node, script)
+}
+
+struct PlaywrightRun {
+    let status: Int32
+    let json: [String: Any]?
+    let stdout: String
+    let stderr: String
+
+    /// A step's result when it reported ok.
+    func step(_ name: String) -> [String: Any]? {
+        guard let entry = (json?["steps"] as? [String: Any])?[name] as? [String: Any], entry["ok"] as? Bool == true else {
+            return nil
+        }
+        return entry
+    }
+
+    /// Why a step failed.
+    func why(_ name: String) -> String {
+        ((json?["steps"] as? [String: Any])?[name] as? [String: Any])?["error"] as? String
+            ?? json?["error"] as? String
+            ?? "no result (exit \(status), stdout \(stdout.prefix(200)), stderr \(stderr.prefix(300)))"
+    }
+
+    func logStderr(_ label: String) {
+        for line in stderr.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces) })
+            where !line.isEmpty && line != "PAUSED" {
+            print("NOTE playwright(\(label)) stderr: \(line)")
+        }
+    }
+}
+
+// Runs cdp-check.mjs with a JSON config. With onPause, the config should name pauseAfter: the script prints "PAUSED"
+// on stderr and waits for stdin to close, and onPause runs while Playwright is still connected.
+func runPlaywright(node: String, script: String, config: [String: Any], onPause: (() -> Void)? = nil) -> PlaywrightRun {
+    guard let data = try? JSONSerialization.data(withJSONObject: config) else {
+        return PlaywrightRun(status: -1, json: nil, stdout: "", stderr: "cannot encode config \(config)")
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: node)
+    proc.arguments = [script, String(decoding: data, as: UTF8.self)]
+    let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+    proc.standardInput = inPipe
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+    do {
+        try proc.run()
+    } catch {
+        return PlaywrightRun(status: -1, json: nil, stdout: "", stderr: "failed to run \(node): \(error)")
+    }
+    if onPause == nil {
+        try? inPipe.fileHandleForWriting.close()
+    }
+
+    // stderr is read as it comes, to see PAUSED while the script waits; at its end the pause is released anyway so a
+    // script that died early does not hold the suite for the full wait.
+    let errLock = NSLock()
+    var errText = ""
+    let paused = DispatchSemaphore(value: 0)
+    let errDone = DispatchGroup()
+    errDone.enter()
+    DispatchQueue.global().async {
+        var signaled = false
+        while case let chunk = errPipe.fileHandleForReading.availableData, !chunk.isEmpty {
+            let sawPause = errLock.withLock {
+                errText += String(decoding: chunk, as: UTF8.self)
+                return errText.contains("PAUSED\n")
+            }
+            if sawPause, !signaled {
+                signaled = true
+                paused.signal()
+            }
+        }
+        if !signaled {
+            paused.signal()
+        }
+        errDone.leave()
+    }
+    if let onPause {
+        _ = paused.wait(timeout: .now() + 15.0)
+        onPause()
+        try? inPipe.fileHandleForWriting.close()
+    }
+
+    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+    errDone.wait()
+    proc.waitUntilExit()
+    let json = (try? JSONSerialization.jsonObject(with: outData)) as? [String: Any]
+    return PlaywrightRun(status: proc.terminationStatus, json: json, stdout: String(decoding: outData, as: UTF8.self),
+                         stderr: errLock.withLock { errText })
 }
 
 // MARK: - Check reporting

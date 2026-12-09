@@ -4,37 +4,31 @@ import Foundation
 
 // Background input on one browser: navigation, trusted mouse and keyboard input, no Secure Event Input, suppressed
 // dialogs and file choosers, and a graceful quit, all without raising the window or activating the app.
-func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
-    print("== focus")
-    let testPageURL = URL(fileURLWithPath: testPagePath).absoluteString
-    let tempBase = "/tmp/aw-selftest-\(getpid())"
-    let app = AppInstance(appPath: appPath, bundleID: appID, root: "\(tempBase)/root")
-    let stderrLogPath = app.stderrPath
-    defer {
-        app.forceKill()
-        removeTempDir(tempBase)
-    }
+func runFocusSuite(_ args: SuiteArgs) {
+    let ctx = SelftestContext(name: "focus", appPath: args.appPath, appID: args.appID)
+    defer { ctx.cleanup() }
+    let testPageURL = URL(fileURLWithPath: args.testPagePath).absoluteString
 
-    let sampler = FrontmostSampler()
-    sampler.record(frontmostASN())
-    let windowTracker = WindowTracker()
-    // Start sampling before launch so even a brief activation at startup is caught.
-    sampler.start()
-
-    if let error = app.launch() {
-        _ = sampler.stop()
-        fail("launch", error)
+    let origin: TestHTTPServer
+    do {
+        origin = try makeOriginServer()
+    } catch {
+        fail("test-servers", "\(error)")
         return
     }
+    defer { _ = origin.stop() }
+    let startURL = "http://127.0.0.1:\(origin.port)/"
 
-    func currentAppPIDs() -> Set<pid_t> {
-        app.pids()
+    let app = ctx.launchSpikeApp(startURL: startURL)
+    if let error = app.launchError {
+        fail("launch", error)
+        return
     }
 
     var cdp: CDPClient?
 
     // 1. CDP reachable
-    if let wsURL = waitForPageWebSocket(port: app.cdpPort, timeout: 10.0, matching: { $0.hasPrefix("https://example.com") }) {
+    if let wsURL = waitForPageWebSocket(port: app.cdpPort, timeout: 10.0, matching: { $0 == startURL }) {
         let client = CDPClient(wsURL: wsURL)
         do {
             _ = try client.evaluate("1 + 1")
@@ -45,25 +39,19 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
             fail("cdp-reachable", "WebSocket evaluate failed: \(error)")
         }
     } else {
-        fail("cdp-reachable", "no example.com page target at http://127.0.0.1:\(app.cdpPort)/json/list within 10s")
+        fail("cdp-reachable", "no \(startURL) page target at http://127.0.0.1:\(app.cdpPort)/json/list within 10s")
     }
 
-    windowTracker.sample(stage: "after-launch", appPIDs: currentAppPIDs())
+    ctx.sample("after-launch")
 
     if let cdp {
         // 2. Navigation without focus change
         var navigated = false
         do {
             _ = try cdp.call("Page.navigate", params: ["url": testPageURL])
-            let navDeadline = Date().addingTimeInterval(10.0)
-            while Date() < navDeadline {
-                if let ready = try cdp.evaluate("location.protocol === 'file:' && document.readyState === 'complete' && !!document.getElementById('hover')") as? Bool,
-                   ready {
-                    navigated = true
-                    break
-                }
-                usleep(100_000)
-            }
+            navigated = cdp.waitFor(
+                "location.protocol === 'file:' && document.readyState === 'complete' && !!document.getElementById('hover')",
+                timeout: 10.0)
             if navigated {
                 pass("navigation")
             } else {
@@ -74,7 +62,7 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
             fail("navigation", "\(error)")
         }
 
-        windowTracker.sample(stage: "after-navigation", appPIDs: currentAppPIDs())
+        ctx.sample("after-navigation")
 
         // 3. Trusted mouse move / hover / click
         if navigated {
@@ -89,6 +77,7 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
                         x: startX + (hoverCenter.x - startX) * t,
                         y: startY + (hoverCenter.y - startY) * t
                     )
+                    // Paces the steps like a moving pointer, so the page sees mousemove before mouseover.
                     usleep(20_000)
                 }
 
@@ -127,7 +116,7 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
                 fail("mouse-hover-click", "\(error)")
             }
 
-            windowTracker.sample(stage: "after-hover-click", appPIDs: currentAppPIDs())
+            ctx.sample("after-hover-click")
 
             // 4. Typing in a text field
             do {
@@ -164,19 +153,19 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
                 fail("text-input", "\(error)")
             }
 
-            windowTracker.sample(stage: "after-text-input", appPIDs: currentAppPIDs())
+            ctx.sample("after-text-input")
 
             // 5. Password field with no Secure Event Input
             do {
                 let pwCenter = try cdp.elementCenter("#password")
                 try cdp.dispatchClick(x: pwCenter.x, y: pwCenter.y)
 
-                let appPIDsBefore = currentAppPIDs()
+                let appPIDsBefore = app.pids()
                 let secDuringFocus = secureInputPIDs()
 
                 try cdp.typeText("secret")
 
-                let appPIDsAfter = currentAppPIDs()
+                let appPIDsAfter = app.pids()
                 let secAfterType = secureInputPIDs()
                 let allAppPIDs = appPIDsBefore.union(appPIDsAfter)
                 let allSecPIDs = secDuringFocus.union(secAfterType)
@@ -220,7 +209,7 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
                 fail("password-no-secure-input", "\(error)")
             }
 
-            windowTracker.sample(stage: "after-password-input", appPIDs: currentAppPIDs())
+            ctx.sample("after-password-input")
 
             // 6. JS dialogs suppressed
             do {
@@ -242,27 +231,14 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
                     throw CDPError.protocolError("unexpected dialogResults eval result")
                 }
 
-                // Wait briefly for stderr lines to flush.
-                let logDeadline = Date().addingTimeInterval(2.0)
-                var stderrText = ""
-                while Date() < logDeadline {
-                    stderrText = readFileText(stderrLogPath)
-                    if stderrText.contains("autoweb: js-dialog type=alert message=a")
-                        && stderrText.contains("autoweb: js-dialog type=confirm message=c")
-                        && stderrText.contains("autoweb: js-dialog type=prompt message=p") {
-                        break
-                    }
-                    usleep(50_000)
-                }
+                let dialogLines = ["alert message=a", "confirm message=c", "prompt message=p"].map { "autoweb: js-dialog type=\($0)" }
+                let logsOK = app.waitForLog(timeout: 2.0) { text in dialogLines.allSatisfy(text.contains) } != nil
 
                 let resultsOK = (res["hasAlert"] as? Bool) == true
                     && (res["alertIsUndefined"] as? Bool) == true
                     && (res["confirmVal"] as? Bool) == false
                     && (res["hasPrompt"] as? Bool) == true
                     && (res["promptIsNull"] as? Bool) == true
-                let logsOK = stderrText.contains("autoweb: js-dialog type=alert message=a")
-                    && stderrText.contains("autoweb: js-dialog type=confirm message=c")
-                    && stderrText.contains("autoweb: js-dialog type=prompt message=p")
                 if resultsOK && logsOK {
                     pass("js-dialogs-suppressed")
                 } else {
@@ -272,25 +248,17 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
                 fail("js-dialogs-suppressed", "\(error)")
             }
 
-            windowTracker.sample(stage: "after-js-dialogs", appPIDs: currentAppPIDs())
+            ctx.sample("after-js-dialogs")
 
             // 7. File chooser suppressed
             do {
                 let fileCenter = try cdp.elementCenter("#file")
                 try cdp.dispatchClick(x: fileCenter.x, y: fileCenter.y, timeout: 4.0)
 
-                let logDeadline = Date().addingTimeInterval(3.0)
-                var foundLog = false
-                while Date() < logDeadline {
-                    if readFileText(stderrLogPath).contains("autoweb: file-dialog") {
-                        foundLog = true
-                        break
-                    }
-                    usleep(50_000)
-                }
-                // Brief settle before sampling windows so a stray native panel would be caught if one opened.
+                let foundLog = app.waitForLog(timeout: 3.0) { $0.contains("autoweb: file-dialog") } != nil
+                // A negative check: a native Open panel, if one wrongly opened, needs a moment to reach the window list.
                 usleep(200_000)
-                windowTracker.sample(stage: "after-file-chooser", appPIDs: currentAppPIDs())
+                ctx.sample("after-file-chooser")
 
                 if foundLog {
                     pass("file-chooser-suppressed")
@@ -298,7 +266,7 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
                     fail("file-chooser-suppressed", "stderr log missing 'autoweb: file-dialog'")
                 }
             } catch {
-                windowTracker.sample(stage: "after-file-chooser-error", appPIDs: currentAppPIDs())
+                ctx.sample("after-file-chooser-error")
                 fail("file-chooser-suppressed", "\(error)")
             }
         } else {
@@ -319,12 +287,9 @@ func runFocusSuite(appPath: String, appID: String, testPagePath: String) {
         fail("file-chooser-suppressed", "skipped because CDP was unreachable")
     }
 
-    // 8. Window never raised (and always 1 layer-0 window, no sheets/dialogs)
-    reportWindowNeverRaised(windowTracker)
-
-    // 9. Graceful quit through SIGTERM -> terminate: -> CefShutdown
+    // 8. Graceful quit through SIGTERM -> terminate: -> CefShutdown
     check("graceful-quit", app.quit())
 
-    // 10. Never frontmost app
-    reportNeverFrontmost(sampler: sampler, appID: appID, asns: [app.asn])
+    // 9. Window never raised (always 1 layer-0 window, no sheets or dialogs), and never the frontmost app
+    ctx.finish()
 }
