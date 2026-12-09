@@ -70,11 +70,98 @@ if invocation.command == "version" {
     finish(sections)
 }
 
+// `install` works without the app: it only links this CLI and writes the skill files.
+if invocation.command == "install cli" || invocation.command == "install skill" {
+    let force = invocation.options["force"] != nil
+    let dest = invocation.options["dest"].map(absolute)
+    func describe(_ outcome: LinkInstall.Outcome, _ path: String) -> String {
+        switch outcome {
+        case .installed: return "installed \(path)"
+        case .alreadyInstalled: return "\(path) was already up to date"
+        case .replaced: return "replaced \(path)"
+        }
+    }
+    do {
+        if invocation.command == "install cli" {
+            let helper = appBundle().map(LinkInstall.helper(inBundle:)).flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
+                ?? Bundle.main.executableURL?.resolvingSymlinksInPath().path
+            guard let helper else { fail("cannot find the autoweb CLI to link") }
+            let path = dest ?? LinkInstall.systemCLIPath
+            let outcome = try LinkInstall.installCLI(helper: helper, at: path, force: force)
+            finish([.result(describe(outcome, path)), Section("CLI", "- Target: \(helper)", format: .fields, context: true)])
+        }
+        let agent = invocation.args.first ?? "all"
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let defaults = LinkInstall.skillPaths(home: home)
+        let paths: [String]
+        if let dest {
+            guard agent != "all" || invocation.args.isEmpty else { fail("--dest names one file; name one agent: claude or codex") }
+            paths = [dest]
+        } else {
+            paths = agent == "claude" ? [defaults[0]] : agent == "codex" ? [defaults[1]] : defaults
+        }
+        var lines: [String] = []
+        for path in paths {
+            lines.append("- " + describe(try LinkInstall.installSkill(at: path, force: force), path))
+        }
+        finish([Section("Skill", lines.joined(separator: "\n"), format: .lines)])
+    } catch { fail("\(error)") }
+}
+
 // A test build must never drive the person's browser through the default root.
 if Autoweb.isDefaultRoot, let app = appBundle(), let id = appBundleIdentifier(app), Autoweb.isTestBuild(id) {
     fail("\(app) is a test build; set AUTOWEB_ROOT to a folder of its own")
 }
 if let problem = Autoweb.validateRoot(Autoweb.root, isDefault: Autoweb.isDefaultRoot) { fail(problem) }
+
+// `update` asks GitHub directly; it never launches or talks to the app.
+if invocation.command == "update check" || invocation.command == "update install" {
+    func fetch(_ url: URL, timeout: TimeInterval) throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("autoweb-cli", forHTTPHeaderField: "User-Agent")
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var result: Result<Data, Error> = .failure(Failure("no answer from \(url.host ?? "GitHub")"))
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            if let error {
+                result = .failure(Failure("could not reach \(url.host ?? "GitHub"): \(error.localizedDescription)"))
+            } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                result = .failure(Failure("\(url.host ?? "GitHub") answered HTTP \(http.statusCode) for \(url.path)"))
+            } else if let final = response?.url, final != url, (try? UpdatePolicy.validateAssetURL(final)) == nil {
+                result = .failure(Failure("refusing a redirect to \(final.host ?? "an unknown host")"))
+            } else {
+                result = .success(data ?? Data())
+            }
+            done.signal()
+        }.resume()
+        done.wait()
+        return try result.get()
+    }
+    do {
+        let release = try UpdatePolicy.parseRelease(try fetch(UpdatePolicy.latestReleaseURL, timeout: 20))
+        let newer = UpdatePolicy.isNewer(release.tag, than: Autoweb.version)
+        var fields = ["- Current: \(Autoweb.version)", "- Latest: \(release.version)", "- Disk image: \(release.dmgURL.absoluteString)"]
+        guard invocation.command == "update install", newer else {
+            let answer = newer ? "autoweb \(release.version) is available; run autoweb update install" : "autoweb \(Autoweb.version) is up to date"
+            finish([.result(answer), Section("Update", fields.joined(separator: "\n"), format: .fields, context: true)])
+        }
+        let expected = try release.checksum ?? {
+            guard let url = release.sha256URL, let digest = UpdatePolicy.parseChecksumFile(String(decoding: try fetch(url, timeout: 20), as: UTF8.self)) else {
+                throw Failure("the release's .sha256 file holds no SHA-256 digest; not downloaded")
+            }
+            return digest
+        }()
+        let image = try fetch(release.dmgURL, timeout: 600)
+        try UpdatePolicy.verifyChecksum(expectedHex: expected, actualHex: UpdatePolicy.sha256Hex(of: image))
+        let folder = Autoweb.root.appendingPathComponent("updates")
+        try PrivateFile.createDirectory(folder)
+        let path = folder.appendingPathComponent("Autoweb-\(release.version).dmg").path
+        try PrivateFile.write(image, toPath: path)
+        fields.append("- SHA-256: \(expected) (verified)")
+        fields.append("- Next: open the disk image and drag Autoweb.app to /Applications, then quit and reopen Autoweb")
+        finish([.result(path), Section("Update", fields.joined(separator: "\n"), format: .fields, context: true)])
+    } catch { fail("\(error)") }
+}
 
 // Secrets are read here so the app never needs the caller's environment (a password manager's agent or session).
 var secrets: Set<String> = []
@@ -149,6 +236,24 @@ case "upload":
     invocation.args = [invocation.args[0]] + files
 case "ext load":
     invocation.args = [absolute(invocation.args[0])]
+case "video start":
+    if let path = writeAnswerTo ?? invocation.args.first.map(absolute) { invocation.options["out"] = path }
+    invocation.args = []
+    writeAnswerTo = nil
+case "media set" where invocation.args[0] != "pattern":
+    // The CLI reads the file, so the app never needs access to the caller's folders. Pages get it as a data URI.
+    let file = absolute(invocation.args[0])
+    let types = ["mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm", "mov": "video/quicktime", "ogv": "video/ogg",
+                 "mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav", "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/ogg"]
+    guard let type = types[(file as NSString).pathExtension.lowercased()] else {
+        fail("media set takes pattern or a video or audio file (\(types.keys.sorted().joined(separator: ", "))), not \(file)")
+    }
+    guard let data = FileManager.default.contents(atPath: file) else { fail("cannot read \(file)") }
+    guard data.count <= 25 << 20 else { fail("\(file) is \(data.count >> 20) MB; media set takes files up to 25 MB") }
+    invocation.args = [file]
+    invocation.options["data"] = "data:\(type);base64,\(data.base64EncodedString())"
+    if invocation.options["kind"] == nil { invocation.options["kind"] = type.hasPrefix("audio/") ? "audio" : "both" }
+    if invocation.options["kind"] == "pattern" { fail("--kind pattern is for media set pattern; a file gives video, audio or both") }
 default:
     break
 }

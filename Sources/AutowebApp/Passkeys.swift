@@ -47,7 +47,7 @@ final class PasskeyManager {
     func syncFromTab(_ tab: Tab, profileName: String) async {
         guard profileName != StoredPasskey.ephemeralProfile, !profileName.isEmpty else { return }
         guard let authenticatorID = authenticators[tab.id] else { return }
-        guard let reply = try? await tab.cdp.send("WebAuthn.getCredentials", ["authenticatorId": authenticatorID]),
+        guard let reply = try? await tab.cdp.send("WebAuthn.getCredentials", ["authenticatorId": authenticatorID], timeout: .seconds(3)),
               let rawCredentials = reply["credentials"] as? [JSONObject] else {
             return
         }
@@ -68,6 +68,16 @@ final class PasskeyManager {
                 if incoming == current { continue }
             }
             try? store.upsert(incoming)
+        }
+    }
+
+    /// Takes a deleted passkey out of the virtual authenticators of `tabs`, so the next sync cannot bring it back.
+    func removeFromAuthenticators(_ passkey: StoredPasskey, tabs: [Tab]) async {
+        let credentialID = StoredPasskey.base64FromBase64url(passkey.id)
+        for tab in tabs {
+            guard let authenticatorID = authenticators[tab.id] else { continue }
+            _ = try? await tab.cdp.send("WebAuthn.removeCredential",
+                                        ["authenticatorId": authenticatorID, "credentialId": credentialID], timeout: .seconds(3))
         }
     }
 

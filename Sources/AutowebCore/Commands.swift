@@ -107,6 +107,10 @@ public enum CommandRegistry {
         OptionSpec("device", value: "preset", "emulate a device preset: iphone or off"),
         OptionSpec("hide", "close the Dashboard"),
         OptionSpec("global", "act on the global settings instead of the workspace's or profile's"),
+        OptionSpec("accuracy", value: "meters", "how far the reported position may be off (default 10)"),
+        OptionSpec("kind", value: "kind", "which fake tracks to give: pattern, video, audio or both"),
+        OptionSpec("rp", value: "rp-id", "only passkeys for this site, such as example.com"),
+        OptionSpec("dest", value: "path", "install to this path instead of the usual place"),
     ]
 
     static let secretOptions = ["secret-cmd", "secret-file"]
@@ -218,6 +222,26 @@ public enum CommandRegistry {
         CommandSpec("clipboard get", "the workspace's own clipboard; the Mac's clipboard is never read"),
         CommandSpec("clipboard set", "<text>", "put text on the workspace's own clipboard; the Mac's clipboard is never changed",
                     args: 1...1),
+        CommandSpec("adblock status", "whether ad blocking is on for the workspace, the rule counts, and what the tab blocked"),
+        CommandSpec("adblock update", "download EasyList and EasyPrivacy; the built-in list stays when offline"),
+        CommandSpec("geo set", "<lat> <lon>", "report this position to the workspace's pages", args: 2...2, options: ["accuracy"]),
+        CommandSpec("geo clear", "stop faking the position"),
+        CommandSpec("geo get", "the position the workspace's pages see"),
+        CommandSpec("media set", "<pattern | file>", "give pages a fake camera and microphone: a test pattern or a video or audio file",
+                    args: 1...1, options: ["kind"]),
+        CommandSpec("media clear", "remove the fake camera and microphone"),
+        CommandSpec("media get", "the fake camera and microphone the workspace's pages see"),
+        CommandSpec("video start", "[file]", "record the current tab to an MP4 (-o or file names it)", args: 0...1),
+        CommandSpec("video stop", "finish the recording and print its path, length and size"),
+        CommandSpec("video status", "whether the workspace records, and to which file"),
+        CommandSpec("passkey list", "stored passkeys (the workspace's profile, -p's, or all); never the private keys",
+                    options: ["rp"]),
+        CommandSpec("passkey delete", "<id>", "delete a passkey by ID or a prefix of 8 or more characters", args: 1...1),
+        CommandSpec("install cli", "link the autoweb command into /usr/local/bin (or --dest)", options: ["force", "dest"]),
+        CommandSpec("install skill", "[agent]", "write the agent skill for claude, codex or all (default all)", args: 0...1,
+                    options: ["force", "dest"]),
+        CommandSpec("update check", "ask GitHub whether a newer release exists"),
+        CommandSpec("update install", "download the newer release's disk image and check its SHA-256"),
     ]
 
     static let aliases = ["js": "eval"]
@@ -238,6 +262,13 @@ public enum CommandRegistry {
         "viewport": "the tab's viewport",
         "config": "settings: workspace > profile > global > default",
         "clipboard": "the workspace's own clipboard, apart from the Mac's",
+        "adblock": "per-workspace ad and tracker blocking (config set adblock on)",
+        "geo": "a fake geolocation for the workspace",
+        "media": "a fake camera and microphone for the workspace",
+        "video": "demo video recording of a tab",
+        "passkey": "passkeys of named profiles",
+        "install": "the CLI on PATH and the agent skill files",
+        "update": "new releases from GitHub",
     ]
 
     static let byName = Dictionary(uniqueKeysWithValues: commands.map { ($0.name, $0) })
@@ -546,6 +577,14 @@ public enum CLIParser {
             } else if hasSecret {
                 throw Failure("--secret-cmd/--secret-file on \(spec.name) requires --basic-auth <user>")
             }
+        }
+
+        if spec.name == "media set", let kind = invocation.options["kind"],
+           MediaKind(rawValue: kind) == nil {
+            throw Failure("--kind must be pattern, video, audio or both, not '\(kind)'")
+        }
+        if spec.name == "install skill", let agent = invocation.args.first, !["claude", "codex", "all"].contains(agent) {
+            throw Failure("install skill takes claude, codex or all, not '\(agent)'")
         }
 
         if spec.name == "config set" || spec.name == "config unset" {

@@ -101,6 +101,12 @@ final class Workspace {
     @ObservationIgnored var pendingStorage: [String: [StorageState.Item]] = [:]
     /// The workspace's own clipboard: agent copies and pastes use it, never the Mac's (`autoweb clipboard`).
     @ObservationIgnored var clipboard = WorkspaceClipboard()
+    /// The position every tab of the workspace reports (`geo set`); nil reports the real one, which nothing grants.
+    @ObservationIgnored var geoLocation: GeoLocation?
+    /// The fake camera and microphone every tab of the workspace gets (`media set`); nil gives none.
+    @ObservationIgnored var fakeMedia: FakeMediaConfig?
+    /// What `media set` was given: `pattern` or the file's path.
+    @ObservationIgnored var fakeMediaSource: String?
 
     init(name: String, profileName: String?, profile: AWProfile) {
         self.name = name
@@ -240,6 +246,14 @@ final class Tab {
     @ObservationIgnored var nextNetworkID = 1
     @ObservationIgnored var emulation = ViewportEmulation()
     @ObservationIgnored var pendingStorageScriptID: String?
+    /// `Page.addScriptToEvaluateOnNewDocument` ids of the fake device shims ("geo", "media"), while installed.
+    @ObservationIgnored var deviceScriptIDs: [String: String] = [:]
+    /// Requests the workspace's ad blocking failed in this tab.
+    @ObservationIgnored var blockedAdCount = 0
+    /// The demo video recording of this tab (`video start`), until `video stop`.
+    @ObservationIgnored var recorder: VideoRecorder?
+    /// The file `recorder` writes, for `video status`.
+    @ObservationIgnored var recordingPath: String?
     /// Set once loading starts, so a waiter is answered by the end of a load and not by an earlier idle state.
     @ObservationIgnored private var sawLoadingStart = false
     @ObservationIgnored private var loadFailure: LoadOutcome?
@@ -323,8 +337,17 @@ final class Tab {
         heldButtons = 0
         heldModifiers = 0
         pendingStorageScriptID = nil
+        deviceScriptIDs = [:]
+        stopRecording()
         emulation = ViewportEmulation()
         beginLoadWait()
+    }
+
+    /// Ends a recording without a file: the tab closed or unloaded under it.
+    func stopRecording() {
+        recorder?.cancel()
+        recorder = nil
+        recordingPath = nil
     }
 
     /// Shows the ask bar over this tab. Only the model changes: the window stays where it is and nothing takes focus.
@@ -452,6 +475,7 @@ final class Tab {
         dialog?.resolve(accept: dialog?.type == .beforeUnload, text: nil)
         dialog = nil
         cdp.blockedByDialog = false
+        stopRecording()
         cdp.reset("tab \(id) closed")
         // Every command waiting on this tab returns now instead of at its timeout.
         attached.fire(false)
@@ -520,6 +544,7 @@ final class Tab {
 
     fileprivate func devToolsDetached() {
         pendingStorageScriptID = nil
+        deviceScriptIDs = [:]
         cdp.reset()
     }
 }

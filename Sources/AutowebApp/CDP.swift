@@ -37,6 +37,15 @@ final class CDP {
     /// Active network mocks installed via `net mock`.
     private(set) var mocks: [NetworkMock] = []
     private var fetchEnabled = false
+    /// The workspace's ad and tracker filters while `adblock` is on for it; nil lets every request through.
+    private(set) var adFilter: FilterList?
+    /// Called with each request the filters failed.
+    var onAdBlocked: ((String) -> Void)?
+    /// Runtime, Network and the clipboard hook are on; `onStarted` may be running.
+    private var coreReady = false
+    /// Runs once per DevTools session, after the core domains are on and before `start()` returns: the workspace's
+    /// passkeys, fake devices and ad blocking go in before the page's first navigation.
+    var onStarted: (() async -> Void)?
     /// Calls to the page's own session that wait for an answer, so a JavaScript dialog can end them.
     private var inflight: [ObjectIdentifier: Once] = [:]
     /// A JavaScript dialog holds the page: the renderer answers nothing until it closes, so calls fail at once.
@@ -65,6 +74,8 @@ final class CDP {
             async let target = self.send("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": false, "flatten": false])
             _ = try await (runtime, network, target)
             try await self.installClipboardHook()
+            self.coreReady = true
+            await self.onStarted?()
         }
         started = task
         do {
@@ -89,6 +100,7 @@ final class CDP {
     /// The agent went away (the browser closed or crashed): every waiting call fails, and the next start begins again.
     func reset(_ reason: String = "the page's DevTools session ended") {
         started = nil
+        coreReady = false
         contexts = [:]
         pageSession = nil
         inputReady = false
@@ -96,6 +108,7 @@ final class CDP {
         authorizations = [:]
         mocks = []
         fetchEnabled = false
+        adFilter = nil
         for session in Array(children.keys) { dropChild(session, reason: reason) }
     }
 
@@ -208,7 +221,8 @@ final class CDP {
     /// CEF hands that reply over before the bridge waits for it, so it never arrives. In a session of the page's own,
     /// the reply comes back as an event instead, which nothing can miss.
     func sendThroughPageSession(_ method: String, _ params: JSONObject = [:]) async throws -> JSONObject {
-        try await start()
+        // From inside `onStarted` the session is already up; waiting on start() there would wait on itself.
+        if !coreReady { try await start() }
         if pageSession.map({ children[$0] == nil }) ?? true {
             pageSession = nil
             let target = try await mainFrameID()
@@ -258,9 +272,17 @@ final class CDP {
         return removed
     }
 
-    /// Coordinates `Fetch.enable`/`Fetch.disable` across both `--basic-auth` and `net mock` rules on `pageSession`.
+    /// Turns the workspace's ad blocking on (a filter list) or off (nil) for this tab.
+    func setAdFilter(_ filter: FilterList?) async throws {
+        let wasOn = adFilter != nil
+        adFilter = filter
+        guard wasOn != (filter != nil) || (filter != nil && !fetchEnabled) else { return }
+        try await syncFetch()
+    }
+
+    /// Coordinates `Fetch.enable`/`Fetch.disable` across `--basic-auth`, `net mock` and ad blocking on `pageSession`.
     private func syncFetch() async throws {
-        if authorizations.isEmpty && mocks.isEmpty {
+        if authorizations.isEmpty && mocks.isEmpty && adFilter == nil {
             if fetchEnabled {
                 fetchEnabled = false
                 _ = try? await sendThroughPageSession("Fetch.disable")
@@ -268,7 +290,7 @@ final class CDP {
             return
         }
         var patterns: [JSONObject] = []
-        if !mocks.isEmpty {
+        if !mocks.isEmpty || adFilter != nil {
             patterns.append(["urlPattern": "*", "requestStage": "Request"])
         } else {
             for origin in authorizations.keys.sorted() {
@@ -402,6 +424,15 @@ final class CDP {
             return
         }
 
+        if let adFilter, let type = filterType(params["resourceType"] as? String, frameID: params["frameId"] as? String),
+           adFilter.shouldBlock(url: url, pageURL: type == .document ? nil : pageURL(), resourceType: type) {
+            onAdBlocked?(url)
+            Task { @MainActor in
+                _ = try? await self.send("Fetch.failRequest", ["requestId": id, "errorReason": "BlockedByClient"], session: session, timeout: .seconds(10))
+            }
+            return
+        }
+
         var reply: JSONObject = ["requestId": id]
         var headers = (request["headers"] as? JSONObject ?? [:]).compactMapValues { $0 as? String }
         if let value = authorization(for: url),
@@ -411,6 +442,27 @@ final class CDP {
         }
         // A held request waits until it is continued, so even a failed lookup lets it go.
         Task { @MainActor in _ = try? await self.send("Fetch.continueRequest", reply, session: session, timeout: .seconds(10)) }
+    }
+
+    /// The top frame's address, which `$third-party` and `$domain=` filters compare against.
+    var pageURL: () -> String? = { nil }
+
+    /// A Fetch resource type as the filter list names it. The page's own frame loads as `document`; any other frame
+    /// as `subdocument`.
+    private func filterType(_ type: String?, frameID: String?) -> FilterResourceType? {
+        switch type {
+        case "Document": return frameID == nil || frameID == pageTarget ? .document : .subdocument
+        case "Stylesheet": return .stylesheet
+        case "Script": return .script
+        case "Image": return .image
+        case "Font": return .font
+        case "XHR", "Fetch", "EventSource": return .xmlhttprequest
+        case "Media": return .media
+        case "WebSocket": return .websocket
+        case "Ping", "CSPViolationReport": return .ping
+        case nil: return nil
+        default: return .other
+        }
     }
 
     private func fulfillModifiedResponse(requestID: String, request: JSONObject, mock: NetworkMock, auth: String?, session: String) async {

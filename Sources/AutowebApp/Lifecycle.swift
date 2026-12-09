@@ -298,7 +298,14 @@ extension Browser {
 // MARK: - config
 
 extension Browser {
-    func config(_ request: Request) throws -> Response {
+    func config(_ request: Request) async throws -> Response {
+        let response = try configNow(request)
+        // `adblock` takes effect on the tabs before the reply, so the next command's page is already filtered.
+        if request.command != "config get", request.command != "config list" { await syncAdBlock() }
+        return response
+    }
+
+    private func configNow(_ request: Request) throws -> Response {
         if request.command == "config list" {
             let (workspace, profile) = try configTarget(request)
             let lines = ConfigResolver.resolveAll(

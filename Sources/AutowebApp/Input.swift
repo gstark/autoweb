@@ -323,6 +323,7 @@ extension Browser {
         let bit = Self.buttonBits[button] ?? 1
         if down { tab.heldButtons |= bit } else { tab.heldButtons &= ~bit }
         tab.workspace?.lastAgentInputAt = Date()
+        tab.recorder?.recordCursor(x: point.x, y: point.y, kind: down ? .down : .up)
         _ = try await tab.cdp.send("Input.dispatchMouseEvent", [
             "type": down ? "mousePressed" : "mouseReleased", "x": point.x, "y": point.y, "button": button,
             "buttons": tab.heldButtons, "clickCount": clickCount, "modifiers": tab.heldModifiers,
@@ -342,6 +343,7 @@ extension Browser {
                 "type": "mouseMoved", "x": step.x, "y": step.y, "button": held, "buttons": tab.heldButtons, "modifiers": tab.heldModifiers,
             ])
             tab.pointer = step
+            tab.recorder?.recordCursor(x: step.x, y: step.y, kind: .move)
             if pause > 0 { try await Task.sleep(for: .seconds(pause)) }
         }
         tab.workspace?.lastAgentInputAt = Date()
@@ -402,6 +404,7 @@ extension Browser {
                 "type": "mouseMoved", "x": step.x, "y": step.y, "button": "left", "buttons": tab.heldButtons, "modifiers": tab.heldModifiers,
             ])
             tab.pointer = step
+            tab.recorder?.recordCursor(x: step.x, y: step.y, kind: .move)
             if pause > 0 { try await Task.sleep(for: .seconds(pause)) }
         }
         if let data = tab.cdp.interceptedDrag {

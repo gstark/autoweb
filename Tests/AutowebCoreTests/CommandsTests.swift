@@ -439,3 +439,106 @@ private func error(_ argv: String...) -> String? {
     #expect(line.contains("clipboard set"))
     #expect(!line.contains("hunter2-clip"))
 }
+
+@Test func adblockCommandsParse() throws {
+    #expect(try run("-w", "ws1", "adblock", "status").command == "adblock status")
+    #expect(try run("adblock", "update").command == "adblock update")
+    #expect(error("adblock") == "adblock needs a command: status, update; run autoweb help adblock")
+    #expect(error("adblock", "status", "extra") == "usage: autoweb adblock status")
+    #expect(error("adblock", "on") == "unknown adblock command 'on'; adblock takes status, update")
+}
+
+@Test func geoCommandsParse() throws {
+    let set = try run("geo", "set", "37.7749", "-122.4194", "--accuracy", "25")
+    #expect(set.command == "geo set")
+    #expect(set.args == ["37.7749", "-122.4194"])
+    #expect(set.options == ["accuracy": "25"])
+    #expect(try run("geo", "clear").command == "geo clear")
+    #expect(try run("geo", "get").command == "geo get")
+    #expect(error("geo", "set", "37.7") == "usage: autoweb geo set <lat> <lon>")
+    #expect(error("geo", "clear", "--accuracy", "5") == "geo clear does not take --accuracy; run autoweb help geo clear")
+}
+
+@Test func geoCoordinatesStayOutOfTheLog() throws {
+    let request = Request(workspace: "w", command: "geo set", args: ["51.50135", "-0.14189"], options: ["accuracy": "5"])
+    let line = CommandLog.line(request, ok: true, error: nil, at: Date(timeIntervalSince1970: 0), seconds: 0)
+    #expect(line.contains("geo set"))
+    #expect(!line.contains("51.50135"))
+    #expect(!line.contains("-0.14189"))
+}
+
+@Test func mediaCommandsParse() throws {
+    let pattern = try run("media", "set", "pattern")
+    #expect(pattern.command == "media set")
+    #expect(pattern.args == ["pattern"])
+    #expect(try run("media", "set", "clip.mp4", "--kind", "video").options == ["kind": "video"])
+    #expect(try run("media", "clear").command == "media clear")
+    #expect(try run("media", "get").command == "media get")
+    #expect(error("media", "set") == "usage: autoweb media set <pattern | file>")
+    #expect(error("media", "set", "clip.mp4", "--kind", "screen") == "--kind must be pattern, video, audio or both, not 'screen'")
+}
+
+@Test func mediaDataStaysOutOfTheLog() throws {
+    let request = Request(workspace: "w", command: "media set", args: ["/tmp/clip.mp4"],
+                          options: ["kind": "both", "data": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"])
+    let line = CommandLog.line(request, ok: true, error: nil, at: Date(timeIntervalSince1970: 0), seconds: 0)
+    #expect(line.contains("/tmp/clip.mp4"))
+    #expect(line.contains("\"kind\":\"both\""))
+    #expect(!line.contains("AAAAIGZ0eXBpc29t"))
+}
+
+@Test func videoCommandsParse() throws {
+    let start = try run("video", "start", "demo.mp4")
+    #expect(start.command == "video start")
+    #expect(start.args == ["demo.mp4"])
+    let out = try run("-w", "rec", "video", "start", "-o", "/tmp/x/demo.mp4")
+    #expect(out.args.isEmpty)
+    #expect(out.out == "/tmp/x/demo.mp4")
+    #expect(try run("video", "stop").command == "video stop")
+    #expect(try run("video", "status").command == "video status")
+    #expect(error("video", "start", "a.mp4", "b.mp4") == "usage: autoweb video start [file]")
+    #expect(error("video", "record") == "unknown video command 'record'; video takes start, stop, status")
+}
+
+@Test func passkeyCommandsParse() throws {
+    let list = try run("-p", "work", "passkey", "list", "--rp", "example.com")
+    #expect(list.command == "passkey list")
+    #expect(list.profile == "work")
+    #expect(list.options == ["rp": "example.com"])
+    let delete = try run("passkey", "delete", "AbCdEfGh12")
+    #expect(delete.command == "passkey delete")
+    #expect(delete.args == ["AbCdEfGh12"])
+    #expect(error("passkey", "delete") == "usage: autoweb passkey delete <id>")
+    #expect(error("passkey", "delete", "x", "--rp", "a.com") == "passkey delete does not take --rp; run autoweb help passkey delete")
+}
+
+@Test func installCommandsParse() throws {
+    let cli = try run("install", "cli", "--dest", "/tmp/bin/autoweb", "--force")
+    #expect(cli.command == "install cli")
+    #expect(cli.options == ["dest": "/tmp/bin/autoweb", "force": ""])
+    #expect(try run("install", "skill").args.isEmpty)
+    for agent in ["claude", "codex", "all"] {
+        #expect(try run("install", "skill", agent).args == [agent])
+    }
+    #expect(error("install", "skill", "cursor") == "install skill takes claude, codex or all, not 'cursor'")
+    #expect(error("install", "cli", "extra") == "usage: autoweb install cli")
+    #expect(error("install") == "install needs a command: cli, skill; run autoweb help install")
+}
+
+@Test func updateCommandsParse() throws {
+    #expect(try run("update", "check").command == "update check")
+    #expect(try run("update", "install").command == "update install")
+    #expect(error("update") == "update needs a command: check, install; run autoweb help update")
+    #expect(error("update", "check", "--force") == "update check does not take --force; run autoweb help update check")
+}
+
+@Test func phase3GroupsAreInHelp() throws {
+    let overview = CommandRegistry.overview()
+    for group in ["adblock status|update", "geo set|clear|get", "media set|clear|get", "video start|stop|status",
+                  "passkey list|delete", "install cli|skill", "update check|install"] {
+        #expect(overview.contains("  \(group)"), "missing \(group)")
+    }
+    #expect(try CommandRegistry.help(["geo", "set"]).contains("--accuracy <meters>"))
+    #expect(try CommandRegistry.help(["install", "skill"]).contains("--dest <path>"))
+    #expect(try CommandRegistry.help(["passkey", "list"]).contains("--rp <rp-id>"))
+}

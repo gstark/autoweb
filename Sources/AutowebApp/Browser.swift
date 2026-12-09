@@ -17,6 +17,10 @@ final class Browser {
     let usageSampler: UsageSampler
     /// The Dashboard's tab pictures.
     let thumbnails: ThumbnailStore
+    /// The ad and tracker filters of workspaces with `adblock` on.
+    let adBlocker = AdBlocker(folder: Autoweb.root.appendingPathComponent("adblock"))
+    /// Each tab's WebAuthn virtual authenticator, and named profiles' passkeys in `<root>/passkeys.json`.
+    let passkeys = PasskeyManager(file: Autoweb.root.appendingPathComponent(PasskeyStore.fileName))
     /// The local DevTools endpoint; nil when it could not start.
     var cdpProxy: CDPProxy?
     var nextTabID = 1
@@ -105,6 +109,11 @@ final class Browser {
             let redactor = SecretRedactor(known)
             response.sections = redactor.hide(in: response.sections)
             response.error = response.error.map { redactor.hide(in: $0) }
+        }
+        // A command may have made or used a passkey (eval, click); it goes to passkeys.json now, not only at quit.
+        if !Self.immediate.contains(request.command), let workspace = model.workspace(named: request.workspace),
+           workspace.profileName != nil, !request.command.hasPrefix("passkey ") {
+            await syncPasskeys([workspace])
         }
         noteCommand(request)
         log(request, response, started: started)
@@ -319,15 +328,28 @@ final class Browser {
         case "dashboard":
             return try await dashboard(request)
         case "config get", "config set", "config unset", "config list":
-            return try config(request)
+            return try await config(request)
         case "clipboard get", "clipboard set":
             return try clipboard(request)
+        case "adblock status", "adblock update":
+            return try await adblock(request)
+        case "geo set", "geo clear", "geo get":
+            return try await geo(request)
+        case "media set", "media clear", "media get":
+            return try await media(request)
+        case "video start", "video stop", "video status":
+            return try await video(request)
+        case "passkey list", "passkey delete":
+            return try await passkey(request)
+        case "install cli", "install skill", "update check", "update install":
+            return .failure("the autoweb CLI runs \(request.command) itself; update the CLI if this app received it")
         case "quit":
             for name in waiting.keys {
                 cancelQueued(name, because: "Autoweb is quitting")
             }
             // Saved now, while every tab is still open: terminate closes them all.
             await captureSessionStorage()
+            await syncPasskeys()
             prepareForQuit()
             // The reply goes out first: terminate closes every browser and the process exits soon after. The short
             // delay lets the socket thread write the answer before CEF starts tearing down.
@@ -518,6 +540,12 @@ final class Browser {
         tab.onChange = { [weak self] in self?.scheduleSave() }
         tab.onClipboardCall = { [weak self] tab, params in self?.clipboardCall(from: tab, params) }
         tab.onClose = { [weak self] tab in self?.forget(tab) }
+        tab.cdp.pageURL = { [weak tab] in tab?.url }
+        tab.cdp.onAdBlocked = { [weak tab] _ in tab?.blockedAdCount += 1 }
+        tab.cdp.onStarted = { [weak self, weak tab, weak workspace] in
+            guard let self, let tab, let workspace else { return }
+            await self.tabStarted(tab, in: workspace)
+        }
         tab.onPopup = { [weak self] opener, url, userGesture in self?.popup(from: opener, url: url, userGesture: userGesture) }
         tab.proxyCredentials = { [weak self, weak workspace] in
             guard let name = workspace?.profileName, let proxy = self?.profiles.config.proxy(for: name),
@@ -532,6 +560,17 @@ final class Browser {
         return tab
     }
 
+    /// A tab's DevTools session started (a new tab, a loaded one, a reattach): the workspace's passkey authenticator,
+    /// fake devices and ad blocking go in before its first page loads. An ephemeral workspace gets an authenticator
+    /// too, so a site's passkey request never reaches macOS's own passkey sheet; only named profiles keep theirs.
+    private func tabStarted(_ tab: Tab, in workspace: Workspace) async {
+        try? await passkeys.attach(tab: tab, profileName: workspace.profileName ?? StoredPasskey.ephemeralProfile)
+        await applyFakeDevices(workspace, to: tab)
+        if effectiveConfig(for: workspace).adblock {
+            try? await tab.cdp.setAdFilter(adBlocker.filter)
+        }
+    }
+
     /// Closes the browser and waits for CEF, then drops the tab even if CEF never answered.
     func closeTab(_ tab: Tab) async {
         await tab.close(timeout: Self.closeTimeout)
@@ -543,6 +582,7 @@ final class Browser {
     private func forget(_ tab: Tab) {
         // At quit the tabs close one by one; their saved pictures stay for the next launch.
         thumbnails.forget(tabID: tab.id, deleteFile: !quitting)
+        passkeys.detach(tabID: tab.id)
         guard let workspace = tab.workspace, let index = workspace.tabs.firstIndex(where: { $0 === tab }) else { return }
         workspace.tabs.remove(at: index)
         if workspace.currentTabID == tab.id {
@@ -640,6 +680,7 @@ final class Browser {
 
     private func pageSection(_ tab: Tab, note: String? = nil) -> Section {
         var lines = ["- URL: \(tab.url)", "- Title: \(tab.title)", "- Tab: \(tab.id)"]
+        if tab.blockedAdCount > 0 { lines.append("- Ads blocked: \(tab.blockedAdCount)") }
         if tab.unreadConsoleErrors > 0 {
             let n = tab.unreadConsoleErrors
             lines.append("- Console: \(n) unread error\(n == 1 ? "" : "s")")
