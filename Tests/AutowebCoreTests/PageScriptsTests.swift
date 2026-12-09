@@ -208,9 +208,9 @@ private func selector(_ raw: String) throws -> TargetSelector {
     let bodies = [
         PageScripts.inspectBody, PageScripts.revealBody, PageScripts.hitBody, PageScripts.focusBody, PageScripts.setValueBody,
         PageScripts.selectBody, PageScripts.markSecretBody, PageScripts.highlightBody, PageScripts.watchDropBody,
-        PageScripts.html5DragBody,
+        PageScripts.html5DragBody, PageScripts.collectAnnotationsBody, PageScripts.annotateBody,
     ]
-    let lite = [PageScripts.droppedBody, PageScripts.hasTextBody, PageScripts.loadStateBody, PageScripts.documentBytesBody]
+    let lite = [PageScripts.droppedBody, PageScripts.hasTextBody, PageScripts.loadStateBody, PageScripts.documentBytesBody, PageScripts.removeAnnotationsBody]
     let sources = bodies.map { PageScripts.callWithCore($0, ["target": "e1"]) } + lite.map { PageScripts.callLite($0) }
         + [PageScripts.element(TargetSelector(kind: .ref("e1"))), PageScripts.framePath()]
     for source in sources {
@@ -317,4 +317,244 @@ private func selector(_ raw: String) throws -> TargetSelector {
     let bytes = try #require(try run(PageScripts.documentBytesBody) as? [String: Any])
     #expect(bytes["type"] as? String == "application/pdf")
     #expect(bytes["data"] as? String == "UERG")
+}
+
+// MARK: - Annotation overlay scripts
+
+@Test func annotateOverlayRendersClampedBadgesForVisibleInteractiveRefsAndCleansUp() throws {
+    let context = try makeDOMContext("""
+    [
+      makeEl('h1', { id: 'title' }, [makeText('Heading')], { _rect: { left: 10, top: 10, right: 200, bottom: 40, width: 190, height: 30 } }),
+      makeEl('button', { id: 'ok-btn' }, [makeText('Save')], { _rect: { left: 20, top: 50, right: 140, bottom: 82, width: 120, height: 32 } }),
+      makeEl('a', { id: 'edge-link', href: '/home' }, [makeText('Home')], { _rect: { left: -10, top: -8, right: 80, bottom: 20, width: 90, height: 28 } }),
+      makeEl('input', { id: 'corner-input', type: 'text' }, [], { type: 'text', value: '', _rect: { left: 795, top: 595, right: 810, bottom: 610, width: 15, height: 15 } }),
+      makeEl('button', { id: 'below-fold' }, [makeText('Load More')], { _rect: { left: 20, top: 1200, right: 120, bottom: 1230, width: 100, height: 30 } }),
+      makeEl('button', { id: 'hidden-btn' }, [makeText('Hidden')], { _hidden: true }),
+      makeEl('button', { id: 'zero-btn' }, [makeText('Zero')], { _rect: { left: 50, top: 50, right: 50, bottom: 50, width: 0, height: 0 } }),
+      makeEl('button', { id: 'transparent-btn' }, [makeText('Invisible')], { _opacity: '0', _rect: { left: 60, top: 60, right: 160, bottom: 90, width: 100, height: 30 } }),
+    ]
+    """)
+
+    // Add minimal DOM creation/mutation stubs needed by the overlay scripts.
+    try JSTestHarness.run(context, """
+    window.innerWidth = 800;
+    window.innerHeight = 600;
+    window.scrollX = 0;
+    window.scrollY = 0;
+    body.scrollWidth = 800;
+    body.scrollHeight = 1400;
+    const wireMutation = (node) => {
+      node.style = node.style || { cssText: '' };
+      node.setAttribute = (k, v) => {
+        node.attrs[k] = String(v);
+        if (k === 'id') node.id = String(v);
+      };
+      node.appendChild = (child) => {
+        child.parentElement = node;
+        child.ownerDocument = document;
+        node.childNodes.push(child);
+        if (child.nodeType === 1) node.children.push(child);
+        return child;
+      };
+      node.remove = () => {
+        if (!node.parentElement) return;
+        node.parentElement.childNodes = node.parentElement.childNodes.filter(c => c !== node);
+        node.parentElement.children = node.parentElement.children.filter(c => c !== node);
+        node.parentElement = null;
+      };
+      return node;
+    };
+    wireMutation(body);
+    document.createElement = (tag) => {
+      const el = makeEl(tag, {}, [], {
+        id: '',
+        _rect: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+      });
+      Object.defineProperty(el, 'id', {
+        get() { return this.attrs.id || ''; },
+        set(v) { this.attrs.id = String(v); },
+      });
+      Object.defineProperty(el, 'textContent', {
+        get() { return this._text || ''; },
+        set(v) { this._text = String(v); },
+      });
+      return wireMutation(el);
+    };
+    """)
+
+    // 1. Populate snapshot refs first, as screenshot --annotate does.
+    _ = try evalJSON(context, PageScripts.snapshot(limit: 0))
+    let okResolved = try evalJSON(context, PageScripts.resolveTarget(try selector("#ok-btn")))
+    let okRef = try #require(okResolved["ref"] as? String)
+    let belowResolved = try evalJSON(context, PageScripts.resolveTarget(try selector("#below-fold")))
+    let belowRef = try #require(belowResolved["ref"] as? String)
+
+    // 2. Viewport annotation renders badges only for the 3 visible non-zero interactive elements in 800x600.
+    let annotated = try JSTestHarness.evalAsyncJSONString(context, PageScripts.annotate())
+    #expect(annotated["count"] as? Int == 3)
+    let refs = try #require(annotated["refs"] as? [String])
+    #expect(refs.contains(okRef))
+    #expect(!refs.contains(belowRef))
+
+    // Verify single overlay container properties and clamped badge positions.
+    let inspectOverlay = try evalJSON(context, """
+    (() => {
+      const overlays = document.querySelectorAll('#\(PageScripts.annotateOverlayID)');
+      const ov = overlays[0];
+      const badges = ov ? ov.children.map(b => {
+        const left = parseFloat((/left:([-\\d.]+)px/.exec(b.style.cssText) || [])[1]);
+        const top = parseFloat((/top:([-\\d.]+)px/.exec(b.style.cssText) || [])[1]);
+        return { ref: b.getAttribute('data-ref'), text: b.textContent, left, top };
+      }) : [];
+      return JSON.stringify({
+        overlayCount: overlays.length,
+        ariaHidden: ov ? ov.getAttribute('aria-hidden') : null,
+        css: ov ? ov.style.cssText : '',
+        badges,
+      });
+    })()
+    """)
+    #expect(inspectOverlay["overlayCount"] as? Int == 1)
+    #expect(inspectOverlay["ariaHidden"] as? String == "true")
+    let css = try #require(inspectOverlay["css"] as? String)
+    #expect(css.contains("pointer-events:none"))
+    #expect(css.contains("z-index:2147483647"))
+    let badges = try #require(inspectOverlay["badges"] as? [[String: Any]])
+    #expect(badges.count == 3)
+    for badge in badges {
+        let left = try #require(badge["left"] as? Double)
+        let top = try #require(badge["top"] as? Double)
+        #expect(left >= 0 && left <= 800)
+        #expect(top >= 0 && top <= 600)
+        #expect(badge["ref"] as? String == badge["text"] as? String)
+    }
+    // Corner input at (795, 595) must be clamped inward so badge stays inside 800x600.
+    let cornerResolved = try evalJSON(context, PageScripts.resolveTarget(try selector("#corner-input")))
+    let cornerRef = try #require(cornerResolved["ref"] as? String)
+    let cornerBadge = try #require(badges.first { $0["ref"] as? String == cornerRef })
+    #expect((cornerBadge["left"] as? Double ?? 999) < 795)
+    #expect((cornerBadge["top"] as? Double ?? 999) < 595)
+
+    // 3. Re-annotating with fullPage + extra cross-origin box replaces the single overlay and includes offscreen + extra.
+    let full = try JSTestHarness.evalAsyncJSONString(
+        context,
+        PageScripts.annotate(fullPage: true, extra: [["ref": "e99", "x": 40, "y": 40, "width": 50, "height": 20]])
+    )
+    #expect(full["count"] as? Int == 5)
+    let fullRefs = try #require(full["refs"] as? [String])
+    #expect(fullRefs.contains(belowRef))
+    #expect(fullRefs.contains("e99"))
+    #expect(try JSTestHarness.run(context, "document.querySelectorAll('#\(PageScripts.annotateOverlayID)').length")?.toInt32() == 1)
+
+    // 4. Removal cleans up all overlay nodes, is idempotent, and leaves eN refs valid.
+    let removed = try JSTestHarness.evalAsyncJSONString(
+        context,
+        "(\(PageScripts.removeAnnotations())).then(v => JSON.stringify({ v: JSON.parse(v) }))"
+    )
+    #expect(removed["v"] as? Bool == true)
+    #expect(try JSTestHarness.run(context, "document.querySelectorAll('#\(PageScripts.annotateOverlayID)').length")?.toInt32() == 0)
+
+    let removedAgain = try JSTestHarness.evalAsyncJSONString(
+        context,
+        "(\(PageScripts.removeAnnotations())).then(v => JSON.stringify({ v: JSON.parse(v) }))"
+    )
+    #expect(removedAgain["v"] as? Bool == false)
+
+    let stillValid = try evalJSON(context, PageScripts.resolveTarget(try selector(okRef)))
+    #expect(stillValid["ok"] as? Bool == true)
+    #expect(stillValid["ref"] as? String == okRef)
+}
+
+@Test func annotateOverlayClipRegionScrollOffsetAndEmptyPage() throws {
+    let context = try makeDOMContext("""
+    [
+      makeEl('button', { id: 'in-clip' }, [makeText('Inside')], { _rect: { left: 100, top: 80, right: 200, bottom: 110, width: 100, height: 30 } }),
+      makeEl('div', { id: 'tab-card', tabindex: '0' }, [makeText('Card')], { _rect: { left: 120, top: 130, right: 220, bottom: 160, width: 100, height: 30 } }),
+      makeEl('button', { id: 'out-clip' }, [makeText('Outside')], { _rect: { left: 400, top: 300, right: 500, bottom: 330, width: 100, height: 30 } }),
+    ]
+    """)
+
+    try JSTestHarness.run(context, """
+    window.innerWidth = 800;
+    window.innerHeight = 600;
+    window.scrollX = 50;
+    window.scrollY = 200;
+    const wireMutation = (node) => {
+      node.style = node.style || { cssText: '' };
+      node.setAttribute = (k, v) => {
+        node.attrs[k] = String(v);
+        if (k === 'id') node.id = String(v);
+      };
+      node.appendChild = (child) => {
+        child.parentElement = node;
+        child.ownerDocument = document;
+        node.childNodes.push(child);
+        if (child.nodeType === 1) node.children.push(child);
+        return child;
+      };
+      node.remove = () => {
+        if (!node.parentElement) return;
+        node.parentElement.childNodes = node.parentElement.childNodes.filter(c => c !== node);
+        node.parentElement.children = node.parentElement.children.filter(c => c !== node);
+        node.parentElement = null;
+      };
+      return node;
+    };
+    wireMutation(body);
+    document.createElement = (tag) => {
+      const el = makeEl(tag, {}, [], {
+        id: '',
+        // Simulate scrolled <html>: overlay at document (0,0) sits at (-scrollX, -scrollY) in viewport coordinates.
+        _rect: { left: -50, top: -200, right: -50, bottom: -200, width: 0, height: 0 },
+      });
+      Object.defineProperty(el, 'id', {
+        get() { return this.attrs.id || ''; },
+        set(v) { this.attrs.id = String(v); },
+      });
+      Object.defineProperty(el, 'textContent', {
+        get() { return this._text || ''; },
+        set(v) { this._text = String(v); },
+      });
+      return wireMutation(el);
+    };
+    """)
+
+    _ = try evalJSON(context, PageScripts.snapshot(limit: 0))
+
+    // collectAnnotations includes both native button and tabindex=0 interactive element.
+    let collected = try JSTestHarness.evalAsyncJSONString(
+        context,
+        "(\(PageScripts.collectAnnotations())).then(v => JSON.stringify({ items: JSON.parse(v) }))"
+    )
+    let items = try #require(collected["items"] as? [[String: Any]])
+    #expect(items.count == 3)
+
+    // Clip region in document coords (scrollX=50, scrollY=200) matching viewport box (90..260, 70..200).
+    let clipped = try JSTestHarness.evalAsyncJSONString(
+        context,
+        PageScripts.annotate(clip: (x: 140, y: 270, width: 170, height: 130))
+    )
+    #expect(clipped["count"] as? Int == 2)
+
+    // Badge for #in-clip (viewport 100, 80) must land at document coords (150, 280) inside the overlay.
+    let inClipRef = try #require(try evalJSON(context, PageScripts.resolveTarget(try selector("#in-clip")))["ref"] as? String)
+    let pos = try evalJSON(context, """
+    (() => {
+      const b = document.querySelector('#\(PageScripts.annotateOverlayID)').children.find(n => n.getAttribute('data-ref') === \(PageScripts.jsString(inClipRef)));
+      return JSON.stringify({
+        left: parseFloat((/left:([-\\d.]+)px/.exec(b.style.cssText) || [])[1]),
+        top: parseFloat((/top:([-\\d.]+)px/.exec(b.style.cssText) || [])[1]),
+      });
+    })()
+    """)
+    #expect(pos["left"] as? Double == 150)
+    #expect(pos["top"] as? Double == 280)
+
+    // Clip region with no matching elements creates zero overlay nodes and removes any previous overlay.
+    let empty = try JSTestHarness.evalAsyncJSONString(
+        context,
+        PageScripts.annotate(clip: (x: 2000, y: 2000, width: 100, height: 100))
+    )
+    #expect(empty["count"] as? Int == 0)
+    #expect(try JSTestHarness.run(context, "document.querySelectorAll('#\(PageScripts.annotateOverlayID)').length")?.toInt32() == 0)
 }

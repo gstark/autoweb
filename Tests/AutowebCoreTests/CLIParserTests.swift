@@ -94,3 +94,30 @@ private func expectError(_ argv: String..., contains needles: [String], sourceLo
     #expect(try CommandRegistry.help(["storage", "set"]).contains("--scope <local|session>"))
     #expect(try CommandRegistry.help(["tab"]).contains("tab clone"))
 }
+
+@Test func screenshotAnnotateFlagParsesAndAppearsInHelp() throws {
+    let basic = try run("screenshot", "--annotate")
+    #expect(basic.command == "screenshot")
+    #expect(basic.args.isEmpty)
+    #expect(basic.options["annotate"] == "")
+
+    let combined = try run("screenshot", "#card", "--full-page", "--2x", "--format", "jpeg", "--annotate")
+    #expect(combined.command == "screenshot")
+    #expect(combined.args == ["#card"])
+    #expect(combined.options["annotate"] == "")
+    #expect(combined.options["full-page"] == "")
+    #expect(combined.options["2x"] == "")
+    #expect(combined.options["format"] == "jpeg")
+
+    // --annotate is a boolean flag and only valid on screenshot.
+    #expect(throws: Failure("--annotate takes no value")) {
+        _ = try CLIParser.parse(["screenshot", "--annotate=yes"])
+    }
+    #expect(throws: Failure("click does not take --annotate; run autoweb help click")) {
+        _ = try CLIParser.parse(["click", "e1", "--annotate"])
+    }
+
+    let help = try CommandRegistry.help(["screenshot"])
+    #expect(help.contains("--annotate"))
+    #expect(help.contains("overlay [eN] snapshot ref badges on visible elements before capturing"))
+}

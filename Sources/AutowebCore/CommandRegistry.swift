@@ -21,7 +21,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
     case filter, domain, path, expires, httpOnly = "http-only", secure, sameSite = "same-site", clear, type
     case reqHeaders = "req-headers", reqBody = "req-body", resHeaders = "res-headers", resBody = "res-body"
     case status, body, contentType = "content-type", removeHeader = "remove-header"
-    case twoX = "2x", format, singlePage = "single-page", colorScheme = "color-scheme", device, hide, global
+    case twoX = "2x", format, annotate, singlePage = "single-page", colorScheme = "color-scheme", device, hide, global
     case timezone, locale, reducedMotion = "reduced-motion", userAgent = "user-agent", origin
     case accuracy, kind, rp, dest
     case port, service, token, allowUser = "allow-user"
@@ -73,6 +73,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
         case .removeHeader: OptionSpec(self, value: "name", repeatable: true, "remove a response header (repeatable)")
         case .twoX: OptionSpec(self, "capture at 2x scale")
         case .format: OptionSpec(self, value: "format", "output format (screenshot: png|jpeg; pdf: A4|Letter|Legal)")
+        case .annotate: OptionSpec(self, "overlay [eN] snapshot ref badges on visible elements before capturing")
         case .singlePage: OptionSpec(self, "fit the page onto a single PDF page")
         case .colorScheme: OptionSpec(self, value: "mode", "emulate prefers-color-scheme: dark, light, or auto")
         case .device: OptionSpec(self, value: "preset", "emulate a device preset: iphone, ipad, pixel, desktop, or off")
@@ -186,7 +187,7 @@ public enum CommandRegistry {
         CommandSpec("upload", "<target> <file>...", "set files on a file input", atLeast: 2),
         CommandSpec("download", "<target>", "click a link and save what it downloads (-o names the file)", args: 1...1),
         CommandSpec("screenshot", "[target]", "save a PNG or JPEG of the page or one element (-o names the file)", args: 0...1,
-                    options: [.fullPage, .twoX, .format, .baseline, .diffOut]),
+                    options: [.fullPage, .twoX, .format, .annotate, .baseline, .diffOut]),
         CommandSpec("pdf", "[file]", "save the page as PDF (-o or file names the file)", args: 0...1,
                     options: [.format, .singlePage]),
         CommandSpec("ask", "<question> [target]", "ask the person at the browser and wait for Done or a condition", args: 1...2,

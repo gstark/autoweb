@@ -25,6 +25,7 @@ extension Browser {
         let options = request.options
         let target = request.args.first
         let fullPage = options["full-page"] != nil
+        let annotate = options["annotate"] != nil
         if target != nil && fullPage {
             throw Failure("use either a target or --full-page, not both")
         }
@@ -48,7 +49,7 @@ extension Browser {
         }
 
         let scale: Double = options["2x"] != nil ? 2.0 : 1.0
-        let clip: JSONObject
+        let clipRect: (x: Double, y: Double, width: Double, height: Double)
         var beyondViewport = false
         if let target {
             let located = try await present(tab, target, request)
@@ -60,40 +61,48 @@ extension Browser {
             }
             let metrics = try await session.cdp.layoutMetrics()
             beyondViewport = true
-            clip = [
-                "x": metrics.pageX + rect.origin.x,
-                "y": metrics.pageY + rect.origin.y,
-                "width": rect.width,
-                "height": rect.height,
-                "scale": scale,
-            ]
+            clipRect = (metrics.pageX + rect.origin.x, metrics.pageY + rect.origin.y, rect.width, rect.height)
         } else if fullPage {
             let metrics = try await session.cdp.layoutMetrics()
             beyondViewport = true
-            clip = [
-                "x": 0.0,
-                "y": 0.0,
-                "width": max(1.0, metrics.contentWidth),
-                "height": max(1.0, metrics.contentHeight),
-                "scale": scale,
-            ]
+            clipRect = (0.0, 0.0, max(1.0, metrics.contentWidth), max(1.0, metrics.contentHeight))
         } else {
             let metrics = try await session.cdp.layoutMetrics()
-            clip = [
-                "x": metrics.pageX,
-                "y": metrics.pageY,
-                "width": max(1.0, metrics.clientWidth),
-                "height": max(1.0, metrics.clientHeight),
-                "scale": scale,
-            ]
+            clipRect = (metrics.pageX, metrics.pageY, max(1.0, metrics.clientWidth), max(1.0, metrics.clientHeight))
         }
+        let clip: JSONObject = [
+            "x": clipRect.x,
+            "y": clipRect.y,
+            "width": clipRect.width,
+            "height": clipRect.height,
+            "scale": scale,
+        ]
 
-        let data = try await session.cdp.captureScreenshot(format: format, quality: format == "jpeg" ? 85 : nil, clip: clip,
+        var annotatedCount: Int?
+        let data: Data
+        if annotate {
+            _ = try await snapshotTree(tab, target: nil, limit: 0)
+            let extraBoxes = await collectCrossOriginAnnotationBoxes(tab)
+            do {
+                let script = PageScripts.annotate(clip: clipRect, fullPage: fullPage, extra: extraBoxes, refSeed: session.refSeed)
+                let reply = try await evalPageScript(tab, script, as: AnnotateReply.self, in: nil, ref: nil)
+                annotatedCount = reply.count
+                data = try await session.cdp.captureScreenshot(format: format, quality: format == "jpeg" ? 85 : nil, clip: clip,
+                                                               captureBeyondViewport: beyondViewport)
+            } catch {
+                await removeAnnotationOverlay(tab)
+                throw error
+            }
+            await removeAnnotationOverlay(tab)
+        } else {
+            data = try await session.cdp.captureScreenshot(format: format, quality: format == "jpeg" ? 85 : nil, clip: clip,
                                                            captureBeyondViewport: beyondViewport)
+        }
         try PrivateFile.write(data, toPath: outPath)
 
         let dims = Self.imageDimensions(data).map { "\($0.width)x\($0.height), " } ?? ""
-        var sections: [Section] = [.result("saved \(outPath) (\(dims)\(data.count) bytes)")]
+        let annotated = annotatedCount.map { ", \($0) \($0 == 1 ? "ref" : "refs") annotated" } ?? ""
+        var sections: [Section] = [.result("saved \(outPath) (\(dims)\(data.count) bytes\(annotated))")]
         if let baseline {
             sections.append(try Self.diffSection(baseline: baseline, current: data, diffOut: diffOut))
         }
@@ -117,6 +126,43 @@ extension Browser {
             lines.append("- Diff image: \(diffOut)")
         }
         return Section("Diff", lines.joined(separator: "\n"), format: .fields)
+    }
+
+    /// Collects interactive ref boxes from cross-origin iframes in top-viewport coordinates so they can be rendered
+    /// inside the main document's single overlay container.
+    private func collectCrossOriginAnnotationBoxes(_ tab: Tab) async -> [[String: Any]] {
+        guard let session = tab.session, !session.frameRefs.isEmpty else { return [] }
+        let frames = Set(session.frameRefs.values)
+        var boxes: [[String: Any]] = []
+        for frame in frames {
+            guard let items = try? await evalPageScript(
+                tab,
+                PageScripts.collectAnnotations(refSeed: session.refSeed),
+                as: [AnnotationBox].self,
+                in: frame,
+                ref: nil,
+                timeout: .seconds(5)
+            ), !items.isEmpty else { continue }
+            let origin = await frameOrigin(tab, frame)
+            for item in items {
+                boxes.append([
+                    "ref": item.ref,
+                    "x": item.x + origin.x,
+                    "y": item.y + origin.y,
+                    "width": item.width,
+                    "height": item.height,
+                ])
+            }
+        }
+        return boxes
+    }
+
+    private func removeAnnotationOverlay(_ tab: Tab) async {
+        guard let session = tab.session else { return }
+        // Run cleanup in a non-cancelled task so task cancellation during capture still removes the overlay.
+        await Task { @MainActor in
+            _ = try? await session.cdp.evaluate(PageScripts.removeAnnotations(), in: nil, timeout: .seconds(5))
+        }.value
     }
 
     func pdf(_ request: Request) async throws -> Response {
@@ -386,4 +432,16 @@ private struct ShownViewport: Decodable {
     let height: Int
     let dpr: Double
     let dark: Bool
+}
+
+private struct AnnotateReply: Decodable {
+    let count: Int
+}
+
+private struct AnnotationBox: Decodable {
+    let ref: String
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
 }

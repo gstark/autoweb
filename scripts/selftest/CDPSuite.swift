@@ -477,6 +477,72 @@ func runCDPSuite(_ args: SuiteArgs) {
     }())
     sample("after-screenshot-diff")
 
+    // 6c. Screenshot --annotate: overlays [eN] badges, leaves 0 overlay nodes in DOM, and keeps refs clickable.
+    check("cdp-screenshot-annotate", {
+        let opened = cli.run("tab", "new", at("/annotate"))
+        guard opened.status == 0 else { return "tab new /annotate: \(opened.stderr)" }
+        defer { _ = cli.run("tab", "close") }
+
+        let plainPath = "\(tempBase)/annotate-plain.png"
+        let annotatedPath = "\(tempBase)/annotate-view.png"
+        let fullAnnotatedPath = "\(tempBase)/annotate-full.png"
+
+        let plain = cli.run("screenshot", "-o", plainPath)
+        let annotated = cli.run("screenshot", "--annotate", "-o", annotatedPath)
+        guard plain.status == 0, annotated.status == 0 else {
+            return "annotated screenshot failed: plain=\(plain.stderr) annotated=\(annotated.stderr)"
+        }
+        guard fileMode(annotatedPath) == 0o600 else {
+            return "\(annotatedPath) mode \(octal(fileMode(annotatedPath))), expected 600"
+        }
+        guard pngDimensions(annotatedPath) != nil else {
+            return "annotated screenshot lacked a valid PNG header"
+        }
+        guard annotated.stdout.contains("3 refs annotated") else {
+            return "expected '3 refs annotated' in output: \(annotated.stdout)"
+        }
+        if let plainBytes = FileManager.default.contents(atPath: plainPath),
+           let annotatedBytes = FileManager.default.contents(atPath: annotatedPath) {
+            guard plainBytes != annotatedBytes else {
+                return "annotated screenshot bytes identical to unannotated screenshot"
+            }
+        } else {
+            return "could not read screenshot bytes for comparison"
+        }
+        let lingering = evalRaw("String(document.querySelectorAll('#__autoweb_annotate_overlay__').length)")
+        guard lingering == "0" else {
+            return "overlay nodes remained in DOM after screenshot --annotate: \(lingering)"
+        }
+
+        // Verify refs populated by screenshot --annotate remain live and clickable without a separate snapshot.
+        let btnRef = evalRaw("window.__autoweb?.ids?.get(document.getElementById('annotate-btn')) || ''")
+        guard btnRef.hasPrefix("e") else {
+            return "expected live eN ref on #annotate-btn after screenshot --annotate, got '\(btnRef)'"
+        }
+        let clicked = cli.run("--instant", "click", btnRef)
+        guard clicked.status == 0 else {
+            return "click \(btnRef) failed: \(clicked.stdout) \(clicked.stderr)"
+        }
+        let clickCount = evalRaw("String(window.annotateClicks || 0)")
+        guard clickCount == "1" else {
+            return "expected click count 1 after clicking \(btnRef), got '\(clickCount)'"
+        }
+
+        // Verify --full-page --annotate includes below-the-fold interactive refs and cleans up.
+        let fullAnnotated = cli.run("screenshot", "--full-page", "--annotate", "-o", fullAnnotatedPath)
+        guard fullAnnotated.status == 0,
+              pngDimensions(fullAnnotatedPath) != nil,
+              fullAnnotated.stdout.contains("4 refs annotated") else {
+            return "full-page annotated screenshot failed: \(fullAnnotated.stdout) \(fullAnnotated.stderr)"
+        }
+        let lingeringFull = evalRaw("String(document.querySelectorAll('#__autoweb_annotate_overlay__').length)")
+        guard lingeringFull == "0" else {
+            return "overlay nodes remained in DOM after --full-page --annotate: \(lingeringFull)"
+        }
+        return nil
+    }())
+    sample("after-screenshot-annotate")
+
     // 7. PDF: A4 and --single-page produce valid %PDF- files at 0600.
     check("cdp-pdf", {
         let pdfA4 = "\(tempBase)/doc-a4.pdf"
@@ -680,10 +746,38 @@ private func makeCDPServer() throws -> TestHTTPServer {
         """
     let js = "window.appLoaded = true;"
 
+    let annotateHTML = """
+        <!doctype html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>annotate-test</title>
+          <style>
+            body { margin: 16px; font: 16px sans-serif; background: #fff; color: #111; }
+            .row { display: flex; gap: 16px; align-items: center; margin-bottom: 16px; }
+            .spacer { height: 1800px; }
+          </style>
+        </head>
+        <body>
+          <h1>Annotate Test</h1>
+          <div class="row">
+            <button id="annotate-btn" onclick="window.annotateClicks=(window.annotateClicks||0)+1; this.textContent='Clicked '+window.annotateClicks">Click Me</button>
+            <a id="annotate-link" href="#below-btn">Jump</a>
+            <input id="annotate-input" type="text" aria-label="Name" />
+          </div>
+          <div class="spacer"></div>
+          <button id="below-btn">Below Fold</button>
+        </body>
+        </html>
+        """
+
     let server = try TestHTTPServer(name: "cdp-pages") { requestLine in
         switch requestTarget(requestLine).path {
         case "/page":
             return ("200 OK", pageHTML, htmlType)
+        case "/annotate":
+            return ("200 OK", annotateHTML, htmlType)
         case "/style.css":
             return ("200 OK", css, "text/css; charset=utf-8")
         case "/app.js":

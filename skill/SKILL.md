@@ -116,7 +116,8 @@ autoweb -w t net show 3 --res-headers --res-body
 autoweb -w t net export trace.har --filter api --type fetch         # HAR 1.2 (0600, tracked secrets redacted)
 autoweb -w t net mock "**/api/users" --status 500 --body '{"error":"boom"}' --content-type application/json
 autoweb -w t net unmock
-autoweb -w t screenshot -o bug.png                                  # or screenshot e5, --full-page, --2x
+autoweb -w t screenshot -o bug.png                                  # or screenshot e5, --full-page, --2x, --annotate
+autoweb -w t screenshot --annotate -o som.png                       # overlays [eN] ref badges (refs stay live for click/fill)
 autoweb -w t screenshot -o now.png --baseline before.png --diff-out diff.png  # visual diff
 autoweb -w t pdf page.pdf --format A4 --single-page
 autoweb -w t viewport emulate --device iphone --color-scheme dark   # presets: iphone, ipad, pixel, desktop, off

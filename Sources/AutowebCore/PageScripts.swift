@@ -904,4 +904,162 @@ public enum PageScripts {
     });
     return JSON.stringify({ type: document.contentType, data: encoded });
     """
+
+    // MARK: Screenshot annotations (Set-of-Marks)
+
+    /// DOM id of the transient overlay container injected during `screenshot --annotate`.
+    public static let annotateOverlayID = "__autoweb_annotate_overlay__"
+
+    /// Collects visible, non-zero-sized interactive elements from `W.refs` in the current frame's top-viewport coords.
+    private static let annotateCollectHelper = """
+    const OVERLAY_ID = \(jsString(annotateOverlayID));
+    const interactiveRoles = new Set([
+      'link', 'button', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio',
+      'slider', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
+      'option', 'spinbutton', 'treeitem', 'listbox',
+    ]);
+    const isInteractive = (el) => {
+      const role = roleOf(el);
+      if (role) return interactiveRoles.has(role);
+      const view = el.ownerDocument.defaultView, parent = el.parentElement;
+      const tabbable = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
+      const pointer = view.getComputedStyle(el).cursor === 'pointer' && parent && view.getComputedStyle(parent).cursor !== 'pointer';
+      return (tabbable || pointer) && Boolean(clean(el.innerText));
+    };
+    const insideOverlay = (el) => {
+      for (let n = el; n; n = n.parentElement || n.parentNode || n.host) {
+        if (n.nodeType === 1 && (n.id === OVERLAY_ID || n.getAttribute?.('id') === OVERLAY_ID)) return true;
+      }
+      return false;
+    };
+    const collectBoxes = () => {
+      const boxes = [];
+      for (const [ref, weak] of W.refs) {
+        const el = weak.deref();
+        if (!el || !el.isConnected || !el.ownerDocument?.defaultView) continue;
+        if (insideOverlay(el)) continue;
+        if (!isInteractive(el)) continue;
+        if (!visible(el)) continue;
+        const style = el.ownerDocument.defaultView.getComputedStyle(el);
+        if (parseFloat(style.opacity) === 0) continue;
+        const r = rectOf(el);
+        if (!(r.width > 0 && r.height > 0)) continue;
+        boxes.push({ ref, x: r.x, y: r.y, width: r.width, height: r.height });
+      }
+      return boxes;
+    };
+    """
+
+    /// Returns JSON `[{ ref, x, y, width, height }]` for visible interactive refs in this frame (for cross-origin iframes).
+    public static let collectAnnotationsBody = annotateCollectHelper + """
+    return JSON.stringify(collectBoxes());
+    """
+
+    /// Injects a single transient overlay container (`#__autoweb_annotate_overlay__`) with clamped high-contrast `[eN]`
+    /// pill badges for every visible, non-zero-sized interactive ref intersecting the capture region.
+    public static let annotateBody = annotateCollectHelper + """
+    for (const old of document.querySelectorAll(`#${OVERLAY_ID}`)) old.remove();
+    const sx = Number(window.scrollX) || 0;
+    const sy = Number(window.scrollY) || 0;
+    const docEl = document.documentElement || document.body;
+    const vw = Number(window.innerWidth) || 0;
+    const vh = Number(window.innerHeight) || 0;
+    const docW = Math.max(Number(docEl?.scrollWidth) || 0, vw);
+    const docH = Math.max(Number(docEl?.scrollHeight) || 0, vh);
+    let regionLeft, regionTop, regionRight, regionBottom;
+    if (a.clip && typeof a.clip.width === 'number' && typeof a.clip.height === 'number') {
+      regionLeft = (Number(a.clip.x) || 0) - sx;
+      regionTop = (Number(a.clip.y) || 0) - sy;
+      regionRight = regionLeft + a.clip.width;
+      regionBottom = regionTop + a.clip.height;
+    } else if (a.fullPage) {
+      regionLeft = -sx;
+      regionTop = -sy;
+      regionRight = docW - sx;
+      regionBottom = docH - sy;
+    } else {
+      regionLeft = 0;
+      regionTop = 0;
+      regionRight = vw;
+      regionBottom = vh;
+    }
+    const allBoxes = collectBoxes();
+    if (Array.isArray(a.extra)) {
+      for (const item of a.extra) {
+        if (item && typeof item.ref === 'string' && item.width > 0 && item.height > 0) allBoxes.push(item);
+      }
+    }
+    const visibleBoxes = allBoxes.filter(b =>
+      b.x + b.width > regionLeft && b.x < regionRight &&
+      b.y + b.height > regionTop && b.y < regionBottom
+    );
+    if (visibleBoxes.length === 0) {
+      return JSON.stringify({ count: 0, refs: [] });
+    }
+    // Position relative to the document root so badges align in viewport, element, and full-page captures alike.
+    const overlay = document.createElement('div');
+    overlay.id = OVERLAY_ID;
+    overlay.setAttribute('aria-hidden', 'true');
+    overlay.style.cssText = 'all:initial;position:absolute;left:0;top:0;display:block;width:0;height:0;overflow:visible;pointer-events:none;z-index:2147483647;';
+    docEl.appendChild(overlay);
+    // Measuring the container's own viewport origin compensates for scroll offsets and any margin/position on <html>.
+    const base = overlay.getBoundingClientRect ? overlay.getBoundingClientRect() : { left: 0, top: 0 };
+    const baseLeft = Number(base.left) || 0;
+    const baseTop = Number(base.top) || 0;
+    const refs = [];
+    for (const b of visibleBoxes) {
+      const estW = Math.max(22, b.ref.length * 7 + 10);
+      const estH = 16;
+      const maxLeft = Math.max(regionLeft, regionRight - estW);
+      const maxTop = Math.max(regionTop, regionBottom - estH);
+      const bx = Math.min(Math.max(b.x, regionLeft), maxLeft);
+      const by = Math.min(Math.max(b.y, regionTop), maxTop);
+      const badge = document.createElement('div');
+      badge.setAttribute('data-ref', b.ref);
+      badge.textContent = b.ref;
+      badge.style.cssText =
+        `all:initial;position:absolute;left:${bx - baseLeft}px;top:${by - baseTop}px;` +
+        'display:inline-block;padding:1px 4px;border-radius:3px;border:1px solid #fff;' +
+        'background:#d92626;color:#fff;font:700 11px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;' +
+        'white-space:nowrap;pointer-events:none;box-sizing:border-box;box-shadow:0 1px 2px rgba(0,0,0,0.45);';
+      overlay.appendChild(badge);
+      refs.push(b.ref);
+    }
+    void overlay.offsetHeight;
+    return JSON.stringify({ count: refs.length, refs });
+    """
+
+    /// Removes `#__autoweb_annotate_overlay__` from the document. Safe to call repeatedly.
+    public static let removeAnnotationsBody = """
+    const els = document.querySelectorAll('#\(annotateOverlayID)');
+    for (const el of els) el.remove();
+    return JSON.stringify(els.length > 0);
+    """
+
+    /// Builds a script that collects visible interactive ref boxes in a frame (used for cross-origin iframes).
+    public static func collectAnnotations(refSeed: Int = 0) -> String {
+        callWithCore(collectAnnotationsBody, [:], refSeed: refSeed)
+    }
+
+    /// Builds a script that injects Set-of-Marks `[eN]` pill badges into the main document.
+    public static func annotate(
+        clip: (x: Double, y: Double, width: Double, height: Double)? = nil,
+        fullPage: Bool = false,
+        extra: [[String: Any]] = [],
+        refSeed: Int = 0
+    ) -> String {
+        var args: [String: Any] = ["fullPage": fullPage]
+        if let clip {
+            args["clip"] = ["x": clip.x, "y": clip.y, "width": clip.width, "height": clip.height]
+        }
+        if !extra.isEmpty {
+            args["extra"] = extra
+        }
+        return callWithCore(annotateBody, args, refSeed: refSeed)
+    }
+
+    /// Builds a lightweight script that removes the Set-of-Marks overlay container from the document.
+    public static func removeAnnotations() -> String {
+        callLite(removeAnnotationsBody)
+    }
 }
