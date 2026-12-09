@@ -35,7 +35,7 @@ extension Browser {
                 "- Frames: \(result.frameCount)",
                 "- Bytes: \(result.fileSizeBytes)",
             ]
-            return Response(ok: true, sections: [.result(result.path), Section("Video", fields.joined(separator: "\n"), format: .fields)])
+            return Response(ok: true, sections: [.result(result.path), Section("Video", fields.joined(separator: "\n"), format: .fields, context: true)])
         default:
             guard let tab = recording else { return Response(ok: true, sections: [.result("not recording")]) }
             return Response(ok: true, sections: [.result("recording tab \(tab.id) to \(tab.session?.recordingPath ?? "a file")")])

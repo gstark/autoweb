@@ -50,7 +50,7 @@ extension Browser {
             }
         }
         fields.append("- Note: Page.bringToFront is a no-op here, so a client never raises Autoweb")
-        return Response(ok: true, sections: [.result(proxy.url), Section("CDP", fields.joined(separator: "\n"), format: .fields)])
+        return Response(ok: true, sections: [.result(proxy.url), Section("CDP", fields.joined(separator: "\n"), format: .fields, context: true)])
     }
 
     func cdpTargets(_ request: Request) async throws -> Response {

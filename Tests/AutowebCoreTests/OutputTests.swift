@@ -34,6 +34,24 @@ import AutowebCore
     #expect(rawCapped.contains("(output cut at"))
 }
 
+/// `adblock status`, `cdp url`, `dashboard -o` and `video stop` pair their answer with a metadata block that
+/// `--raw` must leave out, while markdown and `--json` still carry it.
+@Test(arguments: [
+    ("Adblock", "on", "- Workspace: w1\n- Blocked: 3", "adblock", ["workspace": "w1", "blocked": "3"]),
+    ("CDP", "ws://127.0.0.1:9222/devtools/browser", "- Port: 9222\n- Workspace: w1", "cdp", ["port": "9222", "workspace": "w1"]),
+    ("Dashboard", "/tmp/dash.png", "- Width: 800\n- Height: 600", "dashboard", ["width": "800", "height": "600"]),
+    ("Video", "/tmp/rec.mp4", "- Duration: 2.0s\n- Frames: 60", "video", ["duration": "2.0s", "frames": "60"]),
+])
+func rawKeepsOnlyTheResultBesideContextMetadataFields(title: String, answer: String, fields: String, key: String, expected: [String: String]) throws {
+    let sections = [Section.result(answer), Section(title, fields, format: .fields, context: true)]
+    #expect(Output.raw(sections) == answer)
+    #expect(Output.rawNotes(sections).isEmpty)
+    #expect(Output.markdown(sections) == "### Result\n\(answer)\n### \(title)\n\(fields)")
+    let object = try #require(try JSONSerialization.jsonObject(with: Data(Output.json(sections, ok: true).utf8)) as? [String: Any])
+    #expect(object["result"] as? String == answer)
+    #expect(object[key] as? [String: String] == expected)
+}
+
 @Test func rawNotesCollectEventsAndPageNotes() {
     let sections = [
         Section.result("x"),

@@ -150,6 +150,6 @@ extension Browser {
         // An unloaded tab blocked nothing since it unloaded; reading it must not wake it.
         if let tab = workspace?.currentTab { fields.append("- Blocked in tab \(tab.id): \(tab.session?.blockedAdCount ?? 0)") }
         if !on { fields.append("- Note: turn it on with autoweb -w \(request.workspace) config set adblock on") }
-        return Response(ok: true, sections: [.result(on ? "on" : "off"), Section("Adblock", fields.joined(separator: "\n"), format: .fields)])
+        return Response(ok: true, sections: [.result(on ? "on" : "off"), Section("Adblock", fields.joined(separator: "\n"), format: .fields, context: true)])
     }
 }

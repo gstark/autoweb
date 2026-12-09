@@ -63,7 +63,7 @@ extension Browser {
             try PrivateFile.write(png, toPath: out)
             let pictures = tiles.filter { $0.thumbnail != nil }.count
             let fields = ["- Tiles: \(tiles.count)", "- Pictures: \(pictures)", "- Bytes: \(png.count)"]
-            return Response(ok: true, sections: [.result(out), Section("Dashboard", fields.joined(separator: "\n"), format: .fields)],
+            return Response(ok: true, sections: [.result(out), Section("Dashboard", fields.joined(separator: "\n"), format: .fields, context: true)],
                             artifactPath: out)
         }
         model.modal = .dashboard
