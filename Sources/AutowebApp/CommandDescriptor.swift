@@ -119,6 +119,7 @@ enum CommandDescriptors {
         "viewport emulate": page(),
         "net list": page(),
         "net show": page(),
+        "net export": page(),
         "net clear": page(),
         "net mock": page(),
         "net mocks": page(),

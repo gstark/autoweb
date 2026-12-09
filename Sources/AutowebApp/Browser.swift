@@ -243,7 +243,7 @@ final class Browser {
         case "upload": return try await upload(request)
         case "download": return try await download(request)
         case "console list", "console clear": return try await console(request)
-        case "net list", "net show", "net clear", "net mock", "net mocks", "net unmock":
+        case "net list", "net show", "net export", "net clear", "net mock", "net mocks", "net unmock":
             return try await network(request)
         case "cookie list", "cookie get", "cookie set", "cookie delete", "cookie clear":
             return try await cookie(request)

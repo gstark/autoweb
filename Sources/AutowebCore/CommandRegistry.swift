@@ -217,6 +217,8 @@ public enum CommandRegistry {
         CommandSpec("net list", "the tab's network requests", options: [.filter, .type, .clear, .maxResults]),
         CommandSpec("net show", "<id>", "one request with headers and body (alias: net get)", args: 1...1,
                     options: [.reqHeaders, .reqBody, .resHeaders, .resBody]),
+        CommandSpec("net export", "[file]", "export recorded network requests as a HAR 1.2 file (-o or file names it)", args: 0...1,
+                    options: [.filter, .type]),
         CommandSpec("net clear", "forget the recorded requests"),
         CommandSpec("net mock", "<pattern>", "intercept and mock matching network requests", args: 1...1,
                     options: [.status, .body, .contentType, .header, .removeHeader]),

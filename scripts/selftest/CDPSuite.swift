@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 // End-to-end verification of CDP-backed commands through the real autoweb CLI:
-// console, net (list/show/clear/mock/mocks/unmock), cookie, state (save/load across workspaces),
+// console, net (list/show/export/clear/mock/mocks/unmock), cookie, state (save/load across workspaces),
 // screenshot (viewport, element, full-page, 2x), pdf (A4, single-page), viewport (resize, emulate),
 // and ask (non-activating AskBar resolved by page condition).
 func runCDPSuite(_ args: SuiteArgs) {
@@ -127,6 +127,70 @@ func runCDPSuite(_ args: SuiteArgs) {
         return nil
     }())
     sample("after-net-list")
+
+    // 2b. Network HAR export: -o and positional [file] with --filter/--type, valid HAR 1.2 JSON at 0600.
+    check("cdp-net-export", {
+        let fetchedAPI = evalRaw("fetch('/api/data?q=har').then(r => r.text())")
+        let fetchedJS = evalRaw("fetch('/app.js').then(r => r.text())")
+        guard fetchedAPI.contains("\"real\":true"), fetchedJS.contains("appLoaded") else {
+            return "fetches for HAR export failed: api='\(fetchedAPI)' js='\(fetchedJS)'"
+        }
+
+        let harPath = "\(tempBase)/trace.har"
+        let exported = cli.run("net", "export", "-o", harPath)
+        guard exported.status == 0, exported.stdout.contains("saved \(harPath)") else {
+            return "net export -o: \(exported.status) \(exported.stdout) \(exported.stderr)"
+        }
+        guard fileMode(harPath) == 0o600 else {
+            return "trace.har mode \(octal(fileMode(harPath))), expected 600"
+        }
+        guard let harData = FileManager.default.contents(atPath: harPath),
+              let root = try? JSONSerialization.jsonObject(with: harData) as? [String: Any],
+              let log = root["log"] as? [String: Any],
+              log["version"] as? String == "1.2",
+              let creator = log["creator"] as? [String: Any],
+              creator["name"] as? String == "autoweb",
+              let entries = log["entries"] as? [[String: Any]] else {
+            return "trace.har is not valid HAR 1.2 JSON"
+        }
+        guard let apiEntry = entries.first(where: { ($0["request"] as? [String: Any])?["url"] as? String == at("/api/data?q=har") }),
+              let req = apiEntry["request"] as? [String: Any],
+              let res = apiEntry["response"] as? [String: Any],
+              let query = req["queryString"] as? [[String: Any]],
+              let content = res["content"] as? [String: Any],
+              let timings = apiEntry["timings"] as? [String: Any],
+              let time = apiEntry["time"] as? Double else {
+            return "trace.har missing expected /api/data?q=har entry: \(entries.count) entries"
+        }
+        guard req["method"] as? String == "GET",
+              query.contains(where: { $0["name"] as? String == "q" && $0["value"] as? String == "har" }),
+              res["status"] as? Int == 200,
+              (content["text"] as? String)?.contains("\"real\":true") == true,
+              time >= 0,
+              timings["wait"] != nil,
+              apiEntry["cache"] is [String: Any] else {
+            return "trace.har entry fields did not match HAR 1.2 expectations"
+        }
+
+        let filteredPath = "\(tempBase)/filtered.har"
+        let filteredExport = cli.run("net", "export", filteredPath, "--filter", "/api/data", "--type", "fetch")
+        guard filteredExport.status == 0 else {
+            return "net export filtered: \(filteredExport.stderr)"
+        }
+        guard fileMode(filteredPath) == 0o600 else {
+            return "filtered.har mode \(octal(fileMode(filteredPath))), expected 600"
+        }
+        guard let fData = FileManager.default.contents(atPath: filteredPath),
+              let fRoot = try? JSONSerialization.jsonObject(with: fData) as? [String: Any],
+              let fLog = fRoot["log"] as? [String: Any],
+              let fEntries = fLog["entries"] as? [[String: Any]],
+              fEntries.count == 1,
+              ((fEntries[0]["request"] as? [String: Any])?["url"] as? String)?.contains("/api/data") == true else {
+            return "filtered.har did not contain exactly the filtered /api/data fetch entry"
+        }
+        return nil
+    }())
+    sample("after-net-export")
 
     // 3. Network mocking: custom status/body/content-type, header removal, mocks list, unmock restores server.
     check("cdp-net-mock", {

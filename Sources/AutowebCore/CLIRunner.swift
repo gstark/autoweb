@@ -192,7 +192,7 @@ public final class LocalFileBridge: CLIFileBridge {
         case "screenshot", "download", "dashboard":
             if let path = answer { invocation.options["out"] = path }
             answer = nil
-        case "pdf":
+        case "pdf", "net export":
             if let path = answer ?? invocation.args.first.map(absolute) { invocation.options["out"] = path }
             invocation.args = []
             answer = nil

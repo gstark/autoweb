@@ -109,6 +109,7 @@ autoweb -w t download e8 -o out.csv                                 # clicks and
 autoweb -w t console list error --clear
 autoweb -w t net list --filter api --type fetch
 autoweb -w t net show 3 --res-headers --res-body
+autoweb -w t net export trace.har --filter api --type fetch         # HAR 1.2 (0600, tracked secrets redacted)
 autoweb -w t net mock "**/api/users" --status 500 --body '{"error":"boom"}' --content-type application/json
 autoweb -w t net unmock
 autoweb -w t screenshot -o bug.png                                  # or screenshot e5, --full-page, --2x
@@ -179,7 +180,7 @@ autoweb remote status
 - Once installed, run `autoweb` identically to macOS (`open`, `goto`, `snapshot`, `markdown`, `click`, `fill`, `screenshot -o`, `pdf`, `download`, `upload`, `ask`, etc.).
 - Auto-discovery checks `AUTOWEB_URL`, then caches the discovered endpoint from `https://autoweb.<MagicDNSSuffix>` (`svc:autoweb`) or online Tailscale peers on port 19415 (`~/.cache/autoweb/remote-url`, re-discovered automatically if the host changes).
 - Default workspace is the VM's hostname (or `AUTOWEB_WORKSPACE`), isolating each VM's tabs automatically; still pass `-w <task>` for parallel tasks.
-- Files (`-o`, `screenshot`, `pdf`, `download`, `upload`, `state save/load`, `media set`) are transferred over HTTPS to/from the VM—paths are always local to the VM.
+- Files (`-o`, `screenshot`, `pdf`, `net export`, `download`, `upload`, `state save/load`, `media set`) are transferred over HTTPS to/from the VM—paths are always local to the VM.
 - Update the remote CLI anytime with `autoweb remote update`. On the Mac host, enable remote access with `autoweb serve install` (and check with `autoweb serve status`).
 
 ## Troubleshooting

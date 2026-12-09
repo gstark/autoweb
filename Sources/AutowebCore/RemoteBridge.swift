@@ -277,6 +277,9 @@ final class RemoteFileBridge: CLIFileBridge {
         case "pdf":
             invocation.options["out"] = try stage(nil, name: outName(fallback: "page.pdf"))
             invocation.args = []
+        case "net export":
+            invocation.options["out"] = try stage(nil, name: outName(fallback: "network.har"))
+            invocation.args = []
         case "dashboard" where invocation.options["hide"] == nil && exec.wantFile == true:
             invocation.options["out"] = try stage(nil, name: outName(fallback: "dashboard.png"))
         case "download" where exec.outLabel?.isEmpty == false:

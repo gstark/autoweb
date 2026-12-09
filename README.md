@@ -69,7 +69,7 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 - `autoweb ext load ./my-extension` stages unpacked Manifest V3 extensions for persistent profiles.
 
 ### Debugging, mocking, media, and recording
-- **Inspect & mock**: `console list`, `net list`, `net show`, and glob-based `net mock` for stubbing API responses.
+- **Inspect & mock**: `console list`, `net list`, `net show`, `net export` (HAR 1.2), and glob-based `net mock` for stubbing API responses.
 - **Visuals & exports**: Element or full-page `screenshot` (`--2x`), `pdf`, real Chromium device & color-scheme `viewport emulate`, and 30 fps H.264 demo recordings (`video start`) with animated cursor, click rings, and idle trimming.
 - **Privacy & emulation**: Per-workspace EasyList/uBO `adblock`, fake `geo` location, fake camera/microphone `media` (test pattern or `.mp4`), Playwright `state save|load`, cookie management, and CDP WebAuthn `passkey` management.
 
@@ -81,7 +81,7 @@ Drive your Mac's Chromium browser from headless Linux devboxes or CI VMs over Ta
 autoweb serve install
 ```
 
-From any Linux VM on your tailnet (x86_64 or arm64), download the zero-dependency Python 3 remote CLI from the Mac host and run the exact same `autoweb` commands. Endpoint discovery is automatic (`svc:autoweb` or macOS peers on port `19415`), each VM defaults to its own hostname workspace, and file arguments (`screenshot -o`, `pdf`, `download`, `upload`, `state`, `media`) transfer transparently over HTTPS. See [skill/SKILL.md](skill/SKILL.md#remote-linux-vms-via-tailscale) for the one-line bootstrap snippet.
+From any Linux VM on your tailnet (x86_64 or arm64), download the zero-dependency Python 3 remote CLI from the Mac host and run the exact same `autoweb` commands. Endpoint discovery is automatic (`svc:autoweb` or macOS peers on port `19415`), each VM defaults to its own hostname workspace, and file arguments (`screenshot -o`, `pdf`, `net export`, `download`, `upload`, `state`, `media`) transfer transparently over HTTPS. See [skill/SKILL.md](skill/SKILL.md#remote-linux-vms-via-tailscale) for the one-line bootstrap snippet.
 
 ---
 
@@ -96,7 +96,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | **Interaction** | `click`, `check`, `uncheck`, `hover`, `drag`, `fill`, `select`, `type`, `press`, `scroll`, `highlight`, `mouse`, `key` |
 | **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`), `ask`, `dialog accept\|dismiss\|status` |
 | **Files & state** | `upload`, `download`, `cookie`, `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
-| **Debugging & CDP** | `console list\|clear`, `net list\|show\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
+| **Debugging & CDP** | `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
 | **Emulation & media** | `viewport get\|resize\|emulate`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |
 | **App & remote** | `ws list\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `serve`, `install`, `update` |
 

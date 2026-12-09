@@ -568,6 +568,11 @@ def main() -> None:
             local_out = positionals[1]
             del cleaned[pos_indices[1]]
         want_file = True
+    elif cmd2 == "net export":
+        if local_out is None and len(positionals) >= 3:
+            local_out = positionals[2]
+            del cleaned[pos_indices[2]]
+        want_file = True
     elif cmd2 == "state save":
         if local_out is None and len(positionals) >= 3:
             local_out = positionals[2]

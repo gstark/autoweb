@@ -4,15 +4,19 @@ import Foundation
 struct NetworkEntry {
     let id: Int
     let cdpRequestID: String
+    var startedAt: Date
+    var finishedAt: Date?
     var method: String
     var url: String
     var resourceType: String
+    var httpProtocol: String?
     var requestHeaders: [String: String]
     var requestBody: String?
     var status: Int?
     var statusText: String?
     var responseHeaders: [String: String]
     var mimeType: String?
+    var encodedDataLength: Int?
     var errorText: String?
     var finished: Bool
 
@@ -39,21 +43,26 @@ extension TabSession {
                let prevIdx = networkIndex(forID: prevID) {
                 applyResponse(redirect, to: &networkRequests[prevIdx])
                 networkRequests[prevIdx].finished = true
+                networkRequests[prevIdx].finishedAt = Date()
             }
             let entryID = nextNetworkID
             nextNetworkID += 1
             let entry = NetworkEntry(
                 id: entryID,
                 cdpRequestID: cdpID,
+                startedAt: Date(),
+                finishedAt: nil,
                 method: req["method"] as? String ?? "GET",
                 url: url,
                 resourceType: params["type"] as? String ?? "Other",
+                httpProtocol: nil,
                 requestHeaders: Self.stringHeaders(req["headers"]),
                 requestBody: req["postData"] as? String,
                 status: nil,
                 statusText: nil,
                 responseHeaders: [:],
                 mimeType: nil,
+                encodedDataLength: nil,
                 errorText: nil,
                 finished: false
             )
@@ -85,12 +94,17 @@ extension TabSession {
             guard let cdpID = params["requestId"] as? String,
                   let idx = networkIndex(forCDPID: cdpID) else { return }
             networkRequests[idx].finished = true
+            networkRequests[idx].finishedAt = Date()
+            if let len = (params["encodedDataLength"] as? NSNumber)?.intValue, len >= 0 {
+                networkRequests[idx].encodedDataLength = len
+            }
 
         case "Network.loadingFailed":
             guard let cdpID = params["requestId"] as? String,
                   let idx = networkIndex(forCDPID: cdpID) else { return }
             networkRequests[idx].errorText = params["errorText"] as? String ?? "failed"
             networkRequests[idx].finished = true
+            networkRequests[idx].finishedAt = Date()
 
         case "Network.webSocketCreated":
             guard let cdpID = params["requestId"] as? String,
@@ -100,15 +114,19 @@ extension TabSession {
             let entry = NetworkEntry(
                 id: entryID,
                 cdpRequestID: cdpID,
+                startedAt: Date(),
+                finishedAt: nil,
                 method: "GET",
                 url: url,
                 resourceType: "WebSocket",
+                httpProtocol: nil,
                 requestHeaders: [:],
                 requestBody: nil,
                 status: nil,
                 statusText: nil,
                 responseHeaders: [:],
                 mimeType: nil,
+                encodedDataLength: nil,
                 errorText: nil,
                 finished: false
             )
@@ -126,6 +144,7 @@ extension TabSession {
             guard let cdpID = params["requestId"] as? String,
                   let idx = networkIndex(forCDPID: cdpID) else { return }
             networkRequests[idx].finished = true
+            networkRequests[idx].finishedAt = Date()
 
         default:
             break
@@ -168,6 +187,8 @@ extension TabSession {
         if let status = response["status"] as? Int { entry.status = status }
         if let statusText = response["statusText"] as? String { entry.statusText = statusText }
         if let mimeType = response["mimeType"] as? String { entry.mimeType = mimeType }
+        if let proto = response["protocol"] as? String, !proto.isEmpty { entry.httpProtocol = proto }
+        if let len = (response["encodedDataLength"] as? NSNumber)?.intValue, len >= 0 { entry.encodedDataLength = len }
         Self.mergeHeaders(Self.stringHeaders(response["headers"]), into: &entry.responseHeaders)
     }
 
@@ -193,8 +214,13 @@ extension TabSession {
     }
 }
 
-/// `net list`, `net show`, `net clear`, `net mock`, `net mocks`, and `net unmock`.
+/// `net list`, `net show`, `net export`, `net clear`, `net mock`, `net mocks`, and `net unmock`.
 extension Browser {
+    /// Maximum per-entry response body size embedded in exported HAR files (512 KB).
+    private static let maxHARBodyBytes = 512 * 1024
+    /// Total response body budget across all entries in one HAR export (32 MB).
+    private static let maxHARTotalBodyBytes = 32 * 1024 * 1024
+
     func network(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
         let session = try tab.loadedSession()
@@ -207,20 +233,8 @@ extension Browser {
             return await tabReply("cleared \(count) request\(count == 1 ? "" : "s")", tab: tab, in: workspace)
 
         case "net list":
-            let filter = request.options["filter"]
-            let typeFilter = request.options["type"].map { raw in
-                Set(raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
-            }
             let limit = try Self.maxResults(request, default: 200)
-            let filtered = session.networkRequests.filter { entry in
-                if let filter, !filter.isEmpty, !entry.url.localizedCaseInsensitiveContains(filter) {
-                    return false
-                }
-                if let typeFilter, !typeFilter.isEmpty, !typeFilter.contains(entry.resourceType.lowercased()) {
-                    return false
-                }
-                return true
-            }
+            let filtered = Self.filterNetworkEntries(session.networkRequests, request: request)
             let body = CappedLog<NetworkEntry>.formatList(
                 entries: filtered,
                 limit: limit,
@@ -239,6 +253,68 @@ extension Browser {
             }
             let sections = await Self.networkDetailSections(for: entry, request: request, session: session)
             return await tabReply(sections, tab: tab, in: workspace)
+
+        case "net export":
+            let outPath: String
+            if let rawOut = request.options["out"] {
+                _ = try PrivateFile.validateTarget(rawOut)
+                outPath = rawOut
+            } else {
+                outPath = try Self.managedOutputPath(folder: "har", prefix: "network", ext: "har")
+            }
+            let filtered = Self.filterNetworkEntries(session.networkRequests, request: request)
+            var records: [HAR.Record] = []
+            records.reserveCapacity(filtered.count)
+            var totalBodyBytes = 0
+            for entry in filtered {
+                var bodyText: String?
+                var bodyEncoding: String?
+                var bodyDecodedSize: Int?
+                let canFetchBody = entry.finished
+                    && entry.errorText == nil
+                    && entry.resourceType.lowercased() != "websocket"
+                    && !(300...399).contains(entry.status ?? 0)
+                    && (entry.encodedDataLength ?? 0) <= Self.maxHARBodyBytes
+                    && totalBodyBytes < Self.maxHARTotalBodyBytes
+                if canFetchBody,
+                   let fetched = await Self.fetchHARResponseBody(
+                       session,
+                       cdpRequestID: entry.cdpRequestID,
+                       maxBytes: min(Self.maxHARBodyBytes, Self.maxHARTotalBodyBytes - totalBodyBytes)
+                   ) {
+                    bodyText = fetched.text
+                    bodyEncoding = fetched.encoding
+                    bodyDecodedSize = fetched.decodedSize
+                    totalBodyBytes += fetched.decodedSize
+                }
+                records.append(HAR.Record(
+                    startedAt: entry.startedAt,
+                    finishedAt: entry.finishedAt,
+                    method: entry.method,
+                    url: entry.url,
+                    httpProtocol: entry.httpProtocol,
+                    requestHeaders: entry.requestHeaders,
+                    requestBody: entry.requestBody,
+                    status: entry.status,
+                    statusText: entry.statusText,
+                    responseHeaders: entry.responseHeaders,
+                    mimeType: entry.mimeType,
+                    responseBody: bodyText,
+                    responseBodyEncoding: bodyEncoding,
+                    responseBodyDecodedSize: bodyDecodedSize,
+                    encodedDataLength: entry.encodedDataLength
+                ))
+            }
+            let redactor = SecretRedactor(secrets[workspace.name] ?? [])
+            let data = try HAR.encode(records: records, redactor: redactor)
+            try PrivateFile.write(data, toPath: outPath)
+            let count = records.count
+            let label = count == 1 ? "entry" : "entries"
+            return Response(
+                ok: true,
+                sections: [.result("saved \(outPath) (\(count) \(label), \(data.count) bytes)")] + (await context(tab, in: workspace)),
+                artifactPath: outPath
+            )
 
         case "net mock":
             let pattern = request.args[0]
@@ -344,6 +420,44 @@ extension Browser {
         return headers.sorted { $0.key.lowercased() < $1.key.lowercased() }
             .map { "\($0.key): \($0.value)" }
             .joined(separator: "\n")
+    }
+
+    private static func filterNetworkEntries(_ entries: CappedLog<NetworkEntry>, request: Request) -> [NetworkEntry] {
+        let filter = request.options["filter"]
+        let typeFilter = request.options["type"].map { raw in
+            Set(raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
+        }
+        return entries.filter { entry in
+            if let filter, !filter.isEmpty, !entry.url.localizedCaseInsensitiveContains(filter) {
+                return false
+            }
+            if let typeFilter, !typeFilter.isEmpty, !typeFilter.contains(entry.resourceType.lowercased()) {
+                return false
+            }
+            return true
+        }
+    }
+
+    private static func fetchHARResponseBody(
+        _ session: TabSession,
+        cdpRequestID: String,
+        maxBytes: Int
+    ) async -> (text: String, encoding: String?, decodedSize: Int)? {
+        guard maxBytes > 0,
+              let reply = try? await session.cdp.send("Network.getResponseBody", ["requestId": cdpRequestID], timeout: .seconds(5)),
+              let body = reply["body"] as? String else { return nil }
+        if reply["base64Encoded"] as? Bool == true {
+            guard body.utf8.count <= (maxBytes * 4 / 3) + 4,
+                  let data = Data(base64Encoded: body),
+                  data.count <= maxBytes else { return nil }
+            if let utf8 = String(data: data, encoding: .utf8) {
+                return (utf8, nil, data.count)
+            }
+            return (body, "base64", data.count)
+        }
+        let byteCount = body.utf8.count
+        guard byteCount <= maxBytes else { return nil }
+        return (body, nil, byteCount)
     }
 
     private static func fetchResponseBody(_ session: TabSession, cdpRequestID: String) async -> String? {
