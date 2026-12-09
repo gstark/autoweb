@@ -1,3 +1,5 @@
+import Foundation
+
 /// The CLI's grammar: every command, every option, and the help built from them.
 ///
 /// Command names. A flat verb is one word (`goto`). A noun-verb command is its words joined by single spaces, and that
@@ -68,6 +70,9 @@ public enum CommandRegistry {
     public static let commandOptions: [OptionSpec] = [
         OptionSpec("secret-cmd", value: "cmd", "read the secret from the first line a shell command prints (60 s limit)"),
         OptionSpec("secret-file", value: "path", "read the secret from the first line of a file (4 KB limit)"),
+        OptionSpec("header", value: "Name: Value", "send an extra HTTP header (repeatable)"),
+        OptionSpec("basic-auth", value: "user[:pass]", "HTTP Basic authentication credentials; --secret-cmd or --secret-file for password"),
+        OptionSpec("all", "include the full page instead of only the main article"),
         OptionSpec("submit", "press Enter afterwards"),
         OptionSpec("diff", "show only what changed since the last snapshot"),
         OptionSpec("max-results", value: "n", "show at most n matches or entries"),
@@ -88,16 +93,18 @@ public enum CommandRegistry {
     static let secretOptions = ["secret-cmd", "secret-file"]
 
     public static let commands: [CommandSpec] = [
-        CommandSpec("open", "[url]", "start the workspace, with -p to reuse a named profile's logins", args: 0...1),
-        CommandSpec("goto", "<url>", "load a URL in the current tab", args: 1...1),
+        CommandSpec("open", "[url]", "start the workspace, with -p to reuse a named profile's logins", args: 0...1,
+                    options: ["header", "basic-auth"] + secretOptions),
+        CommandSpec("goto", "<url>", "load a URL in the current tab", args: 1...1,
+                    options: ["header", "basic-auth"] + secretOptions),
         CommandSpec("back", "go back in the tab's history"),
         CommandSpec("forward", "go forward in the tab's history"),
         CommandSpec("reload", "reload the current page"),
         CommandSpec("history", "the tab's back-forward list", options: ["max-results"]),
         CommandSpec("snapshot", "[target]", "the page (or one element) as a tree with [ref=eN] handles", args: 0...1, options: ["diff"]),
         CommandSpec("find", "<text>", "snapshot lines containing text, with the lines around them", args: 1...1, options: ["max-results"]),
-        CommandSpec("markdown", "[target]", "the page's readable text as markdown", args: 0...1),
-        CommandSpec("eval", "<script>", "run JavaScript in the page and print the result (alias: js)", args: 1...1),
+        CommandSpec("markdown", "[target]", "the page's readable text as markdown", args: 0...1, options: ["all"]),
+        CommandSpec("eval", "<script> [target]", "run JavaScript in the page (or on a target element) and print the result (alias: js)", args: 1...2),
         CommandSpec("click", "<target>", "click an element", args: 1...1),
         CommandSpec("check", "<target>", "check a checkbox or radio button", args: 1...1),
         CommandSpec("uncheck", "<target>", "uncheck a checkbox", args: 1...1),
@@ -323,9 +330,32 @@ public enum ParsedInvocation: Equatable, Sendable {
 }
 
 public enum CLIParser {
+    /// Decodes `Request.options["headers"]` (a JSON array of `"Name: Value"` strings).
+    public static func decodeHeaders(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8),
+              let headers = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return headers
+    }
+
+    static func validateHeader(_ raw: String) throws -> String {
+        // Inspect UTF-8 bytes so Swift's combined CRLF grapheme cluster ("\r\n") cannot slip past a Character check.
+        guard !raw.utf8.contains(UInt8(ascii: "\r")), !raw.utf8.contains(UInt8(ascii: "\n")) else {
+            throw Failure("--header must not contain CR or LF")
+        }
+        guard let colon = raw.firstIndex(of: ":") else {
+            throw Failure("--header must be 'Name: Value'")
+        }
+        let name = raw[..<colon].trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !name.contains(where: \.isWhitespace) else {
+            throw Failure("--header name must be non-empty and contain no spaces")
+        }
+        return raw
+    }
+
     public static func parse(_ argv: [String]) throws -> ParsedInvocation {
         var positional: [String] = []
         var given: [String: String] = [:]
+        var headers: [String] = []
         var input = argv[...]
         while let arg = input.popFirst() {
             if arg == "--" {
@@ -347,11 +377,20 @@ public enum CLIParser {
                 if option.value == nil {
                     guard parts.count == 1 else { throw Failure("--\(option.name) takes no value") }
                     given[option.name] = ""
-                } else if parts.count == 2 {
-                    given[option.name] = parts[1]
                 } else {
-                    guard let value = input.popFirst() else { throw Failure("--\(option.name) needs a value") }
-                    given[option.name] = value
+                    let value: String
+                    if parts.count == 2 {
+                        value = parts[1]
+                    } else {
+                        guard let next = input.popFirst() else { throw Failure("--\(option.name) needs a value") }
+                        value = next
+                    }
+                    if option.name == "header" {
+                        headers.append(value)
+                        given["header"] = ""
+                    } else {
+                        given[option.name] = value
+                    }
                 }
             } else if arg.count > 1, arg.hasPrefix("-"), Double(arg) == nil {
                 throw Failure("unknown option \(arg); run autoweb help")
@@ -388,6 +427,13 @@ public enum CLIParser {
                 switch name {
                 case "secret-cmd": invocation.secretCommand = value
                 case "secret-file": invocation.secretFile = value
+                case "header":
+                    let validated = try headers.map(validateHeader)
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = .withoutEscapingSlashes
+                    if let data = try? encoder.encode(validated) {
+                        invocation.options["headers"] = String(decoding: data, as: UTF8.self)
+                    }
                 default: invocation.options[name] = value
                 }
             }
@@ -395,9 +441,37 @@ public enum CLIParser {
         if invocation.raw && invocation.json { throw Failure("use --raw or --json, not both") }
         if invocation.secretCommand != nil && invocation.secretFile != nil { throw Failure("use --secret-cmd or --secret-file, not both") }
 
+        let hasSecret = invocation.secretCommand != nil || invocation.secretFile != nil
+        if spec.name == "open" || spec.name == "goto" {
+            if let rawAuth = invocation.options.removeValue(forKey: "basic-auth") {
+                guard !rawAuth.utf8.contains(UInt8(ascii: "\r")), !rawAuth.utf8.contains(UInt8(ascii: "\n")) else {
+                    throw Failure("--basic-auth cannot contain CR or LF")
+                }
+                if let colon = rawAuth.firstIndex(of: ":") {
+                    let user = String(rawAuth[..<colon])
+                    let password = String(rawAuth[rawAuth.index(after: colon)...])
+                    guard !user.isEmpty else { throw Failure("--basic-auth username cannot be empty") }
+                    guard !hasSecret else {
+                        throw Failure("--basic-auth has a password and --secret-cmd/--secret-file gives another; use one")
+                    }
+                    guard !password.isEmpty else { throw Failure("--basic-auth password cannot be empty") }
+                    invocation.options["basic-auth-user"] = user
+                    invocation.options["basic-auth-password"] = password
+                } else {
+                    guard !rawAuth.isEmpty else { throw Failure("--basic-auth username cannot be empty") }
+                    guard hasSecret else {
+                        throw Failure("--basic-auth needs a password: user:pass, or --basic-auth user with --secret-cmd/--secret-file")
+                    }
+                    invocation.options["basic-auth-user"] = rawAuth
+                }
+            } else if hasSecret {
+                throw Failure("--secret-cmd/--secret-file on \(spec.name) requires --basic-auth <user>")
+            }
+        }
+
         var minArgs = spec.minArgs, maxArgs = spec.maxArgs
         // The secret takes the place of fill's text.
-        if spec.name == "fill", invocation.secretCommand != nil || invocation.secretFile != nil {
+        if spec.name == "fill", hasSecret {
             guard invocation.args.count == 1 else { throw Failure("use: autoweb fill <target> --secret-cmd CMD | --secret-file PATH (no text)") }
             (minArgs, maxArgs) = (1, 1)
         }

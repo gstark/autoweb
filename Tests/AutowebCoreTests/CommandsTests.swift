@@ -80,7 +80,8 @@ private func error(_ argv: String...) -> String? {
 
 @Test func knownOptionOnTheWrongCommandFails() {
     #expect(error("click", "e3", "--submit") == "click does not take --submit; run autoweb help click")
-    #expect(error("goto", "x", "--secret-file", "f") == "goto does not take --secret-file; run autoweb help goto")
+    #expect(error("click", "e3", "--secret-file", "f") == "click does not take --secret-file; run autoweb help click")
+    #expect(error("click", "e3", "--header", "X-A: 1") == "click does not take --header; run autoweb help click")
 }
 
 @Test func unknownCommandsFailWithoutGuessing() {
@@ -171,4 +172,73 @@ private func error(_ argv: String...) -> String? {
     let plain = try run("snapshot", "--diff", "--instant").request(defaultWorkspace: "default")
     #expect(plain.workspace == "default")
     #expect(plain.options == ["diff": "", "instant": ""])
+}
+
+@Test func repeatableHeadersAreValidatedAndEncoded() throws {
+    let nav = try run("goto", "https://example.com", "--header", "X-One: 1", "--header=Authorization: Bearer tok")
+    #expect(nav.command == "goto")
+    #expect(CLIParser.decodeHeaders(nav.options["headers"]) == ["X-One: 1", "Authorization: Bearer tok"])
+
+    let opened = try run("open", "https://example.com", "--header", "X-Env: staging")
+    #expect(CLIParser.decodeHeaders(opened.options["headers"]) == ["X-Env: staging"])
+
+    #expect(error("goto", "https://example.com", "--header", "NoColon") == "--header must be 'Name: Value'")
+    #expect(error("goto", "https://example.com", "--header", ": value") == "--header name must be non-empty and contain no spaces")
+    #expect(error("goto", "https://example.com", "--header", "Bad Name: value") == "--header name must be non-empty and contain no spaces")
+    #expect(error("goto", "https://example.com", "--header", "X-A: 1\r\nX-Evil: 2") == "--header must not contain CR or LF")
+    #expect(error("goto", "https://example.com", "--header", "X-A: 1\nX-Evil: 2") == "--header must not contain CR or LF")
+}
+
+@Test func basicAuthAcceptsInlineOrSecretSource() throws {
+    let inline = try run("goto", "https://example.com", "--basic-auth", "alice:s3cr3t:extra")
+    #expect(inline.options["basic-auth"] == nil)
+    #expect(inline.options["basic-auth-user"] == "alice")
+    #expect(inline.options["basic-auth-password"] == "s3cr3t:extra")
+
+    let viaCmd = try run("open", "https://example.com", "--basic-auth", "alice", "--secret-cmd", "pass show site")
+    #expect(viaCmd.options["basic-auth-user"] == "alice")
+    #expect(viaCmd.options["basic-auth-password"] == nil)
+    #expect(viaCmd.secretCommand == "pass show site")
+
+    let viaFile = try run("goto", "https://example.com", "--basic-auth=bob", "--secret-file", "pw.txt")
+    #expect(viaFile.options["basic-auth-user"] == "bob")
+    #expect(viaFile.secretFile == "pw.txt")
+
+    #expect(error("goto", "https://example.com", "--basic-auth", "alice:pw", "--secret-cmd", "x")
+        == "--basic-auth has a password and --secret-cmd/--secret-file gives another; use one")
+    #expect(error("goto", "https://example.com", "--basic-auth", "alice")
+        == "--basic-auth needs a password: user:pass, or --basic-auth user with --secret-cmd/--secret-file")
+    #expect(error("goto", "https://example.com", "--basic-auth", ":pw") == "--basic-auth username cannot be empty")
+    #expect(error("goto", "https://example.com", "--basic-auth", "alice:") == "--basic-auth password cannot be empty")
+    #expect(error("goto", "https://example.com", "--basic-auth", "alice:pw\r\n") == "--basic-auth cannot contain CR or LF")
+    #expect(error("goto", "https://example.com", "--secret-file", "pw.txt")
+        == "--secret-cmd/--secret-file on goto requires --basic-auth <user>")
+    #expect(error("open", "--secret-cmd", "pass")
+        == "--secret-cmd/--secret-file on open requires --basic-auth <user>")
+}
+
+@Test func markdownAllAndEvalTargetParse() throws {
+    let mdAll = try run("markdown", "--all")
+    #expect(mdAll.command == "markdown")
+    #expect(mdAll.options["all"] == "")
+    #expect(mdAll.args.isEmpty)
+
+    let mdTarget = try run("markdown", "e12", "--all")
+    #expect(mdTarget.args == ["e12"])
+    #expect(mdTarget.options["all"] == "")
+
+    let evalPlain = try run("eval", "document.title")
+    #expect(evalPlain.command == "eval")
+    #expect(evalPlain.args == ["document.title"])
+
+    let evalTarget = try run("eval", "(el) => el.textContent", "e12")
+    #expect(evalTarget.command == "eval")
+    #expect(evalTarget.args == ["(el) => el.textContent", "e12"])
+
+    let jsTarget = try run("js", "(el) => el.id", "role=button[name=\"Save\"]")
+    #expect(jsTarget.command == "eval")
+    #expect(jsTarget.args == ["(el) => el.id", "role=button[name=\"Save\"]"])
+
+    #expect(error("eval") == "usage: autoweb eval <script> [target]")
+    #expect(error("eval", "a", "b", "c") == "usage: autoweb eval <script> [target]")
 }

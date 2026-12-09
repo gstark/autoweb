@@ -60,6 +60,38 @@ public enum Snapshot {
         return out.joined(separator: "\n")
     }
 
+    /// Convenience label alias for `diff(from:to:)`.
+    public static func diff(before: String, after: String) -> String? {
+        diff(from: before, to: after)
+    }
+
+    /// Concise `### Changes` section summarizing snapshot diff (capped at `maxDiffLines`) and any fetches;
+    /// returns `nil` when neither the DOM tree nor network fetches changed.
+    public static func changesSection(
+        before: String,
+        after: String,
+        fetches: [String] = [],
+        maxDiffLines: Int = 20
+    ) -> Section? {
+        let treeDiff = diff(from: before, to: after)
+        guard treeDiff != nil || !fetches.isEmpty else { return nil }
+        var parts: [String] = []
+        if let treeDiff {
+            let lines = Output.lines(treeDiff)
+            let cap = Swift.max(maxDiffLines, 1)
+            if lines.count > cap {
+                let kept = lines.prefix(cap).map(String.init)
+                parts.append((kept + ["- (\(lines.count - cap) more lines; snapshot to see the full tree)"]).joined(separator: "\n"))
+            } else {
+                parts.append(treeDiff)
+            }
+        }
+        if !fetches.isEmpty {
+            parts.append("- Fetches: " + fetches.joined(separator: ", "))
+        }
+        return Section("Changes", parts.joined(separator: "\n"), context: true)
+    }
+
     /// The role and name a snapshot line gives its ref ("button \"Save\"", "e12"); nil for a line without a ref.
     /// Quoted names and values are skipped whole, so page text quoting "[ref=e3]" can't claim e3. A scanner, not a
     /// Regex: a 50,000-line snapshot took 9 s through Swift's Regex.

@@ -75,7 +75,30 @@ import AutowebCore
     """
     #expect(Snapshot.diff(from: old, to: new) == "  - main\n    - list\n+     - listitem \"Pear\"")
     #expect(Snapshot.diff(from: old, to: old) == nil)
+    #expect(Snapshot.diff(before: old, after: old.replacingOccurrences(of: "[ref=e5]", with: "[ref=e5] [focused]")) == nil)
     #expect(Snapshot.diff(from: "", to: "- a") == "+ - a")
+}
+
+@Test func snapshotChangesSectionSummarizesAndCapsDiffAndFetches() throws {
+    let base = "- main\n  - button \"Save\" [ref=e1]"
+    let focusedOnly = "- main\n  - button \"Save\" [ref=e1] [focused]"
+    #expect(Snapshot.changesSection(before: base, after: focusedOnly) == nil)
+
+    let updated = "- main\n  - button \"Save\" [ref=e1]\n  - text: \"Saved\""
+    let section = try #require(Snapshot.changesSection(before: base, after: updated, fetches: ["POST /api/save 200"]))
+    #expect(section.title == "Changes")
+    #expect(section.key == "changes")
+    #expect(section.context)
+    #expect(section.text.contains("+   - text: \"Saved\""))
+    #expect(section.text.contains("- Fetches: POST /api/save 200"))
+
+    let manyLines = (1...30).map { "- text: \"line \($0)\"" }.joined(separator: "\n")
+    let capped = try #require(Snapshot.changesSection(before: "", after: manyLines, maxDiffLines: 5))
+    #expect(Output.lines(capped.text).count == 6)
+    #expect(capped.text.hasSuffix("- (25 more lines; snapshot to see the full tree)"))
+
+    let fetchesOnly = try #require(Snapshot.changesSection(before: base, after: base, fetches: ["GET /api/ping 200"]))
+    #expect(fetchesOnly.text == "- Fetches: GET /api/ping 200")
 }
 
 @Test func snapshotFindKeepsMatchesWithAncestorsAndFollowers() throws {

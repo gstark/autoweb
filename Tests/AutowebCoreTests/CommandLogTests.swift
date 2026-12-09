@@ -61,3 +61,34 @@ private func entry(_ request: Request, ok: Bool = true, error: String? = nil) th
     #expect(CommandLog.scrub("failed at https://u:pw@proxy.example:8080") == "failed at https://u:<hidden>@proxy.example:8080")
     #expect(CommandLog.scrub("timed out after 5 s") == "timed out after 5 s")
 }
+
+@Test func headersAndBasicAuthAreScrubbedInLogAndErrors() throws {
+    let headersJSON = #"["Authorization: Bearer supersecret123","X-Api-Key: tok_99999"]"#
+    let req = Request(
+        workspace: "w",
+        command: "goto",
+        args: ["https://api.example/v1"],
+        options: [
+            "headers": headersJSON,
+            "basic-auth-user": "alice",
+            "basic-auth-password": "my-secret-password",
+        ]
+    )
+    let e = try entry(req, ok: false, error: "rejected X-Api-Key: tok_99999 and my-secret-password")
+    let options = try #require(e["options"] as? [String: String])
+    #expect(options["headers"] == "<hidden>")
+    #expect(options["basic-auth-user"] == "<hidden>")
+    #expect(options["basic-auth-password"] == "<hidden>")
+    let err = try #require(e["error"] as? String)
+    #expect(!err.contains("tok_99999"))
+    #expect(!err.contains("my-secret-password"))
+    #expect(!err.contains("supersecret123"))
+
+    let rawBasic = try entry(
+        Request(workspace: "w", command: "goto", args: ["https://example.com"], options: ["basic-auth": "bob:hunter2"]),
+        ok: false,
+        error: "auth failed for hunter2"
+    )
+    #expect((rawBasic["options"] as? [String: String])?["basic-auth"] == "<hidden>")
+    #expect(!(rawBasic["error"] as? String ?? "").contains("hunter2"))
+}

@@ -89,9 +89,16 @@ if invocation.secretCommand != nil || invocation.secretFile != nil {
     if invocation.command == "fill" {
         invocation.args.append(secret)
         invocation.options["secret"] = ""
+    } else if invocation.command == "open" || invocation.command == "goto" {
+        invocation.options["basic-auth-password"] = secret
     } else {
         invocation.options["proxy-password"] = secret
     }
+}
+
+// Inline --basic-auth passwords are also redacted from replies and errors.
+if let password = invocation.options["basic-auth-password"] {
+    secrets.insert(password)
 }
 
 // The password travels as an option and the URL argument keeps none, because the app's command log keeps arguments.

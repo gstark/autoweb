@@ -41,6 +41,19 @@ public enum CommandLog {
                 } else {
                     shown[option.key] = SecretRedactor.mask
                     replacements.append((option.value, SecretRedactor.mask))
+                    // Repeatable headers travel as a JSON array; also scrub each header and its value if echoed in an error.
+                    if option.key == "headers" {
+                        for header in CLIParser.decodeHeaders(option.value) where !header.isEmpty {
+                            replacements.append((header, SecretRedactor.mask))
+                            if let colon = header.firstIndex(of: ":") {
+                                let val = header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                                if val.count >= 4 { replacements.append((val, SecretRedactor.mask)) }
+                            }
+                        }
+                    } else if option.key == "basic-auth", let colon = option.value.firstIndex(of: ":") {
+                        let password = String(option.value[option.value.index(after: colon)...])
+                        if !password.isEmpty { replacements.append((password, SecretRedactor.mask)) }
+                    }
                 }
             }
         }
