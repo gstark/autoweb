@@ -1,0 +1,337 @@
+import Darwin
+import Foundation
+import Testing
+import AutowebCore
+
+// MARK: CLI link
+
+private let newHelper = "/Applications/Autoweb.app/Contents/Helpers/autoweb"
+private let oldHelper = "/Users/x/Old/Autoweb.app/Contents/Helpers/autoweb"
+
+private func linkTarget(_ path: String) -> String? { try? FileManager.default.destinationOfSymbolicLink(atPath: path) }
+
+@Test func linkStateTellsOursFromTheirs() throws {
+    let dir = TempDir("li-state")
+    defer { dir.cleanup() }
+    let fm = FileManager.default
+    #expect(LinkInstall.state(at: dir.file("none").path) == .missing)
+    try fm.createSymbolicLink(atPath: dir.file("ours").path, withDestinationPath: newHelper)
+    #expect(LinkInstall.state(at: dir.file("ours").path) == .ours(target: newHelper))
+    try fm.createSymbolicLink(atPath: dir.file("dev").path, withDestinationPath: "/tmp/checkout/.build/autoweb")
+    #expect(LinkInstall.state(at: dir.file("dev").path) == .foreign("a link to /tmp/checkout/.build/autoweb"))
+    try Data().write(to: dir.file("file"))
+    #expect(LinkInstall.state(at: dir.file("file").path) == .foreign("a file"))
+    try fm.createDirectory(at: dir.file("folder"), withIntermediateDirectories: false)
+    #expect(LinkInstall.state(at: dir.file("folder").path) == .foreign("a folder"))
+    // A dangling link of ours is still ours: lstat, never a read through it.
+    try fm.createSymbolicLink(atPath: dir.file("gone").path, withDestinationPath: "/nowhere/Autoweb.app/Contents/Helpers/autoweb")
+    #expect(LinkInstall.state(at: dir.file("gone").path) == .ours(target: "/nowhere/Autoweb.app/Contents/Helpers/autoweb"))
+}
+
+@Test func defaultPathsPointAtTheBundleAndAgentFolders() {
+    let home = URL(fileURLWithPath: "/Users/someone")
+    #expect(LinkInstall.systemCLIPath == "/usr/local/bin/autoweb")
+    #expect(LinkInstall.userCLIPath(home: home) == "/Users/someone/.local/bin/autoweb")
+    #expect(LinkInstall.helper(inBundle: "/Applications/Autoweb.app") == newHelper)
+    #expect(LinkInstall.skillPaths(home: home) == [
+        "/Users/someone/.claude/skills/autoweb/SKILL.md",
+        "/Users/someone/.codex/skills/autoweb/SKILL.md",
+    ])
+}
+
+@Test func cliInstallCreatesTheFolderAndLinks() throws {
+    let dir = TempDir("li-new")
+    defer { dir.cleanup() }
+    let link = dir.file("home/.local/bin/autoweb").path
+    #expect(try LinkInstall.installCLI(helper: newHelper, at: link) == .installed)
+    #expect(linkTarget(link) == newHelper)
+    #expect(try LinkInstall.installCLI(helper: newHelper, at: link) == .alreadyInstalled)
+    // No temporary link is left next to it.
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.file("home/.local/bin").path) == ["autoweb"])
+}
+
+@Test func cliInstallReplacesAnOlderBundleLink() throws {
+    let dir = TempDir("li-old")
+    defer { dir.cleanup() }
+    let link = dir.file("autoweb").path
+    try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: oldHelper)
+    #expect(try LinkInstall.installCLI(helper: newHelper, at: link) == .replaced)
+    #expect(linkTarget(link) == newHelper)
+}
+
+@Test func cliInstallRefusesForeignFilesUnlessForced() throws {
+    let dir = TempDir("li-foreign")
+    defer { dir.cleanup() }
+    let file = dir.file("autoweb").path
+    try Data("#!/bin/sh\n".utf8).write(to: URL(fileURLWithPath: file))
+    #expect(throws: Failure("\(file) is a file, not autoweb's; left alone (--force replaces it)")) {
+        try LinkInstall.installCLI(helper: newHelper, at: file)
+    }
+    #expect(try String(contentsOfFile: file, encoding: .utf8) == "#!/bin/sh\n")
+    #expect(try LinkInstall.installCLI(helper: newHelper, at: file, force: true) == .replaced)
+    #expect(linkTarget(file) == newHelper)
+
+    let devLink = dir.file("dev").path
+    try FileManager.default.createSymbolicLink(atPath: devLink, withDestinationPath: "/tmp/checkout/.build/autoweb")
+    #expect(throws: Failure.self) { try LinkInstall.installCLI(helper: newHelper, at: devLink) }
+    #expect(linkTarget(devLink) == "/tmp/checkout/.build/autoweb")
+    #expect(try LinkInstall.installCLI(helper: newHelper, at: devLink, force: true) == .replaced)
+    #expect(linkTarget(devLink) == newHelper)
+}
+
+@Test func cliInstallNeverReplacesAFolder() throws {
+    let dir = TempDir("li-folder")
+    defer { dir.cleanup() }
+    let folder = dir.file("autoweb")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    try Data("keep".utf8).write(to: folder.appendingPathComponent("inside"))
+    #expect(throws: Failure("\(folder.path) is a folder; not replaced")) {
+        try LinkInstall.installCLI(helper: newHelper, at: folder.path, force: true)
+    }
+    #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("inside").path))
+}
+
+@Test func cliInstallRefusesTransientAndRelativeHelpers() throws {
+    let dir = TempDir("li-transient")
+    defer { dir.cleanup() }
+    let link = dir.file("autoweb").path
+    #expect(LinkInstall.isTransient("/private/var/folders/x/T/AppTranslocation/ABC/d/Autoweb.app/Contents/Helpers/autoweb"))
+    #expect(LinkInstall.isTransient("/Volumes/Autoweb/Autoweb.app/Contents/Helpers/autoweb"))
+    #expect(!LinkInstall.isTransient(newHelper))
+    #expect(throws: Failure.self) { try LinkInstall.installCLI(helper: "/Volumes/Autoweb/Autoweb.app/Contents/Helpers/autoweb", at: link) }
+    #expect(throws: Failure.self) { try LinkInstall.installCLI(helper: "Autoweb.app/Contents/Helpers/autoweb", at: link) }
+    #expect(LinkInstall.state(at: link) == .missing)
+}
+
+@Test func cliInstallReportsAReadOnlyFolder() throws {
+    let dir = TempDir("li-readonly")
+    defer {
+        chmod(dir.file("bin").path, 0o755)
+        dir.cleanup()
+    }
+    try FileManager.default.createDirectory(at: dir.file("bin"), withIntermediateDirectories: false)
+    chmod(dir.file("bin").path, 0o555)
+    let link = dir.file("bin/autoweb").path
+    #expect(throws: Failure("could not link \(link): Permission denied")) { try LinkInstall.installCLI(helper: newHelper, at: link) }
+    #expect(LinkInstall.state(at: link) == .missing)
+}
+
+// MARK: Skill
+
+@Test func skillInstallWritesTheSkillOnce() throws {
+    let dir = TempDir("li-skill")
+    defer { dir.cleanup() }
+    let home = dir.url
+    for path in LinkInstall.skillPaths(home: home) {
+        #expect(try LinkInstall.installSkill(at: path) == .installed)
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == SkillContent.markdown)
+        #expect(try LinkInstall.installSkill(at: path) == .alreadyInstalled)
+    }
+}
+
+@Test func skillInstallReplacesAnOlderAutowebSkill() throws {
+    let dir = TempDir("li-skill-old")
+    defer { dir.cleanup() }
+    let path = dir.file("SKILL.md").path
+    try Data("---\nname: autoweb\ndescription: old\n---\n\nold text\n".utf8).write(to: URL(fileURLWithPath: path))
+    #expect(try LinkInstall.installSkill(at: path) == .replaced)
+    #expect(try String(contentsOfFile: path, encoding: .utf8) == SkillContent.markdown)
+
+    // A link into an Autoweb.app is ours too, and is replaced by a file without following it.
+    try FileManager.default.removeItem(atPath: path)
+    try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: "/nowhere/Autoweb.app/Contents/Resources/SKILL.md")
+    #expect(try LinkInstall.installSkill(at: path) == .replaced)
+    #expect(LinkInstall.state(at: path) == .foreign("a file"))
+}
+
+@Test func skillInstallRefusesSomeoneElsesSkillUnlessForced() throws {
+    let dir = TempDir("li-skill-foreign")
+    defer { dir.cleanup() }
+    let path = dir.file("SKILL.md").path
+    let theirs = "---\nname: my-browser\ndescription: mine\n---\n\nname: autoweb\n"
+    try Data(theirs.utf8).write(to: URL(fileURLWithPath: path))
+    #expect(throws: Failure("\(path) is a file autoweb did not write; left alone (--force replaces it)")) {
+        try LinkInstall.installSkill(at: path)
+    }
+    #expect(try String(contentsOfFile: path, encoding: .utf8) == theirs)
+    #expect(try LinkInstall.installSkill(at: path, force: true) == .replaced)
+    #expect(try String(contentsOfFile: path, encoding: .utf8) == SkillContent.markdown)
+
+    // A link elsewhere is never written through.
+    let real = dir.file("real.md").path
+    try Data("real".utf8).write(to: URL(fileURLWithPath: real))
+    let linked = dir.file("linked.md").path
+    try FileManager.default.createSymbolicLink(atPath: linked, withDestinationPath: real)
+    #expect(throws: Failure.self) { try LinkInstall.installSkill(at: linked) }
+    #expect(try LinkInstall.installSkill(at: linked, force: true) == .replaced)
+    #expect(try String(contentsOfFile: real, encoding: .utf8) == "real")
+    #expect(LinkInstall.state(at: linked) == .foreign("a file"))
+}
+
+@Test func skillContentNamesTheCoreCommands() {
+    let text = SkillContent.markdown
+    #expect(text.hasPrefix("---\nname: autoweb\ndescription: "))
+    for needle in ["snapshot", "click", "fill", "-w <name>", "-p <name>", "never takes keyboard focus", "cdp url", "connectOverCDP", "ext load", "--secret-cmd"] {
+        #expect(text.contains(needle), "skill text lacks \(needle)")
+    }
+}
+
+// MARK: SemVer
+
+@Test func semverParses() {
+    #expect(SemVer("1.2.3")?.description == "1.2.3")
+    #expect(SemVer("v1.2.3")?.description == "1.2.3")
+    #expect(SemVer("1.2.3-beta.2+build.7")?.description == "1.2.3-beta.2")
+    #expect(SemVer("1.2.3-rc.1")?.isPrerelease == true)
+    #expect(SemVer("1.2.3")?.isPrerelease == false)
+    for bad in ["", "1.2", "1.2.3.4", "1.x.3", "v", "1.2.3-", "1.2.3-a..b", "-1.2.3", "1.2.3-a$b", "１.2.3"] {
+        #expect(SemVer(bad) == nil, "\(bad) parsed")
+    }
+}
+
+@Test func semverOrdersBySpec() {
+    // The order given in the SemVer 2.0 specification, section 11.
+    let ordered = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+                   "1.0.0-rc.1", "1.0.0", "1.0.1", "1.1.0", "1.10.0", "2.0.0"].map { SemVer($0)! }
+    for (a, b) in zip(ordered, ordered.dropFirst()) {
+        #expect(a < b, "\(a) < \(b)")
+        #expect(!(b < a), "\(b) !< \(a)")
+    }
+    #expect(SemVer("v1.0.0+a") == SemVer("1.0.0+b"))
+}
+
+@Test func isNewerComparesVersions() {
+    #expect(UpdatePolicy.isNewer("v0.2.0", than: "0.1.0"))
+    #expect(UpdatePolicy.isNewer("0.1.10", than: "0.1.9"))
+    #expect(UpdatePolicy.isNewer("1.0.0", than: "1.0.0-rc.1"))
+    #expect(!UpdatePolicy.isNewer("1.0.0-rc.1", than: "1.0.0"))
+    #expect(!UpdatePolicy.isNewer("0.1.0", than: "v0.1.0"))
+    #expect(!UpdatePolicy.isNewer("0.0.9", than: "0.1.0"))
+    #expect(!UpdatePolicy.isNewer("nightly", than: "0.1.0"))
+    #expect(!UpdatePolicy.isNewer("0.2.0", than: "garbage"))
+}
+
+// MARK: Release JSON
+
+private let sha = String(repeating: "ab", count: 32)
+private let download = "https://github.com/gstark/autoweb/releases/download/v0.2.0"
+
+private func releaseJSON(tag: String = "v0.2.0", draft: Bool = false, assets: [[String: String]]) -> Data {
+    try! JSONSerialization.data(withJSONObject: ["tag_name": tag, "draft": draft, "prerelease": false, "assets": assets])
+}
+
+@Test func releaseParsesTheDiskImageAndChecksums() throws {
+    let json = releaseJSON(assets: [
+        ["name": "Autoweb.dmg", "browser_download_url": "\(download)/Autoweb.dmg", "digest": "sha256:\(sha.uppercased())"],
+        ["name": "Autoweb.dmg.sha256", "browser_download_url": "\(download)/Autoweb.dmg.sha256"],
+        ["name": "notes.txt", "browser_download_url": "\(download)/notes.txt"],
+    ])
+    let release = try UpdatePolicy.parseRelease(json)
+    #expect(release.tag == "v0.2.0")
+    #expect(release.version == SemVer("0.2.0"))
+    #expect(release.dmgURL.absoluteString == "\(download)/Autoweb.dmg")
+    #expect(release.sha256URL?.absoluteString == "\(download)/Autoweb.dmg.sha256")
+    #expect(release.checksum == sha)
+}
+
+@Test func releaseNeedsOneChecksumSource() throws {
+    let sidecarOnly = try UpdatePolicy.parseRelease(releaseJSON(assets: [
+        ["name": "Autoweb.dmg", "browser_download_url": "\(download)/Autoweb.dmg"],
+        ["name": "Autoweb.dmg.sha256", "browser_download_url": "\(download)/Autoweb.dmg.sha256"],
+    ]))
+    #expect(sidecarOnly.checksum == nil && sidecarOnly.sha256URL != nil)
+
+    let digestOnly = try UpdatePolicy.parseRelease(releaseJSON(assets: [
+        ["name": "Autoweb.dmg", "browser_download_url": "\(download)/Autoweb.dmg", "digest": "sha256:\(sha)"],
+    ]))
+    #expect(digestOnly.checksum == sha && digestOnly.sha256URL == nil)
+
+    #expect(throws: Failure("release v0.2.0 has no SHA-256 checksum for Autoweb.dmg; not installed")) {
+        try UpdatePolicy.parseRelease(releaseJSON(assets: [["name": "Autoweb.dmg", "browser_download_url": "\(download)/Autoweb.dmg"]]))
+    }
+    #expect(throws: Failure.self) {
+        try UpdatePolicy.parseRelease(releaseJSON(assets: [
+            ["name": "Autoweb.dmg", "browser_download_url": "\(download)/Autoweb.dmg", "digest": "md5:abc"],
+        ]))
+    }
+}
+
+@Test func releaseRefusesBadShapes() {
+    let dmg = ["name": "Autoweb.dmg", "browser_download_url": "\(download)/Autoweb.dmg", "digest": "sha256:\(sha)"]
+    #expect(throws: Failure("release v0.2.0 is a draft")) { try UpdatePolicy.parseRelease(releaseJSON(draft: true, assets: [dmg])) }
+    #expect(throws: Failure("release tag nightly is not a version")) { try UpdatePolicy.parseRelease(releaseJSON(tag: "nightly", assets: [dmg])) }
+    #expect(throws: Failure("release v0.2.0 has 0 disk images; expected one")) { try UpdatePolicy.parseRelease(releaseJSON(assets: [])) }
+    var second = dmg
+    second["name"] = "Autoweb-arm64.dmg"
+    #expect(throws: Failure("release v0.2.0 has 2 disk images; expected one")) { try UpdatePolicy.parseRelease(releaseJSON(assets: [dmg, second])) }
+    #expect(throws: Failure.self) { try UpdatePolicy.parseRelease(Data("not json".utf8)) }
+    #expect(throws: Failure.self) { try UpdatePolicy.parseRelease(Data("{\"tag_name\": \"v1.0.0\"}".utf8)) }
+}
+
+@Test func releaseRefusesForeignAssetURLs() {
+    for bad in ["http://github.com/gstark/autoweb/releases/download/v0.2.0/Autoweb.dmg",
+                "https://evil.example/gstark/autoweb/releases/download/v0.2.0/Autoweb.dmg",
+                "https://github.com/someone/autoweb/releases/download/v0.2.0/Autoweb.dmg"] {
+        let json = releaseJSON(assets: [["name": "Autoweb.dmg", "browser_download_url": bad, "digest": "sha256:\(sha)"]])
+        #expect(throws: Failure.self, "\(bad) accepted") { try UpdatePolicy.parseRelease(json) }
+    }
+    let badSidecar = releaseJSON(assets: [
+        ["name": "Autoweb.dmg", "browser_download_url": "\(download)/Autoweb.dmg", "digest": "sha256:\(sha)"],
+        ["name": "Autoweb.dmg.sha256", "browser_download_url": "https://evil.example/x.sha256"],
+    ])
+    #expect(throws: Failure.self) { try UpdatePolicy.parseRelease(badSidecar) }
+}
+
+@Test func assetURLValidationAllowsOnlyGitHubHTTPS() throws {
+    #expect(UpdatePolicy.repository == "gstark/autoweb")
+    #expect(UpdatePolicy.latestReleaseURL.absoluteString == "https://api.github.com/repos/gstark/autoweb/releases/latest")
+    for good in ["\(download)/Autoweb.dmg",
+                 "https://GitHub.com/gstark/autoweb/releases/download/v0.2.0/Autoweb.dmg",
+                 "https://objects.githubusercontent.com/github-production-release-asset/1/2?X-Amz-Signature=x",
+                 "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r"] {
+        #expect(throws: Never.self) { try UpdatePolicy.validateAssetURL(URL(string: good)!) }
+    }
+    for bad in ["http://objects.githubusercontent.com/x",
+                "ftp://github.com/gstark/autoweb/releases/download/v1/a.dmg",
+                "https://github.com.evil.example/gstark/autoweb/releases/download/v1/a.dmg",
+                "https://evilgithub.com/gstark/autoweb/releases/download/v1/a.dmg",
+                "https://api.github.com/gstark/autoweb/releases/download/v1/a.dmg",
+                "https://user:pw@github.com/gstark/autoweb/releases/download/v1/a.dmg",
+                "https://github.com:8443/gstark/autoweb/releases/download/v1/a.dmg",
+                "https://github.com/gstark/autoweb/archive/main.zip",
+                "file:///tmp/Autoweb.dmg"] {
+        #expect(throws: Failure.self, "\(bad) accepted") { try UpdatePolicy.validateAssetURL(URL(string: bad)!) }
+    }
+}
+
+// MARK: Checksums
+
+@Test func checksumFilesParse() {
+    #expect(UpdatePolicy.parseChecksumFile("\(sha)\n") == sha)
+    #expect(UpdatePolicy.parseChecksumFile("\(sha.uppercased())  Autoweb.dmg\n") == sha)
+    #expect(UpdatePolicy.parseChecksumFile("") == nil)
+    #expect(UpdatePolicy.parseChecksumFile("abc  Autoweb.dmg") == nil)
+}
+
+@Test func checksumVerification() throws {
+    let data = Data("hello".utf8)
+    let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    #expect(UpdatePolicy.sha256Hex(of: data) == digest)
+
+    let dir = TempDir("li-sha")
+    defer { dir.cleanup() }
+    try data.write(to: dir.file("a.dmg"))
+    #expect(try UpdatePolicy.sha256Hex(ofFileAt: dir.file("a.dmg").path) == digest)
+    #expect(throws: Failure.self) { try UpdatePolicy.sha256Hex(ofFileAt: dir.file("missing").path) }
+
+    #expect(throws: Never.self) { try UpdatePolicy.verifyChecksum(expectedHex: " \(digest.uppercased())\n", actualHex: digest) }
+    #expect(throws: Failure("checksum mismatch: expected \(sha), got \(digest); the download was not installed")) {
+        try UpdatePolicy.verifyChecksum(expectedHex: sha, actualHex: digest)
+    }
+    #expect(throws: Failure("the expected checksum is not a SHA-256 hex digest")) {
+        try UpdatePolicy.verifyChecksum(expectedHex: "", actualHex: digest)
+    }
+    #expect(throws: Failure("the computed checksum is not a SHA-256 hex digest")) {
+        try UpdatePolicy.verifyChecksum(expectedHex: digest, actualHex: String(digest.dropLast()) + "g")
+    }
+}
