@@ -1,7 +1,8 @@
 import Foundation
 
-/// A fresh folder under /tmp/aw-core-test-*, removed by `cleanup`. Tests never touch the person's real root.
-struct TempDir {
+/// A fresh folder under /tmp/aw-core-test-*, removed automatically on deinit (and idempotently via `cleanup()`).
+/// Tests never touch the person's real root.
+final class TempDir: Sendable {
     let url: URL
     var path: String { url.path }
 
@@ -9,6 +10,8 @@ struct TempDir {
         url = URL(fileURLWithPath: "/tmp/aw-core-test-\(label)-\(UUID().uuidString.prefix(8))")
         try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
+
+    deinit { cleanup() }
 
     func file(_ name: String) -> URL { url.appendingPathComponent(name) }
 

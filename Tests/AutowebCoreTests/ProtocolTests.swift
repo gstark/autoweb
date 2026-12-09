@@ -16,10 +16,10 @@ private final class AtomicBool: @unchecked Sendable {
 
 @Test func socketRoundTripCarriesRequestAndResponse() throws {
     let path = tempSocketPath("rt")
-    defer { unlink(path) }
-    try SocketServer.serve(path: path) { request in
+    let handle = try SocketServer.serve(path: path) { request in
         Response(ok: true, sections: [.bare("\(request.workspace)|\(request.profile ?? "-")|\(request.command)|\(request.args.joined(separator: ","))")])
     }
+    defer { handle.stop() }
     let request = Request(workspace: "w1", profile: "work", command: "tab new", args: ["https://example.com"], options: [:])
     let response = SocketClient.send(request, path: path, timeout: 5)
     #expect(response?.ok == true)
@@ -28,22 +28,20 @@ private final class AtomicBool: @unchecked Sendable {
 
 @Test func socketFileIsOwnerOnly() throws {
     let path = tempSocketPath("perm")
-    defer { unlink(path) }
-    try SocketServer.serve(path: path) { _ in Response(ok: true, sections: []) }
-    var st = stat()
-    #expect(lstat(path, &st) == 0)
-    #expect(st.st_mode & 0o777 == 0o600)
+    let handle = try SocketServer.serve(path: path) { _ in Response(ok: true, sections: []) }
+    defer { handle.stop() }
+    #expect(mode(path) == 0o600)
     #expect(SocketClient.isServing(path))
 }
 
 @Test func oversizedRequestIsRejectedWithoutRunningHandler() throws {
     let path = tempSocketPath("size")
-    defer { unlink(path) }
     let called = AtomicBool()
-    try SocketServer.serve(path: path, maxRequestBytes: 1024) { _ in
+    let handle = try SocketServer.serve(path: path, maxRequestBytes: 1024) { _ in
         called.set()
         return Response(ok: true, sections: [])
     }
+    defer { handle.stop() }
     let request = Request(workspace: "w", command: "state load", args: [String(repeating: "a", count: 4096)], options: [:])
     let response = SocketClient.send(request, path: path, timeout: 5)
     #expect(!called.get())
@@ -53,8 +51,8 @@ private final class AtomicBool: @unchecked Sendable {
 
 @Test func slowClientTimesOut() throws {
     let path = tempSocketPath("slow")
-    defer { unlink(path) }
-    try SocketServer.serve(path: path, readTimeout: .milliseconds(300)) { _ in Response(ok: true, sections: []) }
+    let handle = try SocketServer.serve(path: path, readTimeout: .milliseconds(300)) { _ in Response(ok: true, sections: []) }
+    defer { handle.stop() }
     guard let fd = SocketClient.connect(path) else {
         Issue.record("could not connect")
         return
@@ -71,8 +69,8 @@ private final class AtomicBool: @unchecked Sendable {
 
 @Test func malformedRequestGetsAnError() throws {
     let path = tempSocketPath("bad")
-    defer { unlink(path) }
-    try SocketServer.serve(path: path) { _ in Response(ok: true, sections: []) }
+    let handle = try SocketServer.serve(path: path) { _ in Response(ok: true, sections: []) }
+    defer { handle.stop() }
     guard let fd = SocketClient.connect(path) else {
         Issue.record("could not connect")
         return
@@ -99,19 +97,27 @@ private final class AtomicBool: @unchecked Sendable {
 }
 
 @Test func lockOwnershipIsExclusive() throws {
-    let dir = "/tmp/aw-core-test-lock-\(UUID().uuidString.prefix(8))"
-    defer { try? FileManager.default.removeItem(atPath: dir) }
-    let socket = dir + "/autoweb.sock"
+    let dir = TempDir("lock")
+    defer { dir.cleanup() }
+    let socket = dir.file("autoweb.sock").path
     let first = Autoweb.lockOwnership(of: socket)
     #expect(first != nil)
     #expect(Autoweb.lockOwnership(of: socket) == nil)
-    var st = stat()
-    #expect(stat(socket + ".lock", &st) == 0)
-    #expect(st.st_mode & 0o777 == 0o600)
+    #expect(mode(socket + ".lock") == 0o600)
     if let first { close(first) }
     let again = Autoweb.lockOwnership(of: socket)
     #expect(again != nil)
     if let again { close(again) }
+}
+
+@Test func tempDirRemovesDirectoryOnDeinit() throws {
+    let dirPath: String = try {
+        let dir = TempDir("raii")
+        try Data("probe".utf8).write(to: dir.file("file.txt"))
+        #expect(FileManager.default.fileExists(atPath: dir.path))
+        return dir.path
+    }()
+    #expect(!FileManager.default.fileExists(atPath: dirPath))
 }
 
 @Test func pathsAndRootResolution() {

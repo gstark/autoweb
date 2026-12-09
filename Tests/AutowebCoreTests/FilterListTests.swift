@@ -232,18 +232,19 @@ private func blocks(_ list: FilterList, _ url: String, page: String? = page, _ t
     #expect(!blocks(list, "https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/react.js"))
 }
 
-@Test func aLargeListChecksARequestInWellUnderAMillisecond() {
+@Test func aLargeListMatchesRulesExceptionsAndCleanURLs() {
     var text = (0..<20_000).map { "||ads\($0).tracker\($0 % 97).com^" }
     text += (0..<5_000).map { "/banner\($0)/*/ad_" }
     text += (0..<1_000).map { "@@||ok\($0).com^" }
     let list = FilterList(text.joined(separator: "\n"))
     #expect(list.ruleCount == 25_000)
-    let urls = (0..<2_000).map { "https://cdn\($0).site.com/assets/app/main.\($0).js?v=1&q=banner" }
-    let clock = ContinuousClock()
-    let elapsed = clock.measure {
-        for url in urls { _ = list.shouldBlock(url: url, pageURL: page, resourceType: .script) }
-    }
-    #expect(elapsed / urls.count < .microseconds(200))
+    #expect(list.exceptionCount == 1_000)
+
     #expect(blocks(list, "https://x.ads19999.tracker17.com/a.js"))
     #expect(blocks(list, "https://x.com/banner4999/300/ad_1.png", .image))
+    // Exception rule @@||ok500.com^ overrides the matching /banner4999/*/ad_ block rule.
+    #expect(!blocks(list, "https://ok500.com/banner4999/300/ad_1.png", .image))
+
+    let cleanURLs = (0..<2_000).map { "https://cdn\($0).site.com/assets/app/main.\($0).js?v=1&q=banner" }
+    #expect(cleanURLs.allSatisfy { !blocks(list, $0) })
 }

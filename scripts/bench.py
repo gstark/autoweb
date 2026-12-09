@@ -26,6 +26,7 @@ import http.server
 import json
 import os
 import platform
+import plistlib
 import shlex
 import shutil
 import signal
@@ -458,53 +459,90 @@ def measure_ops(
     result.process_count = peak_procs
 
 
-def benchmark_autoweb(
-    binary: str,
-    base_url: str,
-    root_dir: str,
+def autoweb_frame_key(root_dir: str) -> str:
+    """Compute the UserDefaults windowFrame key matching MainWindow.frameKey(root:)."""
+    resolved_root = os.path.realpath(root_dir)
+    sanitized = "".join(c if (c.isascii() and c.isalnum()) else "_" for c in resolved_root)
+    return f"autoweb.root.{sanitized}.windowFrame"
+
+
+def read_bundle_id(bundle_contents: Path, default: str = "com.gstark.autoweb") -> str:
+    """Read CFBundleIdentifier from <bundle>/Contents/Info.plist, falling back to default."""
+    plist_path = bundle_contents / "Info.plist"
+    try:
+        with plist_path.open("rb") as f:
+            data = plistlib.load(f)
+        bundle_id = data.get("CFBundleIdentifier")
+        if isinstance(bundle_id, str) and bundle_id:
+            return bundle_id
+    except Exception:
+        pass
+    return default
+
+
+def _bundle_root_discoverer(pattern: str) -> Callable[[], set[int]]:
+    """Return a stateful callback tracking new PIDs whose command matches `pattern`."""
+    before_pids = matching_pids(pattern)
+    launched_roots: set[int] = set()
+
+    def discover() -> set[int]:
+        new_pids = matching_pids(pattern) - before_pids
+        if new_pids:
+            launched_roots.update(new_pids)
+        return launched_roots
+
+    return discover
+
+
+def _close_workspace_app(binary: str, env: dict[str, str]) -> None:
+    subprocess.run([binary, "-w", "bench", "close"], env=env, cwd="/tmp", capture_output=True, check=False)
+    subprocess.run([binary, "quit"], env=env, cwd="/tmp", capture_output=True, check=False)
+
+
+def _run_benchmark(
     *,
+    name: str,
+    command: str,
+    base_url: str,
+    run_cmd: Callable[[list[str]], tuple[float, int, str]],
+    discover_roots: Callable[[], set[int]],
+    teardown: Callable[[], None],
+    post_teardown: Optional[Callable[[], None]] = None,
+    op_prefix: tuple[str, ...] = (),
+    wait_after_open: bool = False,
     warmup: int,
     runs: int,
-    timeout: float,
 ) -> ToolResult:
-    """Benchmark autoweb in an isolated AUTOWEB_ROOT."""
-    resolved = os.path.realpath(binary)
-    result = ToolResult(name="autoweb", command=resolved)
-
-    os.makedirs(root_dir, exist_ok=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("AUTOWEB_")}
-    env["AUTOWEB_ROOT"] = root_dir
-    env["AUTOWEB_INSTANT"] = "1"
-
-    bundle_macos = str(Path(resolved).resolve().parent.parent / "MacOS" / "Autoweb")
-    before_pids = matching_pids(bundle_macos)
-    launched_roots: set[int] = set()
+    """Shared lifecycle runner: cold-open, settle, idle RSS, measure_ops, and teardown."""
+    result = ToolResult(name=name, command=command)
     tracked_all: set[int] = set()
-
-    def run_cmd(args: list[str]) -> tuple[float, int, str]:
-        return run_timed([resolved, *args], env=env, cwd="/tmp", timeout=timeout)
-
-    def discover_roots() -> set[int]:
-        nonlocal launched_roots
-        new_pids = matching_pids(bundle_macos) - before_pids
-        if new_pids:
-            launched_roots |= new_pids
-        return launched_roots
 
     def sample_rss() -> tuple[int, float]:
         nonlocal tracked_all
-        roots = discover_roots()
-        members, mb = collect_process_tree(roots)
+        members, mb = collect_process_tree(discover_roots())
         tracked_all |= members
         return len(members), mb
 
     try:
-        print(f"bench: running autoweb ({resolved}) ...", file=sys.stderr)
-        elapsed, rc, err = run_cmd(["-w", "bench", "open", f"{base_url}/page?n=0"])
-        if rc != 0:
-            result.error = f"open failed: {err}"
-            return result
-        result.cold_open_ms = elapsed
+        print(f"bench: running {name} ({command}) ...", file=sys.stderr)
+        open_args = [*op_prefix, "open", f"{base_url}/page?n=0"]
+        if wait_after_open:
+            t0 = time.perf_counter()
+            _, rc, err = run_cmd(open_args)
+            if rc != 0:
+                result.error = f"open failed: {err}"
+                return result
+            _, rc_wait, err_wait = run_cmd([*op_prefix, "wait", "--load"])
+            if rc_wait != 0:
+                result.error = f"wait --load failed: {err_wait}"
+                return result
+            result.cold_open_ms = (time.perf_counter() - t0) * 1000.0
+        else:
+            elapsed, rc, err = run_cmd(open_args)
+            if rc != 0:
+                result.error = f"open failed: {err}"
+                return result
+            result.cold_open_ms = elapsed
 
         time.sleep(0.5)
         procs, idle_mb = sample_rss()
@@ -515,96 +553,65 @@ def benchmark_autoweb(
             result,
             run_cmd=run_cmd,
             sample_rss=sample_rss,
-            goto_cmd=lambda i: ["-w", "bench", "goto", f"{base_url}/page?n={i}"],
-            snapshot_cmd=lambda: ["-w", "bench", "snapshot"],
-            eval_cmd=lambda: ["-w", "bench", "eval", EVAL_EXPR],
+            goto_cmd=lambda i: [*op_prefix, "goto", f"{base_url}/page?n={i}"],
+            snapshot_cmd=lambda: [*op_prefix, "snapshot"],
+            eval_cmd=lambda: [*op_prefix, "eval", EVAL_EXPR],
             warmup=warmup,
             runs=runs,
         )
     finally:
         sample_rss()
-        subprocess.run([resolved, "-w", "bench", "close"], env=env, cwd="/tmp", capture_output=True, check=False)
-        subprocess.run([resolved, "quit"], env=env, cwd="/tmp", capture_output=True, check=False)
-        terminate_pids(tracked_all | discover_roots(), "autoweb")
+        teardown()
+        terminate_pids(tracked_all | discover_roots(), name)
+        if post_teardown is not None:
+            post_teardown()
     return result
 
 
+def benchmark_autoweb(
+    binary: str, base_url: str, root_dir: str, *, warmup: int, runs: int, timeout: float
+) -> ToolResult:
+    """Benchmark autoweb in an isolated AUTOWEB_ROOT."""
+    resolved = os.path.realpath(binary)
+    os.makedirs(root_dir, exist_ok=True)
+    frame_key = autoweb_frame_key(root_dir)
+    bundle_contents = Path(resolved).resolve().parent.parent
+    bundle_id = read_bundle_id(bundle_contents)
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AUTOWEB_")}
+    env.update(AUTOWEB_ROOT=root_dir, AUTOWEB_INSTANT="1")
+
+    return _run_benchmark(
+        name="autoweb",
+        command=resolved,
+        base_url=base_url,
+        run_cmd=lambda args: run_timed([resolved, *args], env=env, cwd="/tmp", timeout=timeout),
+        discover_roots=_bundle_root_discoverer(str(bundle_contents / "MacOS" / "Autoweb")),
+        teardown=lambda: _close_workspace_app(resolved, env),
+        # Delete the per-root windowFrame key after process exit so app teardown cannot rewrite it.
+        post_teardown=lambda: subprocess.run(["defaults", "delete", bundle_id, frame_key], capture_output=True, check=False),
+        op_prefix=("-w", "bench"),
+        warmup=warmup,
+        runs=runs,
+    )
+
+
 def benchmark_agweb(
-    binary: str,
-    base_url: str,
-    root_dir: str,
-    *,
-    warmup: int,
-    runs: int,
-    timeout: float,
+    binary: str, base_url: str, root_dir: str, *, warmup: int, runs: int, timeout: float
 ) -> ToolResult:
     """Benchmark agweb in an isolated AGWEB_ROOT."""
     resolved = os.path.realpath(binary)
-    result = ToolResult(name="agweb", command=resolved)
-
     os.makedirs(root_dir, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("AGWEB_")}
-    env["AGWEB_ROOT"] = root_dir
-    env["AGWEB_INSTANT"] = "1"
-    env["AGWEB_ADBLOCK_LISTS"] = f"{base_url}/blocklist.txt"
-    env["AGWEB_UPDATE_FEED"] = f"{base_url}/none.json"
-
-    bundle_macos = str(Path(resolved).resolve().parent.parent / "MacOS") + "/"
-    before_pids = matching_pids(bundle_macos)
-    launched_roots: set[int] = set()
-    tracked_all: set[int] = set()
+    env.update(
+        AGWEB_ROOT=root_dir,
+        AGWEB_INSTANT="1",
+        AGWEB_ADBLOCK_LISTS=f"{base_url}/blocklist.txt",
+        AGWEB_UPDATE_FEED=f"{base_url}/none.json",
+    )
     suite = "agweb.root" + root_dir.replace("/", "_")
 
-    def run_cmd(args: list[str]) -> tuple[float, int, str]:
-        return run_timed([resolved, *args], env=env, cwd="/tmp", timeout=timeout)
-
-    def discover_roots() -> set[int]:
-        nonlocal launched_roots
-        new_pids = matching_pids(bundle_macos) - before_pids
-        if new_pids:
-            launched_roots |= new_pids
-        return launched_roots
-
-    def sample_rss() -> tuple[int, float]:
-        nonlocal tracked_all
-        roots = discover_roots()
-        members, mb = collect_process_tree(roots)
-        tracked_all |= members
-        return len(members), mb
-
-    try:
-        print(f"bench: running agweb ({resolved}) ...", file=sys.stderr)
-        t0 = time.perf_counter()
-        _, rc, err = run_cmd(["-w", "bench", "open", f"{base_url}/page?n=0"])
-        if rc != 0:
-            result.error = f"open failed: {err}"
-            return result
-        _, rc_wait, err_wait = run_cmd(["-w", "bench", "wait", "--load"])
-        if rc_wait != 0:
-            result.error = f"wait --load failed: {err_wait}"
-            return result
-        result.cold_open_ms = (time.perf_counter() - t0) * 1000.0
-
-        time.sleep(0.5)
-        procs, idle_mb = sample_rss()
-        result.rss_idle_mb = idle_mb if idle_mb > 0 else None
-        result.process_count = procs
-
-        measure_ops(
-            result,
-            run_cmd=run_cmd,
-            sample_rss=sample_rss,
-            goto_cmd=lambda i: ["-w", "bench", "goto", f"{base_url}/page?n={i}"],
-            snapshot_cmd=lambda: ["-w", "bench", "snapshot"],
-            eval_cmd=lambda: ["-w", "bench", "eval", EVAL_EXPR],
-            warmup=warmup,
-            runs=runs,
-        )
-    finally:
-        sample_rss()
-        subprocess.run([resolved, "-w", "bench", "close"], env=env, cwd="/tmp", capture_output=True, check=False)
-        subprocess.run([resolved, "quit"], env=env, cwd="/tmp", capture_output=True, check=False)
-        terminate_pids(tracked_all | discover_roots(), "agweb")
+    def cleanup_defaults() -> None:
         subprocess.run(["defaults", "delete", suite], capture_output=True, check=False)
         prefs = os.path.expanduser(f"~/Library/Preferences/{suite}.plist")
         if os.path.exists(prefs):
@@ -612,72 +619,47 @@ def benchmark_agweb(
                 os.remove(prefs)
             except OSError:
                 pass
-    return result
+
+    return _run_benchmark(
+        name="agweb",
+        command=resolved,
+        base_url=base_url,
+        run_cmd=lambda args: run_timed([resolved, *args], env=env, cwd="/tmp", timeout=timeout),
+        discover_roots=_bundle_root_discoverer(str(Path(resolved).resolve().parent.parent / "MacOS") + "/"),
+        teardown=lambda: _close_workspace_app(resolved, env),
+        post_teardown=cleanup_defaults,
+        op_prefix=("-w", "bench"),
+        wait_after_open=True,
+        warmup=warmup,
+        runs=runs,
+    )
 
 
 def benchmark_playwright(
-    cmd_parts: list[str],
-    base_url: str,
-    work_dir: str,
-    session: str,
-    *,
-    warmup: int,
-    runs: int,
-    timeout: float,
+    cmd_parts: list[str], base_url: str, work_dir: str, session: str, *, warmup: int, runs: int, timeout: float
 ) -> ToolResult:
     """Benchmark playwright-cli in an isolated named session."""
-    result = ToolResult(name="playwright-cli", command=" ".join(cmd_parts))
     os.makedirs(work_dir, exist_ok=True)
     env = dict(os.environ)
-    tracked_all: set[int] = set()
-
-    def run_cmd(args: list[str]) -> tuple[float, int, str]:
-        return run_timed([*cmd_parts, f"-s={session}", *args], env=env, cwd=work_dir, timeout=timeout)
 
     def discover_roots() -> set[int]:
         me = os.getpid()
-        table = list_processes()
         return {
             pid
-            for pid, (ppid, _, cmd) in table.items()
+            for pid, (ppid, _, cmd) in list_processes().items()
             if pid != me and ppid != me and session in cmd and f"-s={session}" not in cmd
         }
 
-    def sample_rss() -> tuple[int, float]:
-        nonlocal tracked_all
-        roots = discover_roots()
-        members, mb = collect_process_tree(roots)
-        tracked_all |= members
-        return len(members), mb
-
-    try:
-        print(f"bench: running playwright-cli ({' '.join(cmd_parts)}) ...", file=sys.stderr)
-        elapsed, rc, err = run_cmd(["open", f"{base_url}/page?n=0"])
-        if rc != 0:
-            result.error = f"open failed: {err}"
-            return result
-        result.cold_open_ms = elapsed
-
-        time.sleep(0.5)
-        procs, idle_mb = sample_rss()
-        result.rss_idle_mb = idle_mb if idle_mb > 0 else None
-        result.process_count = procs
-
-        measure_ops(
-            result,
-            run_cmd=run_cmd,
-            sample_rss=sample_rss,
-            goto_cmd=lambda i: ["goto", f"{base_url}/page?n={i}"],
-            snapshot_cmd=lambda: ["snapshot"],
-            eval_cmd=lambda: ["eval", EVAL_EXPR],
-            warmup=warmup,
-            runs=runs,
-        )
-    finally:
-        sample_rss()
-        subprocess.run([*cmd_parts, f"-s={session}", "close"], env=env, cwd=work_dir, capture_output=True, check=False)
-        terminate_pids(tracked_all | discover_roots(), "playwright-cli")
-    return result
+    return _run_benchmark(
+        name="playwright-cli",
+        command=" ".join(cmd_parts),
+        base_url=base_url,
+        run_cmd=lambda args: run_timed([*cmd_parts, f"-s={session}", *args], env=env, cwd=work_dir, timeout=timeout),
+        discover_roots=discover_roots,
+        teardown=lambda: subprocess.run([*cmd_parts, f"-s={session}", "close"], env=env, cwd=work_dir, capture_output=True, check=False),
+        warmup=warmup,
+        runs=runs,
+    )
 
 
 def fmt_ms(value: Optional[float], error: Optional[str] = None) -> str:

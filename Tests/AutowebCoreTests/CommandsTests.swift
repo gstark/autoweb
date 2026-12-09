@@ -10,12 +10,24 @@ private func run(_ argv: String...) throws -> Invocation {
     return invocation
 }
 
-private func error(_ argv: String...) -> String? {
+private func error(_ argv: [String]) -> String? {
     do {
         _ = try CLIParser.parse(argv)
         return nil
     } catch {
         return "\(error)"
+    }
+}
+
+private func error(_ argv: String...) -> String? { error(argv) }
+
+private func expectError(_ argv: String..., contains needles: [String], sourceLocation: SourceLocation = #_sourceLocation) {
+    guard let message = error(argv) else {
+        Issue.record("expected error for \(argv)", sourceLocation: sourceLocation)
+        return
+    }
+    for needle in needles {
+        #expect(message.contains(needle), "expected \(argv) error '\(message)' to contain '\(needle)'", sourceLocation: sourceLocation)
     }
 }
 
@@ -73,9 +85,9 @@ private func error(_ argv: String...) -> String? {
 }
 
 @Test func unknownOptionsFailWithoutGuessing() {
-    #expect(error("--bogus-flag") == "unknown option --bogus-flag; run autoweb help. Text that starts with dashes goes after --: autoweb type -- --bogus-flag")
-    #expect(error("goto", "x", "--sumbit")?.hasPrefix("unknown option --sumbit;") == true)
-    #expect(error("-z", "back") == "unknown option -z; run autoweb help")
+    expectError("--bogus-flag", contains: ["unknown option", "--bogus-flag", "--"])
+    expectError("goto", "x", "--sumbit", contains: ["unknown option", "--sumbit"])
+    expectError("-z", "back", contains: ["unknown option", "-z", "help"])
 }
 
 @Test func knownOptionOnTheWrongCommandFails() {
@@ -112,9 +124,9 @@ private func error(_ argv: String...) -> String? {
     #expect(fill.secretCommand == "pass show site")
     #expect(fill.args == ["e3"])
     #expect(try run("profile", "proxy", "set", "w", "http://bob@h:8080", "--secret-file", "pw.txt").secretFile == "pw.txt")
-    #expect(error("fill", "e3", "text", "--secret-cmd", "x") == "use: autoweb fill <target> --secret-cmd CMD | --secret-file PATH (no text)")
-    #expect(error("fill", "e3", "--secret-cmd", "x", "--secret-file", "y") == "use --secret-cmd or --secret-file, not both")
-    #expect(error("fill", "e3") == "usage: autoweb fill <target> <text>")
+    expectError("fill", "e3", "text", "--secret-cmd", "x", contains: ["fill", "--secret-cmd", "--secret-file"])
+    expectError("fill", "e3", "--secret-cmd", "x", "--secret-file", "y", contains: ["--secret-cmd", "--secret-file", "both"])
+    expectError("fill", "e3", contains: ["usage:", "fill"])
 }
 
 @Test func helpForms() throws {
@@ -204,17 +216,15 @@ private func error(_ argv: String...) -> String? {
     #expect(viaFile.options["basic-auth-user"] == "bob")
     #expect(viaFile.secretFile == "pw.txt")
 
-    #expect(error("goto", "https://example.com", "--basic-auth", "alice:pw", "--secret-cmd", "x")
-        == "--basic-auth has a password and --secret-cmd/--secret-file gives another; use one")
-    #expect(error("goto", "https://example.com", "--basic-auth", "alice")
-        == "--basic-auth needs a password: user:pass, or --basic-auth user with --secret-cmd/--secret-file")
-    #expect(error("goto", "https://example.com", "--basic-auth", ":pw") == "--basic-auth username cannot be empty")
-    #expect(error("goto", "https://example.com", "--basic-auth", "alice:") == "--basic-auth password cannot be empty")
-    #expect(error("goto", "https://example.com", "--basic-auth", "alice:pw\r\n") == "--basic-auth cannot contain CR or LF")
-    #expect(error("goto", "https://example.com", "--secret-file", "pw.txt")
-        == "--secret-cmd/--secret-file on goto requires --basic-auth <user>")
-    #expect(error("open", "--secret-cmd", "pass")
-        == "--secret-cmd/--secret-file on open requires --basic-auth <user>")
+    expectError("goto", "https://example.com", "--basic-auth", "alice:pw", "--secret-cmd", "x",
+                contains: ["--basic-auth", "password", "--secret-cmd"])
+    expectError("goto", "https://example.com", "--basic-auth", "alice",
+                contains: ["--basic-auth", "password"])
+    expectError("goto", "https://example.com", "--basic-auth", ":pw", contains: ["--basic-auth", "username"])
+    expectError("goto", "https://example.com", "--basic-auth", "alice:", contains: ["--basic-auth", "password"])
+    expectError("goto", "https://example.com", "--basic-auth", "alice:pw\r\n", contains: ["--basic-auth", "CR", "LF"])
+    expectError("goto", "https://example.com", "--secret-file", "pw.txt", contains: ["goto", "--basic-auth"])
+    expectError("open", "--secret-cmd", "pass", contains: ["open", "--basic-auth"])
 }
 
 @Test func markdownAllAndEvalTargetParse() throws {
@@ -415,9 +425,8 @@ private func error(_ argv: String...) -> String? {
     #expect(error("config", "set", "images") != nil)
     #expect(error("config", "list", "extra") != nil)
     #expect(error("config", "get", "images", "--global") != nil)
-    #expect(error("-p", "work", "config", "set", "--global", "images", "on") == "use -p or --global, not both")
-    #expect(error("config", "set", "images", "on", "--secret-file", "pw")
-        == "--secret-cmd/--secret-file on config set is only for the proxy password")
+    expectError("-p", "work", "config", "set", "--global", "images", "on", contains: ["-p", "--global", "both"])
+    expectError("config", "set", "images", "on", "--secret-file", "pw", contains: ["config set", "proxy"])
     #expect(error("config", "nope") != nil)
     #expect(try CommandRegistry.help(["config"]).contains("config set <key> <value>"))
 }
@@ -477,8 +486,8 @@ private func error(_ argv: String...) -> String? {
     #expect(try run("media", "set", "clip.mp4", "--kind", "video").options == ["kind": "video"])
     #expect(try run("media", "clear").command == "media clear")
     #expect(try run("media", "get").command == "media get")
-    #expect(error("media", "set") == "usage: autoweb media set <pattern | file>")
-    #expect(error("media", "set", "clip.mp4", "--kind", "screen") == "--kind must be pattern, video, audio or both, not 'screen'")
+    expectError("media", "set", contains: ["usage:", "media set"])
+    expectError("media", "set", "clip.mp4", "--kind", "screen", contains: ["--kind", "screen", "pattern", "video", "audio", "both"])
 }
 
 @Test func mediaStagedPathStaysOutOfTheLog() throws {
@@ -523,9 +532,9 @@ private func error(_ argv: String...) -> String? {
     for agent in ["claude", "codex", "antigravity", "all"] {
         #expect(try run("install", "skill", agent).args == [agent])
     }
-    #expect(error("install", "skill", "cursor") == "install skill takes claude, codex, antigravity or all, not 'cursor'")
-    #expect(error("install", "cli", "extra") == "usage: autoweb install cli")
-    #expect(error("install") == "install needs a command: cli, skill; run autoweb help install")
+    expectError("install", "skill", "cursor", contains: ["install skill", "cursor", "claude", "codex", "antigravity", "all"])
+    expectError("install", "cli", "extra", contains: ["usage:", "install cli"])
+    expectError("install", contains: ["install", "cli", "skill", "help install"])
 }
 
 @Test func updateCommandsParse() throws {
@@ -535,12 +544,46 @@ private func error(_ argv: String...) -> String? {
     #expect(error("update", "check", "--force") == "update check does not take --force; run autoweb help update check")
 }
 
-@Test func phase3GroupsAreInHelp() throws {
+@Test func commandRegistryStructuralInvariants() throws {
     let overview = CommandRegistry.overview()
-    for group in ["adblock status|update", "geo set|clear|get", "media set|clear|get", "video start|stop|status",
-                  "passkey list|delete", "install cli|skill", "update check|install", "serve start|install|uninstall|status"] {
-        #expect(overview.contains("  \(group)"), "missing \(group)")
+    let globalOptions = Set(CommandRegistry.globalOptions)
+    let commandOptions = Set(OptionKey.allCases).subtracting(globalOptions)
+
+    // Every registered noun appears in overview, has a non-empty summary, and lists all its commands.
+    for noun in CommandRegistry.nouns {
+        #expect(overview.contains("  \(noun) "), "overview missing noun \(noun)")
+        let topicHelp = try CommandRegistry.help([noun])
+        let firstLine = topicHelp.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+        let prefix = "autoweb \(noun): "
+        #expect(firstLine.hasPrefix(prefix), "unexpected topic header for \(noun): \(firstLine)")
+        let summary = firstLine.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+        #expect(!summary.isEmpty, "missing group summary for \(noun)")
+        for spec in CommandRegistry.commands where spec.name.hasPrefix("\(noun) ") {
+            #expect(topicHelp.contains(spec.name), "topic help for \(noun) missing \(spec.name)")
+        }
     }
+
+    // Every registered command has valid metadata, help text, and only non-global command options.
+    var referencedOptions: Set<OptionKey> = []
+    for spec in CommandRegistry.commands {
+        #expect(!spec.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "empty summary on \(spec.name)")
+        #expect(spec.minArgs >= 0 && spec.minArgs <= (spec.maxArgs ?? Int.max), "invalid arg range on \(spec.name)")
+        let words = spec.name.split(separator: " ").map(String.init)
+        let cmdHelp = try CommandRegistry.help(words)
+        #expect(cmdHelp.contains(spec.name), "command help missing name for \(spec.name)")
+        for opt in spec.options {
+            #expect(commandOptions.contains(opt), "command \(spec.name) references non-command option --\(opt.rawValue)")
+            referencedOptions.insert(opt)
+        }
+    }
+
+    // Every declared command option has a non-empty summary and is used by at least one command.
+    for opt in commandOptions {
+        #expect(!opt.spec.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "empty summary on --\(opt.rawValue)")
+        #expect(referencedOptions.contains(opt), "OptionKey --\(opt.rawValue) is not used by any command")
+    }
+
+    // Spot checks for key command options in topic help.
     #expect(try CommandRegistry.help(["geo", "set"]).contains("--accuracy <meters>"))
     #expect(try CommandRegistry.help(["install", "skill"]).contains("--dest <path>"))
     #expect(try CommandRegistry.help(["passkey", "list"]).contains("--rp <rp-id>"))

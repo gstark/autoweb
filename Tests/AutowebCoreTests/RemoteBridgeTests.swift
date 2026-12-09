@@ -406,38 +406,66 @@ private struct PythonRun {
     let err: String
 }
 
-private func runPython(_ arguments: [String], env extra: [String: String] = [:]) throws -> PythonRun {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-    proc.arguments = arguments
-    var env = ProcessInfo.processInfo.environment
-    env.removeValue(forKey: "AUTOWEB_WORKSPACE")
-    for (k, v) in extra { env[k] = v }
-    proc.environment = env
-    let outPipe = Pipe(), errPipe = Pipe()
-    proc.standardOutput = outPipe
-    proc.standardError = errPipe
-    try proc.run()
-    let out = outPipe.fileHandleForReading.readDataToEndOfFile()
-    let err = errPipe.fileHandleForReading.readDataToEndOfFile()
-    proc.waitUntilExit()
-    return PythonRun(status: proc.terminationStatus, out: String(decoding: out, as: UTF8.self), err: String(decoding: err, as: UTF8.self))
+private func runPython(_ arguments: [String], env extra: [String: String] = [:]) async throws -> PythonRun {
+    // Run off the Swift Concurrency cooperative pool so blocking process waits do not starve async tests.
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global().async {
+            do {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                proc.arguments = arguments
+                var env = ProcessInfo.processInfo.environment
+                env.removeValue(forKey: "AUTOWEB_WORKSPACE")
+                for (k, v) in extra { env[k] = v }
+                proc.environment = env
+                let outPipe = Pipe(), errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+                try proc.run()
+                // Drain stderr concurrently while reading stdout so >64 KB on either pipe cannot deadlock waitUntilExit.
+                final class LockedData: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var value = Data()
+                    func set(_ data: Data) { lock.withLock { value = data } }
+                    func get() -> Data { lock.withLock { value } }
+                }
+                let errBox = LockedData()
+                let errHandle = errPipe.fileHandleForReading
+                let group = DispatchGroup()
+                group.enter()
+                DispatchQueue.global().async {
+                    errBox.set(errHandle.readDataToEndOfFile())
+                    group.leave()
+                }
+                let out = outPipe.fileHandleForReading.readDataToEndOfFile()
+                group.wait()
+                proc.waitUntilExit()
+                continuation.resume(returning: PythonRun(
+                    status: proc.terminationStatus,
+                    out: String(decoding: out, as: UTF8.self),
+                    err: String(decoding: errBox.get(), as: UTF8.self)
+                ))
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
 }
 
 /// The served script, loaded as a module, with `code` run against it as `cli`.
-private func pythonEval(_ code: String, dir: TempDir) throws -> PythonRun {
+private func pythonEval(_ code: String, dir: TempDir) async throws -> PythonRun {
     let script = dir.file("autoweb_remote.py")
     if !FileManager.default.fileExists(atPath: script.path) { try PrivateFile.write(Data(RemoteCLI.script.utf8), toPath: script.path) }
     let prelude = "import importlib.util, json, sys\n"
         + "spec = importlib.util.spec_from_file_location('cli', \(String(reflecting: script.path)))\n"
         + "cli = importlib.util.module_from_spec(spec); spec.loader.exec_module(cli)\n"
-    return try runPython(["-I", "-c", prelude + code], env: ["HOME": dir.path])
+    return try await runPython(["-I", "-c", prelude + code], env: ["HOME": dir.path])
 }
 
-@Test func pythonRemoteCLIConstantsMatchSwift() throws {
+@Test func pythonRemoteCLIConstantsMatchSwift() async throws {
     let dir = TempDir("rb-py-consts")
     defer { dir.cleanup() }
-    let run = try pythonEval("""
+    let run = try await pythonEval("""
         print(json.dumps({"value_flags": sorted(cli.VALUE_FLAGS), "skill_paths": cli.SKILL_PATHS, "port": cli.DEFAULT_PORT,
                           "secret_bytes": cli.MAX_SECRET_BYTES, "secret_timeout": cli.SECRET_TIMEOUT, "media": cli.MAX_MEDIA_BYTES}))
         """, dir: dir)
@@ -451,38 +479,38 @@ private func pythonEval(_ code: String, dir: TempDir) throws -> PythonRun {
     #expect(values["media"] as? Int == MediaFile.maxBytes)
 }
 
-@Test func pythonSecretCommandAndPrivateFilesAreSafe() throws {
+@Test func pythonSecretCommandAndPrivateFilesAreSafe() async throws {
     let dir = TempDir("rb-py-secret")
     defer { dir.cleanup() }
     // Only a command that exits 0 gives a secret, and it reads the first line.
-    let ok = try pythonEval("print(cli.read_secret_cmd(\"printf 'line-one\\\\nline-two'\"))", dir: dir)
+    let ok = try await pythonEval("print(cli.read_secret_cmd(\"printf 'line-one\\\\nline-two'\"))", dir: dir)
     #expect(ok.out == "line-one\n", "\(ok.err)")
-    let failed = try pythonEval("cli.read_secret_cmd('printf partial; exit 3')", dir: dir)
+    let failed = try await pythonEval("cli.read_secret_cmd('printf partial; exit 3')", dir: dir)
     #expect(failed.status == 1)
     #expect(failed.err.contains("exited with status 3"))
     // stdin is closed, so a command that reads it cannot hang.
-    let stdin = try pythonEval("print(cli.read_secret_cmd('read x; echo got-$x-end'))", dir: dir)
+    let stdin = try await pythonEval("print(cli.read_secret_cmd('read x; echo got-$x-end'))", dir: dir)
     #expect(stdin.out == "got--end\n", "\(stdin.err)")
 
     // A symlink planted at the target is replaced by nothing and written through never.
     let victim = dir.file("victim")
     try Data("keep".utf8).write(to: victim)
     try FileManager.default.createSymbolicLink(atPath: dir.file("out.txt").path, withDestinationPath: victim.path)
-    let link = try pythonEval("cli.write_private_file(\(String(reflecting: dir.file("out.txt").path)), b'evil')", dir: dir)
+    let link = try await pythonEval("cli.write_private_file(\(String(reflecting: dir.file("out.txt").path)), b'evil')", dir: dir)
     #expect(link.status == 1)
     #expect(try String(contentsOf: victim, encoding: .utf8) == "keep")
-    let plain = try pythonEval("cli.write_private_file(\(String(reflecting: dir.file("new.txt").path)), b'fresh')", dir: dir)
+    let plain = try await pythonEval("cli.write_private_file(\(String(reflecting: dir.file("new.txt").path)), b'fresh')", dir: dir)
     #expect(plain.status == 0, "\(plain.err)")
     #expect(mode(dir.file("new.txt").path) == 0o600)
 
     // Help never runs the secret command.
     let marker = dir.file("ran")
-    let split = try pythonEval("print(cli.split_argv(['fill', 'e1', '--secret-cmd', 'touch \(marker.path)', '--help'])[-1])", dir: dir)
+    let split = try await pythonEval("print(cli.split_argv(['fill', 'e1', '--secret-cmd', 'touch \(marker.path)', '--help'])[-1])", dir: dir)
     #expect(split.out == "True\n")
     #expect(!FileManager.default.fileExists(atPath: marker.path))
 }
 
-@Test func pythonRemoteCLIEndToEndAgainstBridge() throws {
+@Test func pythonRemoteCLIEndToEndAgainstBridge() async throws {
     let dir = TempDir("rb-py")
     defer { dir.cleanup() }
     let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
@@ -524,28 +552,28 @@ private func pythonEval(_ code: String, dir: TempDir) throws -> PythonRun {
     try PrivateFile.write(cliResp.body, toPath: cliPath)
     chmod(cliPath, 0o755)
     let home = dir.file("home")
-    func runPy(_ args: [String]) throws -> PythonRun {
-        try runPython([cliPath] + args, env: ["AUTOWEB_URL": "http://127.0.0.1:\(server.port)", "HOME": home.path])
+    func runPy(_ args: [String]) async throws -> PythonRun {
+        try await runPython([cliPath] + args, env: ["AUTOWEB_URL": "http://127.0.0.1:\(server.port)", "HOME": home.path])
     }
 
-    let st = try runPy(["remote", "status"])
+    let st = try await runPy(["remote", "status"])
     #expect(st.status == 0)
     #expect(st.out.contains("Host:      mac-host"))
 
-    let go = try runPy(["goto", "https://github.com/gstark"])
+    let go = try await runPy(["goto", "https://github.com/gstark"])
     #expect(go.status == 0)
     #expect(go.out.contains("loaded https://github.com/gstark in ws="))
 
     // screenshot -o writes the binary file on the client with 0600.
     let shotOut = dir.file("shot.png").path
-    let sh = try runPy(["screenshot", "-o", shotOut])
+    let sh = try await runPy(["screenshot", "-o", shotOut])
     #expect(sh.status == 0)
     #expect(FileManager.default.contents(atPath: shotOut) == pngBytes)
     #expect(mode(shotOut) == 0o600)
 
     // Without -o the client picks the path and puts it where the host's placeholder was, also in --json.
     let saved = home.appendingPathComponent(".local/share/autoweb/downloads/screenshot.png").path
-    let plain = try runPy(["screenshot", "--json"])
+    let plain = try await runPy(["screenshot", "--json"])
     #expect(plain.status == 0, "\(plain.err)")
     let reply = try #require(try JSONSerialization.jsonObject(with: Data(plain.out.utf8)) as? [String: Any])
     #expect(reply["result"] as? String == "saved \(saved) (8 bytes)")
@@ -553,28 +581,28 @@ private func pythonEval(_ code: String, dir: TempDir) throws -> PythonRun {
 
     // markdown -o writes text on the client.
     let mdOut = dir.file("repos.md").path
-    let md = try runPy(["markdown", "-o", mdOut])
+    let md = try await runPy(["markdown", "-o", mdOut])
     #expect(md.status == 0)
     #expect(try String(contentsOfFile: mdOut, encoding: .utf8).contains("autoweb"))
 
     let upFile = dir.file("payload.txt")
     try Data("vm-payload-123".utf8).write(to: upFile)
-    let up = try runPy(["upload", "#file", upFile.path])
+    let up = try await runPy(["upload", "#file", upFile.path])
     #expect(up.status == 0)
     #expect(lastUploadedBytes == Data("vm-payload-123".utf8))
 
     // fill --secret-cmd reads the secret on the client and redacts it from the reply.
-    let fill = try runPy(["fill", "#pw", "--secret-cmd", "printf 'topsecret42'"])
+    let fill = try await runPy(["fill", "#pw", "--secret-cmd", "printf 'topsecret42'"])
     #expect(fill.status == 0, "\(fill.err)")
     #expect(!fill.out.contains("topsecret42"))
     #expect(fill.out.contains("<hidden>"))
 
-    let q = try runPy(["quit"])
+    let q = try await runPy(["quit"])
     #expect(q.status == 1)
     #expect(q.err.contains("not available to remote clients"))
 
     // install skill refuses an unknown flag instead of ignoring it.
-    let skill = try runPy(["install", "skill", "claude", "--forse"])
+    let skill = try await runPy(["install", "skill", "claude", "--forse"])
     #expect(skill.status == 1)
     #expect(skill.err.contains("--forse"))
 }

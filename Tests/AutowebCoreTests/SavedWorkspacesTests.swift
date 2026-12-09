@@ -47,7 +47,8 @@ private func entries(_ dir: TempDir) -> [String] {
     let version = try #require(text.range(of: "\"version\""))
     let workspaces = try #require(text.range(of: "\"workspaces\""))
     #expect(displayed.lowerBound < version.lowerBound && version.lowerBound < workspaces.lowerBound)
-    #expect(text.contains("\"version\" : 1"))
+    let json = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+    #expect((json["version"] as? Int) == 1)
     #expect(text.contains("2027-01-15T08:00:00Z"))
 }
 
