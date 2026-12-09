@@ -53,7 +53,7 @@ jobs:
         run: scripts/fetch-cef.sh
 
       - name: Run unit tests
-        run: CC=/usr/bin/clang /usr/bin/swift test --manifest-cache none
+        run: CC=/usr/bin/clang /usr/bin/swift test --manifest-cache none --no-parallel
 
       - name: Build and package DMG
         id: package
