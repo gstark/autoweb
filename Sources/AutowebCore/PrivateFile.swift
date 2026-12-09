@@ -41,6 +41,22 @@ public enum PrivateFile {
         moved = true
     }
 
+    /// Reads a regular file, without following a symlink at `path` unless `followLinks`. Refuses a file over
+    /// `maxBytes` before reading it, so a huge download or a device file cannot fill memory.
+    public static func read(_ path: String, maxBytes: Int, followLinks: Bool = false) throws -> Data {
+        let fd = open(path, O_RDONLY | (followLinks ? 0 : O_NOFOLLOW))
+        guard fd >= 0 else { throw Failure("cannot read \(path): \(String(cString: strerror(errno)))") }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw Failure("\(path) is not a regular file") }
+        guard st.st_size <= maxBytes else {
+            throw Failure("\((path as NSString).lastPathComponent) is \(st.st_size >> 20) MB; the limit is \(maxBytes >> 20) MB")
+        }
+        let data = (try? handle.read(upToCount: maxBytes + 1)) ?? Data()
+        guard data.count <= maxBytes else { throw Failure("\(path) grew past \(maxBytes >> 20) MB while it was read") }
+        return data
+    }
+
     /// Creates `url` and any missing parents as 0700 directories. An existing directory keeps its mode, so this never
     /// changes the person's own folders; it refuses a symlink or a file in the way.
     public static func createDirectory(_ url: URL) throws {

@@ -345,7 +345,7 @@ final class Browser {
             return try await download(request)
         case "console list", "console clear":
             return try await console(request)
-        case "net list", "net show", "net get", "net clear", "net mock", "net mocks", "net unmock":
+        case "net list", "net show", "net clear", "net mock", "net mocks", "net unmock":
             return try await network(request)
         case "cookie list", "cookie get", "cookie set", "cookie delete", "cookie clear":
             return try await cookie(request)
@@ -355,7 +355,7 @@ final class Browser {
             return try await screenshot(request)
         case "pdf":
             return try await pdf(request)
-        case "viewport get", "viewport resize", "viewport set", "viewport emulate":
+        case "viewport get", "viewport resize", "viewport emulate":
             return try await viewport(request)
         case "ask":
             return try await ask(request)
@@ -1127,7 +1127,8 @@ extension Browser {
             try PrivateFile.write(png, toPath: out)
             let pictures = tiles.filter { $0.thumbnail != nil }.count
             let fields = ["- Tiles: \(tiles.count)", "- Pictures: \(pictures)", "- Bytes: \(png.count)"]
-            return Response(ok: true, sections: [.result(out), Section("Dashboard", fields.joined(separator: "\n"), format: .fields)])
+            return Response(ok: true, sections: [.result(out), Section("Dashboard", fields.joined(separator: "\n"), format: .fields)],
+                            artifactPath: out)
         }
         model.settingsShown = false
         model.dashboardOpen = true

@@ -30,23 +30,53 @@ public enum LinkInstall {
 
     public static func userCLIPath(home: URL) -> String { home.appendingPathComponent(".local/bin/autoweb").path }
 
-    /// Claude Code's, Codex's and Antigravity's personal skill folders.
+    /// Claude Code's, Codex's and Antigravity's personal skill files, relative to the home folder.
+    public static let skillFiles: KeyValuePairs<String, String> = [
+        "claude": ".claude/skills/autoweb/SKILL.md",
+        "codex": ".codex/skills/autoweb/SKILL.md",
+        "antigravity": ".gemini/config/skills/autoweb/SKILL.md",
+    ]
+
+    /// What `install skill` takes: one agent, or all of them.
+    public static var agents: [String] { skillFiles.map(\.key) + ["all"] }
+
     public static func skillPaths(home: URL) -> [String] {
-        [
-            ".claude/skills/autoweb/SKILL.md",
-            ".codex/skills/autoweb/SKILL.md",
-            ".gemini/config/skills/autoweb/SKILL.md",
-        ].map { home.appendingPathComponent($0).path }
+        skillFiles.map { home.appendingPathComponent($0.value).path }
     }
 
     public static func skillPaths(for agent: String, home: URL) -> [String] {
-        let defaults = skillPaths(home: home)
-        switch agent {
-        case "claude": return [defaults[0]]
-        case "codex": return [defaults[1]]
-        case "antigravity": return [defaults[2]]
-        default: return defaults
+        guard let file = skillFiles.first(where: { $0.key == agent }) else { return skillPaths(home: home) }
+        return [home.appendingPathComponent(file.value).path]
+    }
+
+    /// `install cli` and `install skill`. They need no app: they only link this CLI and write the skill files.
+    public static func run(_ invocation: Invocation, helper: String?, cwd: URL) throws -> [Section] {
+        let force = invocation.options["force"] != nil
+        let dest = invocation.options["dest"].map { PrivateFile.resolve($0, relativeTo: cwd) }
+        func describe(_ outcome: Outcome, _ path: String) -> String {
+            switch outcome {
+            case .installed: return "installed \(path)"
+            case .alreadyInstalled: return "\(path) was already up to date"
+            case .replaced: return "replaced \(path)"
+            }
         }
+        if invocation.command == "install cli" {
+            guard let helper else { throw Failure("cannot find the autoweb CLI to link") }
+            let path = dest ?? systemCLIPath
+            let outcome = try installCLI(helper: helper, at: path, force: force)
+            return [.result(describe(outcome, path)), Section("CLI", "- Target: \(helper)", format: .fields, context: true)]
+        }
+        let paths: [String]
+        if let dest {
+            guard invocation.args.first != "all" else {
+                throw Failure("--dest names one file; name one agent: claude, codex or antigravity")
+            }
+            paths = [dest]
+        } else {
+            paths = skillPaths(for: invocation.args.first ?? "all", home: FileManager.default.homeDirectoryForCurrentUser)
+        }
+        let lines = try paths.map { "- " + describe(try installSkill(at: $0, force: force), $0) }
+        return [Section("Skill", lines.joined(separator: "\n"), format: .lines)]
     }
 
     /// The CLI inside a bundle, where scripts/build.sh puts it.

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import Testing
-import AutowebCore
+@testable import AutowebCore
 
 // MARK: CLI link
 
@@ -358,8 +358,6 @@ private func releaseJSON(tag: String = "v0.2.0", draft: Bool = false, assets: [[
 @Test func checksumVerification() throws {
     let data = Data("hello".utf8)
     let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-    #expect(UpdatePolicy.sha256Hex(of: data) == digest)
-
     let dir = TempDir("li-sha")
     defer { dir.cleanup() }
     try data.write(to: dir.file("a.dmg"))
@@ -376,4 +374,76 @@ private func releaseJSON(tag: String = "v0.2.0", draft: Bool = false, assets: [[
     #expect(throws: Failure("the computed checksum is not a SHA-256 hex digest")) {
         try UpdatePolicy.verifyChecksum(expectedHex: digest, actualHex: String(digest.dropLast()) + "g")
     }
+}
+
+// MARK: Updater, serve and child processes
+
+@Test func updaterRefusesARedirectBeforeFollowingIt() throws {
+    #expect(Updater.RedirectGuard.allows(URL(string: "https://release-assets.githubusercontent.com/x/a.dmg")))
+    #expect(!Updater.RedirectGuard.allows(URL(string: "https://evil.example/a.dmg")))
+    #expect(!Updater.RedirectGuard.allows(URL(string: "http://github.com/gstark/autoweb/releases/download/v1/a.dmg")))
+    #expect(!Updater.RedirectGuard.allows(nil))
+
+    let guardian = Updater.RedirectGuard()
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let task = session.dataTask(with: URL(string: "https://github.com/gstark/autoweb/releases/download/v1/a.dmg")!)
+    let response = HTTPURLResponse(url: task.originalRequest!.url!, statusCode: 302, httpVersion: nil, headerFields: nil)!
+    nonisolated(unsafe) var followed: URLRequest?? = .none
+    guardian.urlSession(session, task: task, willPerformHTTPRedirection: response,
+                        newRequest: URLRequest(url: URL(string: "https://evil.example/a.dmg")!)) { followed = .some($0) }
+    #expect(followed == .some(nil))
+    #expect(guardian.refused?.host == "evil.example")
+
+    let allowed = URLRequest(url: URL(string: "https://objects.githubusercontent.com/a.dmg")!)
+    guardian.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: allowed) { followed = .some($0) }
+    #expect(followed == .some(allowed))
+}
+
+@Test func serveOptionsReadTheEnvironmentForInstallToo() throws {
+    guard case .run(let install) = try CLIParser.parse(["serve", "install", "--port", "20000", "--service", "browser"]) else {
+        Issue.record("serve install must parse")
+        return
+    }
+    let options = try ServeManager.Options(install, environment: ["AUTOWEB_ALLOW_USER": "A@x.com, b@y.com", "AUTOWEB_BRIDGE_TOKEN": "tok"])
+    #expect(options.port == 20000)
+    #expect(options.service == "svc:browser")
+    #expect(options.allowedUsers == ["a@x.com", "b@y.com"])
+    #expect(options.token == "tok")
+
+    let paths = Autoweb.Paths(root: URL(fileURLWithPath: "/tmp/aw-root"))
+    let plist = ServeManager.launchAgent(options, helper: "/Applications/Autoweb.app/Contents/Helpers/autoweb", paths: paths, isDefaultRoot: false)
+    let arguments = plist["ProgramArguments"] as? [String]
+    #expect(arguments?.suffix(2) == ["--allow-user", "a@x.com,b@y.com"])
+    #expect(arguments?.contains("tok") == false)
+    let environment = plist["EnvironmentVariables"] as? [String: String]
+    #expect(environment?["AUTOWEB_BRIDGE_TOKEN"] == "tok")
+    #expect(environment?["AUTOWEB_ROOT"] == "/tmp/aw-root")
+
+    guard case .run(let badPort) = try CLIParser.parse(["serve", "status", "--port", "0"]) else { return }
+    #expect(throws: Failure("invalid --port '0'; expected 1..65535")) { try ServeManager.Options(badPort, environment: [:]) }
+}
+
+@Test func processRunnerDrainsOutputLargerThanAPipe() {
+    // 300 KB on stdout and stderr: a runner that waits for exit before reading would deadlock here.
+    let result = ProcessRunner.run("/bin/sh", ["-c", "head -c 300000 /dev/zero | tr '\\0' a; head -c 300000 /dev/zero | tr '\\0' b >&2"], timeout: 20)
+    #expect(result.status == 0)
+    #expect(result.out.utf8.count == 300_000)
+    #expect(result.err.utf8.count == 300_000)
+
+    let slow = ProcessRunner.run("/bin/sleep", ["30"], timeout: 0.3)
+    #expect(slow.status != 0)
+}
+
+@Test func appLaunchLockSerializesLaunchers() throws {
+    let dir = TempDir("launch-lock")
+    defer { dir.cleanup() }
+    let url = dir.file("autoweb.sock.launch")
+    let first = try AppLauncher.lock(url, seconds: 1)
+    #expect(throws: Failure.self) { _ = try AppLauncher.lock(url, seconds: 0.2) }
+    flock(first, LOCK_UN)
+    close(first)
+    let second = try AppLauncher.lock(url, seconds: 1)
+    close(second)
+    #expect(mode(url.path) == 0o600)
 }

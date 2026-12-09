@@ -179,7 +179,7 @@ extension TabSession {
     }
 }
 
-/// `net list`, `net show`/`net get`, `net clear`, `net mock`, `net mocks`, and `net unmock`.
+/// `net list`, `net show`, `net clear`, `net mock`, `net mocks`, and `net unmock`.
 extension Browser {
     func network(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
@@ -221,7 +221,7 @@ extension Browser {
             let body = lines.isEmpty ? "(no requests)" : lines.joined(separator: "\n")
             return Response(ok: true, sections: [Section("Network", body, format: .lines)] + (await context(tab, in: workspace)))
 
-        case "net show", "net get":
+        case "net show":
             guard let id = Int(request.args[0]),
                   let entry = session.networkRequests.first(where: { $0.id == id }) else {
                 throw Failure("no network request \(request.args[0]); run autoweb net list")

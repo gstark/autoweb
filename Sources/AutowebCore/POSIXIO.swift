@@ -86,6 +86,30 @@ public enum POSIXIO {
         }
     }
 
+    /// One read of up to `maxBytes`, waiting no later than `deadline`. Empty data means the peer closed. A caller that
+    /// frames its own stream (HTTP headers, then a body) keeps every byte this returns, unlike `readWithDeadline`.
+    public static func readChunk(fd: Int32, maxBytes: Int, deadline: ContinuousClock.Instant) -> SocketReadResult {
+        guard fd >= 0 else { return .failed(EBADF) }
+        var buf = [UInt8](repeating: 0, count: max(1, maxBytes))
+        while true {
+            guard let ms = pollMilliseconds(until: deadline) else { return .timedOut }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, ms)
+            if ready == 0 { continue }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return .failed(errno)
+            }
+            if (pfd.revents & Int16(POLLNVAL)) != 0 { return .failed(EBADF) }
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                return .failed(errno)
+            }
+            return .ok(Data(buf[..<n]))
+        }
+    }
+
     /// Sets a `SOL_SOCKET` option on `fd`.
     @discardableResult
     public static func setSocketOption<T>(_ fd: Int32, _ option: Int32, _ value: T) -> Bool {

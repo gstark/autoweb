@@ -2,30 +2,42 @@
 """Remote CLI for Autoweb over Tailscale (auto-discovers svc:autoweb)."""
 
 import base64
-import concurrent.futures
 import json
 import os
+import queue
 import re
+import select
 import socket
 import stat
 import subprocess
 import sys
-import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 
-
+# These constants mirror the Swift CLI; RemoteBridgeTests fails when they drift.
+# Every option that takes a value (CommandRegistry.valueFlags), so the command words can be found among them.
 VALUE_FLAGS = {
     "-w", "--workspace", "-p", "--profile", "-o", "--out", "--timeout",
-    "--max-results", "--header", "--basic-auth", "--text", "--url", "--filter",
-    "--domain", "--path", "--expires", "--same-site", "--type", "--status",
-    "--body", "--content-type", "--remove-header", "--format", "--color-scheme",
-    "--device", "--accuracy", "--kind", "--rp", "--dest",
+    "--secret-cmd", "--secret-file", "--header", "--basic-auth", "--max-results",
+    "--text", "--url", "--filter", "--domain", "--path", "--expires", "--same-site",
+    "--type", "--status", "--body", "--content-type", "--remove-header", "--format",
+    "--color-scheme", "--device", "--accuracy", "--kind", "--rp", "--dest",
+    "--port", "--service", "--token", "--allow-user",
 }
+# LinkInstall.skillFiles
+SKILL_PATHS = {
+    "claude": ".claude/skills/autoweb/SKILL.md",
+    "codex": ".codex/skills/autoweb/SKILL.md",
+    "antigravity": ".gemini/config/skills/autoweb/SKILL.md",
+}
+DEFAULT_PORT = 19415  # RemoteBridge.defaultPort
+MAX_SECRET_BYTES = 4096  # SecretSource.maxBytes
+SECRET_TIMEOUT = 60  # SecretSource.commandTimeout
+MAX_MEDIA_BYTES = 25 << 20  # MediaFile.maxBytes
+
 BINARY_FILE_COMMANDS = {"screenshot", "pdf", "download"}
-DEFAULT_PORT = 19415
-MAX_SECRET_BYTES = 16 * 1024
-MAX_MEDIA_BYTES = 25 * 1024 * 1024
 CACHE_PATH = os.path.expanduser("~/.cache/autoweb/remote-url")
 
 
@@ -47,6 +59,7 @@ def tailscale_status() -> dict:
     try:
         out = subprocess.check_output(
             ["tailscale", "status", "--json"],
+            stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=3,
         )
@@ -86,6 +99,28 @@ def probe_health_url(url: str, timeout: float = 1.5):
     return None
 
 
+def first_healthy(urls: list, timeout: float) -> str:
+    """Probes all urls at once and returns the first that answers, without waiting for the slow ones."""
+    if not urls:
+        return ""
+    results = queue.Queue()
+    for url in urls:
+        # Daemon threads: a probe still waiting on a dead peer never delays the answer or the exit.
+        threading.Thread(target=lambda u=url: results.put(probe_health_url(u, timeout)), daemon=True).start()
+    deadline = time.monotonic() + timeout + 0.5
+    for _ in urls:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            hit = results.get(timeout=remaining)
+        except queue.Empty:
+            break
+        if hit:
+            return hit
+    return ""
+
+
 def read_cached_url() -> str:
     try:
         with open(CACHE_PATH, "r", encoding="utf-8") as f:
@@ -98,7 +133,7 @@ def write_cached_url(url: str) -> None:
     try:
         os.makedirs(os.path.dirname(CACHE_PATH), mode=0o700, exist_ok=True)
         write_private_file(CACHE_PATH, (url + "\n").encode("utf-8"))
-    except OSError:
+    except (OSError, SystemExit):
         pass
 
 
@@ -124,10 +159,7 @@ def discover_url(force_refresh: bool = False) -> str:
     st = tailscale_status()
     suffix = tailscale_magic_dns_suffix(st)
 
-    candidates = []
-    if suffix:
-        candidates.append(f"https://{service}.{suffix}")
-
+    candidates = [f"https://{service}.{suffix}"] if suffix else []
     mac_peers = []
     other_peers = []
     for peer in (st.get("Peer") or {}).values():
@@ -145,27 +177,11 @@ def discover_url(force_refresh: bool = False) -> str:
     if self_dns:
         other_peers.append(f"https://{self_dns}:{port}")
 
-    ordered = candidates + mac_peers + other_peers
-    if ordered:
-        # Check svc:autoweb and macOS peers first in parallel.
-        first_batch = candidates + mac_peers
-        if first_batch:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(first_batch))) as pool:
-                futures = [pool.submit(probe_health_url, u, 2.0) for u in first_batch]
-                for fut in futures:
-                    hit = fut.result()
-                    if hit:
-                        write_cached_url(hit)
-                        return hit
-        if other_peers:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(other_peers))) as pool:
-                futures = [pool.submit(probe_health_url, u, 1.5) for u in other_peers]
-                for fut in futures:
-                    hit = fut.result()
-                    if hit:
-                        write_cached_url(hit)
-                        return hit
-
+    # svc:autoweb and macOS peers first, then everything else.
+    hit = first_healthy(candidates + mac_peers, 2.0) or first_healthy(other_peers, 1.5)
+    if hit:
+        write_cached_url(hit)
+        return hit
     if candidates:
         return candidates[0]
     die(
@@ -209,20 +225,39 @@ def http_request(url: str, data: bytes = None, timeout: int = 130, allow_retry: 
     return 0, b""
 
 
-def write_private_file(path: str, content: bytes) -> str:
+def write_private_file(path: str, content: bytes, replace_link: bool = False) -> str:
+    """Writes a 0600 temp file beside path and renames it over path, so a reader never sees a partial file and a
+    symlink planted at path is never written through. A link or other non-file at path is refused unless
+    replace_link, which replaces the link itself."""
     abs_path = os.path.abspath(os.path.expanduser(path))
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    fd = os.open(abs_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    parent = os.path.dirname(abs_path) or "."
+    os.makedirs(parent, exist_ok=True)
     try:
-        os.fchmod(fd, 0o600)
-        view = memoryview(content)
-        written = 0
-        while written < len(content):
-            written += os.write(fd, view[written:])
-    finally:
-        os.close(fd)
+        st = os.lstat(abs_path)
+        if stat.S_ISDIR(st.st_mode):
+            die(f"{abs_path} is a directory")
+        if not stat.S_ISREG(st.st_mode) and not (replace_link and stat.S_ISLNK(st.st_mode)):
+            die(f"{abs_path} is a symbolic link or special file; not written")
+    except FileNotFoundError:
+        pass
+    tmp = os.path.join(parent, f".autoweb-tmp-{os.getpid()}-{os.urandom(6).hex()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(content)
+            written = 0
+            while written < len(content):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+        os.replace(tmp, abs_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return abs_path
 
 
@@ -233,58 +268,71 @@ def default_download_path(name: str) -> str:
     stem, ext = os.path.splitext(safe)
     candidate = os.path.join(folder, safe)
     n = 1
-    while os.path.exists(candidate):
+    while os.path.lexists(candidate):
         n += 1
         candidate = os.path.join(folder, f"{stem} ({n}){ext}")
     return candidate
 
 
+def first_line(raw: bytes, what: str) -> str:
+    """The secret is the first line, at most MAX_SECRET_BYTES long, as SecretSource.firstLine reads it."""
+    if len(raw) > MAX_SECRET_BYTES and b"\n" not in raw[:MAX_SECRET_BYTES]:
+        die(f"the secret is over {MAX_SECRET_BYTES} bytes")
+    line = raw[:MAX_SECRET_BYTES].split(b"\n", 1)[0].rstrip(b"\r").decode("utf-8", errors="replace")
+    if not line:
+        die(f"{what} gave an empty secret")
+    return line
+
+
 def read_secret_cmd(cmd: str) -> str:
-    proc = subprocess.Popen(
-        ["/bin/sh", "-c", cmd],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None
-    chunks = []
-    total = 0
-    while total < MAX_SECRET_BYTES:
-        data = proc.stdout.read(min(4096, MAX_SECRET_BYTES - total))
-        if not data:
-            break
-        chunks.append(data)
-        total += len(data)
-        if b"\n" in data:
-            break
+    """Runs cmd with no stdin and reads at most MAX_SECRET_BYTES + 1 bytes of its stdout within SECRET_TIMEOUT.
+    Only a command that exits 0 gives a secret, unless its output already passed the limit."""
+    proc = subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    deadline = time.monotonic() + SECRET_TIMEOUT
+    fd = proc.stdout.fileno()
+    data = b""
+    exited_at = None
     try:
+        while len(data) <= MAX_SECRET_BYTES:
+            now = time.monotonic()
+            if now >= deadline:
+                die(f"--secret-cmd timed out after {SECRET_TIMEOUT} s")
+            if proc.poll() is not None:
+                exited_at = exited_at or now
+                # A grandchild may hold stdout open after the command exits; its output is not the command's.
+                if now - exited_at > 0.2:
+                    break
+            ready, _, _ = select.select([fd], [], [], min(0.1, deadline - now))
+            if not ready:
+                continue
+            chunk = os.read(fd, MAX_SECRET_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > MAX_SECRET_BYTES:
+            return first_line(data, "--secret-cmd")
+        try:
+            status = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            die(f"--secret-cmd timed out after {SECRET_TIMEOUT} s")
+        if status != 0:
+            die(f"--secret-cmd exited with status {status}" if status > 0 else "--secret-cmd was killed")
+        return first_line(data, "--secret-cmd")
+    finally:
         proc.stdout.close()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        die("--secret-cmd timed out")
-    raw = b"".join(chunks).split(b"\n", 1)[0].rstrip(b"\r").decode("utf-8", errors="replace")
-    if proc.returncode != 0 and not raw:
-        err = (proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else "")
-        die(f"--secret-cmd failed: {err or f'exit {proc.returncode}'}")
-    if not raw:
-        die("--secret-cmd produced an empty secret")
-    return raw
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def read_secret_file(path: str) -> str:
     abs_path = os.path.abspath(os.path.expanduser(path))
     try:
         with open(abs_path, "rb") as f:
-            raw = f.read(MAX_SECRET_BYTES)
-    except OSError as e:
-        die(f"cannot read secret file {path}: {e.strerror}")
-    line = raw.split(b"\n", 1)[0].rstrip(b"\r").decode("utf-8", errors="replace")
-    if not line:
-        die(f"secret file {path} is empty")
-    return line
+            raw = f.read(MAX_SECRET_BYTES + 1)
+    except OSError:
+        die(f"cannot read {abs_path}")
+    return first_line(raw, abs_path)
 
 
 def handle_remote_subcommand(args: list, base_url: str) -> None:
@@ -305,26 +353,25 @@ def handle_remote_subcommand(args: list, base_url: str) -> None:
         if status != 200 or not body.startswith(b"#!/usr/bin/env python3"):
             die(f"failed to fetch updated CLI (HTTP {status})")
         target = os.path.realpath(os.path.abspath(__file__))
-        parent = os.path.dirname(target)
-        fd, tmp = tempfile.mkstemp(prefix=".autoweb-update-", dir=parent)
         try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(body)
-            os.chmod(tmp, 0o755)
-            os.replace(tmp, target)
-        except Exception as e:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            write_private_file(target, body)
+            os.chmod(target, 0o755)
+        except OSError as e:
             die(f"could not update {target}: {e}")
         print(f"updated {target} from {base_url}")
         sys.exit(0)
     die("usage: autoweb remote status | update")
 
 
+def is_autoweb_skill(data: bytes) -> bool:
+    """The frontmatter test of SkillContent.isAutowebSkill: `name: autoweb` on one of the two lines after `---`."""
+    if not data.startswith(b"---\n"):
+        return False
+    return b"name: autoweb" in data.split(b"\n", 3)[1:3]
+
+
 def handle_install_skill(args: list, base_url: str) -> None:
-    agent = "all"
+    agent = None
     dest = None
     force = False
     i = 2
@@ -332,54 +379,79 @@ def handle_install_skill(args: list, base_url: str) -> None:
         tok = args[i]
         if tok == "--force":
             force = True
-        elif tok == "--dest" and i + 1 < len(args):
+        elif tok == "--dest":
+            if i + 1 >= len(args):
+                die("--dest needs a value")
             dest = args[i + 1]
             i += 1
         elif tok.startswith("--dest="):
             dest = tok.split("=", 1)[1]
-        elif not tok.startswith("-"):
+        elif tok.startswith("-"):
+            die(f"install skill does not take {tok}; run autoweb help install skill")
+        elif agent is None:
             agent = tok
+        else:
+            die("usage: autoweb install skill [agent]")
         i += 1
-    if agent not in ("claude", "codex", "antigravity", "all"):
-        die(f"install skill takes claude, codex, antigravity or all, not '{agent}'")
+    if agent is not None and agent not in list(SKILL_PATHS) + ["all"]:
+        die(f"install skill takes {', '.join(SKILL_PATHS)} or all, not '{agent}'")
+    if dest and agent == "all":
+        die("--dest names one file; name one agent: claude, codex or antigravity")
     status, body = http_request(f"{base_url}/v1/skill", timeout=15)
     if status != 200:
         die(f"failed to fetch skill from {base_url} (HTTP {status})")
     home = os.path.expanduser("~")
-    by_agent = {
-        "claude": os.path.join(home, ".claude/skills/autoweb/SKILL.md"),
-        "codex": os.path.join(home, ".codex/skills/autoweb/SKILL.md"),
-        "antigravity": os.path.join(home, ".gemini/config/skills/autoweb/SKILL.md"),
-    }
-    targets = [os.path.abspath(os.path.expanduser(dest))] if dest else (
-        list(by_agent.values()) if agent == "all" else [by_agent[agent]]
-    )
+    if dest:
+        targets = [os.path.abspath(os.path.expanduser(dest))]
+    elif agent in (None, "all"):
+        targets = [os.path.join(home, p) for p in SKILL_PATHS.values()]
+    else:
+        targets = [os.path.join(home, SKILL_PATHS[agent])]
     print("### Skill")
     for path in targets:
-        if os.path.exists(path) and not force:
-            with open(path, "rb") as f:
-                existing = f.read()
-            if existing == body:
-                print(f"- {path} was already up to date")
-                continue
-            if not existing.startswith(b"---\nname: autoweb\n"):
-                die(f"{path} is not an autoweb skill; pass --force to replace it")
-        write_private_file(path, body)
-        print(f"- installed {path}")
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISDIR(st.st_mode):
+                die(f"{path} is a folder; not replaced")
+            if stat.S_ISREG(st.st_mode):
+                # A regular file is read, never a link: the read cannot leave the skill folder.
+                with open(path, "rb") as f:
+                    existing = f.read()
+                if existing == body:
+                    print(f"- {path} was already up to date")
+                    continue
+                if not force and not is_autoweb_skill(existing):
+                    die(f"{path} is a file autoweb did not write; left alone (--force replaces it)")
+            elif not force:
+                die(f"{path} is a link or special file, not autoweb's; left alone (--force replaces it)")
+        write_private_file(path, body, replace_link=force)
+        print(f"- {'replaced' if st is not None else 'installed'} {path}")
     sys.exit(0)
 
 
 def split_argv(argv: list):
-    """Extract client-side flags (-o/--out, --secret-cmd, --secret-file) and locate command tokens."""
+    """Extracts client-side flags (-o/--out, --secret-cmd, --secret-file) and locates the command words. Secrets are
+    only located here; main reads them once it knows the request is not for help."""
     cleaned = []
     local_out = None
-    secret = None
+    secret_source = None
     timeout_override = None
     hide_dashboard = False
+    wants_help = False
+    wants_json = False
     i = 0
     end_of_opts = False
     positionals = []
     pos_indices = []
+
+    def set_secret(kind: str, value: str) -> None:
+        nonlocal secret_source
+        if secret_source is not None:
+            die("use --secret-cmd or --secret-file, not both")
+        secret_source = (kind, value)
 
     while i < len(argv):
         tok = argv[i]
@@ -394,66 +466,34 @@ def split_argv(argv: list):
             cleaned.append(tok)
             i += 1
             continue
-        if tok in ("-o", "--out"):
-            if i + 1 >= len(argv):
-                die(f"{tok} needs a path")
-            local_out = argv[i + 1]
-            i += 2
+        name, has_inline, inline = tok.partition("=") if tok.startswith("--") else (tok, "", "")
+        if name in ("-o", "--out", "--secret-cmd", "--secret-file"):
+            if has_inline:
+                value = inline
+                i += 1
+            elif i + 1 < len(argv):
+                value = argv[i + 1]
+                i += 2
+            else:
+                die(f"{name} needs a value")
+            if name in ("-o", "--out"):
+                local_out = value
+            else:
+                set_secret(name, value)
             continue
-        if tok.startswith("--out="):
-            local_out = tok.split("=", 1)[1]
-            i += 1
-            continue
-        if tok == "--secret-cmd":
-            if i + 1 >= len(argv):
-                die("--secret-cmd needs a command")
-            if secret is not None:
-                die("use either --secret-cmd or --secret-file, not both")
-            secret = read_secret_cmd(argv[i + 1])
-            i += 2
-            continue
-        if tok.startswith("--secret-cmd="):
-            if secret is not None:
-                die("use either --secret-cmd or --secret-file, not both")
-            secret = read_secret_cmd(tok.split("=", 1)[1])
-            i += 1
-            continue
-        if tok == "--secret-file":
-            if i + 1 >= len(argv):
-                die("--secret-file needs a path")
-            if secret is not None:
-                die("use either --secret-cmd or --secret-file, not both")
-            secret = read_secret_file(argv[i + 1])
-            i += 2
-            continue
-        if tok.startswith("--secret-file="):
-            if secret is not None:
-                die("use either --secret-cmd or --secret-file, not both")
-            secret = read_secret_file(tok.split("=", 1)[1])
-            i += 1
-            continue
-        if tok == "--timeout" and i + 1 < len(argv):
+        if name in ("-h", "--help"):
+            wants_help = True
+        if name == "--json":
+            wants_json = True
+        if name == "--timeout":
+            raw = inline if has_inline else (argv[i + 1] if i + 1 < len(argv) else "")
             try:
-                timeout_override = int(argv[i + 1])
+                timeout_override = int(raw)
             except ValueError:
                 pass
-            cleaned.extend([tok, argv[i + 1]])
-            i += 2
-            continue
-        if tok.startswith("--timeout="):
-            try:
-                timeout_override = int(tok.split("=", 1)[1])
-            except ValueError:
-                pass
-            cleaned.append(tok)
-            i += 1
-            continue
-        if tok == "--hide":
+        if name == "--hide":
             hide_dashboard = True
-            cleaned.append(tok)
-            i += 1
-            continue
-        if tok in VALUE_FLAGS:
+        if name in VALUE_FLAGS and not has_inline:
             cleaned.append(tok)
             if i + 1 < len(argv):
                 cleaned.append(argv[i + 1])
@@ -461,7 +501,7 @@ def split_argv(argv: list):
                 continue
             i += 1
             continue
-        if tok.startswith("-"):
+        if tok.startswith("-") and len(tok) > 1:
             cleaned.append(tok)
             i += 1
             continue
@@ -470,7 +510,18 @@ def split_argv(argv: list):
         cleaned.append(tok)
         i += 1
 
-    return cleaned, positionals, pos_indices, local_out, secret, timeout_override, hide_dashboard
+    wants_help = wants_help or not positionals or positionals[0] == "help"
+    return cleaned, positionals, pos_indices, local_out, secret_source, timeout_override, hide_dashboard, wants_json, wants_help
+
+
+def read_upload(path: str, what: str) -> tuple:
+    fpath = os.path.abspath(os.path.expanduser(path))
+    try:
+        with open(fpath, "rb") as f:
+            data = f.read(MAX_MEDIA_BYTES + 1) if what == "media" else f.read()
+    except OSError:
+        die(f"cannot read {path}")
+    return os.path.basename(fpath), data
 
 
 def main() -> None:
@@ -479,49 +530,38 @@ def main() -> None:
 
     if raw_argv and raw_argv[0] == "remote":
         handle_remote_subcommand(raw_argv, base_url)
-    if len(raw_argv) >= 2 and raw_argv[0] == "install" and raw_argv[1] == "skill":
+    if len(raw_argv) >= 2 and raw_argv[0] == "install" and raw_argv[1] == "skill" and "-h" not in raw_argv and "--help" not in raw_argv:
         handle_install_skill(raw_argv, base_url)
 
-    cleaned, positionals, pos_indices, local_out, secret, timeout_override, hide_dashboard = split_argv(raw_argv)
+    cleaned, positionals, pos_indices, local_out, secret_source, timeout_override, hide_dashboard, wants_json, wants_help = split_argv(raw_argv)
     cmd0 = positionals[0] if positionals else ""
     cmd2 = " ".join(positionals[:2]) if len(positionals) >= 2 else ""
+
+    secret = None
+    if secret_source is not None and not wants_help:
+        kind, value = secret_source
+        secret = read_secret_cmd(value) if kind == "--secret-cmd" else read_secret_file(value)
 
     uploads = []
     want_file = False
     want_output_text = False
 
-    if cmd0 == "upload" and len(positionals) >= 3:
-        for idx_in_pos in range(2, len(positionals)):
-            fpath = os.path.abspath(os.path.expanduser(positionals[idx_in_pos]))
-            try:
-                with open(fpath, "rb") as f:
-                    data = f.read()
-            except OSError:
-                die(f"no such file: {positionals[idx_in_pos]}")
-            name = os.path.basename(fpath) or "upload"
-            uploads.append({"name": name, "data": base64.b64encode(data).decode("ascii")})
-            cleaned[pos_indices[idx_in_pos]] = name
+    if wants_help:
+        pass
+    elif cmd0 == "upload" and len(positionals) >= 3:
+        for idx in range(2, len(positionals)):
+            name, data = read_upload(positionals[idx], "upload")
+            uploads.append({"name": name or "upload", "data": base64.b64encode(data).decode("ascii")})
+            cleaned[pos_indices[idx]] = name
     elif cmd2 == "state load" and len(positionals) >= 3:
-        fpath = os.path.abspath(os.path.expanduser(positionals[2]))
-        try:
-            with open(fpath, "rb") as f:
-                data = f.read()
-        except OSError:
-            die(f"cannot read {positionals[2]}")
-        name = os.path.basename(fpath) or "state.json"
-        uploads.append({"name": name, "data": base64.b64encode(data).decode("ascii")})
+        name, data = read_upload(positionals[2], "state")
+        uploads.append({"name": name or "state.json", "data": base64.b64encode(data).decode("ascii")})
         cleaned[pos_indices[2]] = name
     elif cmd2 == "media set" and len(positionals) >= 3 and positionals[2] != "pattern":
-        fpath = os.path.abspath(os.path.expanduser(positionals[2]))
-        try:
-            with open(fpath, "rb") as f:
-                data = f.read()
-        except OSError:
-            die(f"cannot read {positionals[2]}")
+        name, data = read_upload(positionals[2], "media")
         if len(data) > MAX_MEDIA_BYTES:
-            die(f"{positionals[2]} is {len(data) >> 20} MB; media set takes files up to 25 MB")
-        name = os.path.basename(fpath) or "media"
-        uploads.append({"name": name, "data": base64.b64encode(data).decode("ascii")})
+            die(f"{positionals[2]} is over {MAX_MEDIA_BYTES >> 20} MB; media set takes files up to {MAX_MEDIA_BYTES >> 20} MB")
+        uploads.append({"name": name or "media", "data": base64.b64encode(data).decode("ascii")})
         cleaned[pos_indices[2]] = name
     elif cmd0 == "pdf":
         if local_out is None and len(positionals) >= 2:
@@ -579,8 +619,11 @@ def main() -> None:
             raw_bytes = base64.b64decode(file_obj["data"])
             dest = out_label or default_download_path(file_obj.get("name") or "output")
             saved = write_private_file(dest, raw_bytes)
-            if not out_label and file_obj.get("name"):
-                stdout = stdout.replace(file_obj["name"], saved, 1)
+            placeholder = file_obj.get("placeholder")
+            if placeholder:
+                # The host put a unique token where the path goes; in --json output the path must be escaped.
+                shown = json.dumps(saved)[1:-1] if wants_json else saved
+                stdout = stdout.replace(placeholder, shown)
         elif resp.get("outputText") is not None and out_label:
             write_private_file(out_label, resp["outputText"].encode("utf-8"))
 

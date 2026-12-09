@@ -149,10 +149,6 @@ public enum UpdatePolicy {
         guard expected == actual else { throw Failure("checksum mismatch: expected \(expected), got \(actual); the download was not installed") }
     }
 
-    public static func sha256Hex(of data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
     /// Hashes a file in 1 MB reads, so a large disk image never sits in memory whole.
     public static func sha256Hex(ofFileAt path: String) throws -> String {
         guard let handle = FileHandle(forReadingAtPath: path) else { throw Failure("could not read \(path)") }

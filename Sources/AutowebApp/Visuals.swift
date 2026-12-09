@@ -82,7 +82,8 @@ extension Browser {
         try PrivateFile.write(data, toPath: outPath)
 
         let dims = Self.imageDimensions(data).map { "\($0.width)x\($0.height), " } ?? ""
-        return Response(ok: true, sections: [.result("saved \(outPath) (\(dims)\(data.count) bytes)")] + (await context(tab, in: workspace)))
+        return Response(ok: true, sections: [.result("saved \(outPath) (\(dims)\(data.count) bytes)")] + (await context(tab, in: workspace)),
+                        artifactPath: outPath)
     }
 
     func pdf(_ request: Request) async throws -> Response {
@@ -121,7 +122,8 @@ extension Browser {
             throw Failure("Page.printToPDF returned no PDF data")
         }
         try PrivateFile.write(data, toPath: outPath)
-        return Response(ok: true, sections: [.result("saved \(outPath) (\(data.count) bytes)")] + (await context(tab, in: workspace)))
+        return Response(ok: true, sections: [.result("saved \(outPath) (\(data.count) bytes)")] + (await context(tab, in: workspace)),
+                        artifactPath: outPath)
     }
 
     func viewport(_ request: Request) async throws -> Response {
@@ -146,7 +148,7 @@ extension Browser {
             }
             return Response(ok: true, sections: [Section("Viewport", lines.joined(separator: "\n"), format: .fields)] + (await context(tab, in: workspace)))
 
-        case "viewport resize", "viewport set":
+        case "viewport resize":
             guard let width = Int(request.args[0]), let height = Int(request.args[1]),
                   (1...10_000).contains(width), (1...10_000).contains(height) else {
                 throw Failure("viewport width and height must be whole numbers between 1 and 10000")

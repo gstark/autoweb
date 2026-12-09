@@ -16,7 +16,7 @@ public enum CommandLog {
         "timeout", "text", "url", "max-results", "filter", "domain", "path", "out",
         "type", "status", "content-type", "format", "color-scheme", "device", "kind", "rp", "dest",
     ]
-    /// Upper bound on option/arg values collected for error-message redaction so multi-megabyte payloads (e.g. `--data`)
+    /// Upper bound on option/arg values collected for error-message redaction so multi-megabyte payloads (a `state load` file)
     /// are not scanned on every error.
     private static let maxRedactionValueBytes = 4096
 
@@ -52,7 +52,7 @@ public enum CommandLog {
                     shown[option.key] = withoutSecrets(option.value, isAddress: option.key == "url")
                 } else {
                     shown[option.key] = SecretRedactor.mask
-                    guard option.key != "data", option.value.utf8.count <= maxRedactionValueBytes else { return }
+                    guard option.value.utf8.count <= maxRedactionValueBytes else { return }
                     secrets.insert(option.value)
                     // Repeatable headers travel as a JSON array; also scrub each header and its value if echoed in an error.
                     if option.key == "headers" {

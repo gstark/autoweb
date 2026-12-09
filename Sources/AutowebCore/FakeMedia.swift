@@ -80,6 +80,53 @@ public enum MediaKind: String, Codable, Equatable, Hashable, CaseIterable, Senda
     case pattern
 }
 
+/// A video or audio file for `media set`. The CLI (or the remote bridge) checks it and copies it into the root's
+/// staging folder; the app reads the copy there, so the bytes never cross the socket and the app never opens the
+/// caller's folders.
+public enum MediaFile {
+    public static let maxBytes = 25 << 20
+    /// The request option that names the staged copy.
+    public static let stagedOption = "media-file"
+    public static let types = [
+        "mp4": "video/mp4", "m4v": "video/mp4", "webm": "video/webm", "mov": "video/quicktime", "ogv": "video/ogg",
+        "mp3": "audio/mpeg", "m4a": "audio/mp4", "wav": "audio/wav", "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/ogg",
+    ]
+
+    public static func mimeType(of name: String) throws -> String {
+        guard let type = types[(name as NSString).pathExtension.lowercased()] else {
+            throw Failure("media set takes pattern or a video or audio file (\(types.keys.sorted().joined(separator: ", "))), not \(name)")
+        }
+        return type
+    }
+
+    public static func checkSize(_ bytes: Int, name: String) throws {
+        guard bytes <= maxBytes else { throw Failure("\(name) is \(bytes >> 20) MB; media set takes files up to \(maxBytes >> 20) MB") }
+    }
+
+    /// Sets `--kind` from the file's type when the caller gave none, and refuses `--kind pattern` for a file.
+    public static func applyKind(mime: String, to options: inout [String: String]) throws {
+        if options["kind"] == nil { options["kind"] = mime.hasPrefix("audio/") ? "audio" : "both" }
+        if options["kind"] == MediaKind.pattern.rawValue {
+            throw Failure("--kind pattern is for media set pattern; a file gives video, audio or both")
+        }
+    }
+
+    /// Reads a staged copy as a `data:` URI. Refuses a path outside `stagingFolder`, a link, and a file over the limit.
+    public static func readStaged(_ path: String, stagingFolder: URL) throws -> String {
+        let basePath = stagingFolder.standardizedFileURL.resolvingSymlinksInPath().path
+        let base = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        let raw = URL(fileURLWithPath: path).standardizedFileURL
+        // Resolve symlinks on the parent so a directory link cannot escape `stagingFolder`, while passing the
+        // unresolved final path to `PrivateFile.read` (`O_NOFOLLOW`) so a symlink file itself is still rejected.
+        let resolvedParent = raw.deletingLastPathComponent().resolvingSymlinksInPath()
+        let canonical = resolvedParent.appendingPathComponent(raw.lastPathComponent)
+        guard canonical.path.hasPrefix(base) else { throw Failure("media set file is not in \(stagingFolder.path)") }
+        let mime = try mimeType(of: raw.lastPathComponent)
+        let data = try PrivateFile.read(raw.path, maxBytes: maxBytes)
+        return "data:\(mime);base64,\(data.base64EncodedString())"
+    }
+}
+
 /// Per-workspace fake camera and microphone configuration injected into pages via `FakeMediaScripts`.
 public struct FakeMediaConfig: Codable, Equatable, Sendable {
     public typealias MediaKind = AutowebCore.MediaKind

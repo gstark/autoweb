@@ -202,4 +202,38 @@ public enum Output {
     }
 
     private static func kilobytes(_ bytes: Int) -> String { "\(max(1, Int((Double(bytes) / 1024).rounded()))) KB" }
+
+    /// How a reply prints: markdown by default, `--raw`, or `--json`.
+    public enum Mode: Sendable { case markdown, raw, json }
+
+    /// A reply as the CLI prints it: what goes to stdout and stderr, and the exit status.
+    public struct Rendered: Equatable, Sendable {
+        public var stdout = ""
+        public var stderr = ""
+        public var exitCode: Int32 = 0
+
+        public init(stdout: String = "", stderr: String = "", exitCode: Int32 = 0) {
+            (self.stdout, self.stderr, self.exitCode) = (stdout, stderr, exitCode)
+        }
+
+        /// A failure before the app answered: `autoweb: <message>` on stderr.
+        public static func failure(_ message: String) -> Rendered { Rendered(stderr: "autoweb: \(message)\n", exitCode: 1) }
+    }
+
+    /// The one place a reply becomes CLI output, for the local CLI and the remote bridge alike. A failure goes to
+    /// stderr (except with `--json`); `--raw` sends notes and events to stderr.
+    public static func render(_ sections: [Section], ok: Bool, error: String?, mode: Mode) -> Rendered {
+        let exitCode: Int32 = ok ? 0 : 1
+        switch mode {
+        case .json:
+            return Rendered(stdout: json(sections, ok: ok, error: error) + "\n", exitCode: exitCode)
+        case _ where !ok:
+            let text = ["Error: " + (error ?? "failed"), markdown(sections)].filter { !$0.isEmpty }.joined(separator: "\n")
+            return Rendered(stderr: text + "\n", exitCode: exitCode)
+        case .raw:
+            return Rendered(stdout: raw(sections) + "\n", stderr: rawNotes(sections).map { "autoweb: \($0)\n" }.joined())
+        case .markdown:
+            return Rendered(stdout: markdown(sections) + "\n")
+        }
+    }
 }

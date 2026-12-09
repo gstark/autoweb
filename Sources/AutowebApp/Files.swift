@@ -87,7 +87,7 @@ extension Tab {
 
     /// `<root>/downloads/<name>`, in a folder only this user reads, never over a file already there.
     static func managedDownloadPath(_ suggested: String) throws -> String {
-        let folder = Autoweb.paths.root.appendingPathComponent("downloads")
+        let folder = Autoweb.paths.downloadsFolder
         try PrivateFile.createDirectory(folder)
         var name = (suggested as NSString).lastPathComponent.replacingOccurrences(of: ":", with: "_")
         while name.hasPrefix(".") { name.removeFirst() }
@@ -158,7 +158,7 @@ extension Browser {
         while !wait.complete {
             if wait.canceled { throw Failure("the download from \(target) was canceled") }
             if wait.id == nil, Date().timeIntervalSince(clicked) > 1.5, !tab.isLoading, let saved = try await savedInline(tab, wait) {
-                return Response(ok: true, sections: [.result(saved)] + (await context(tab, in: workspace)))
+                return Response(ok: true, sections: [.result(saved.text)] + (await context(tab, in: workspace)), artifactPath: saved.path)
             }
             guard Date() < deadline else {
                 throw Failure(wait.id == nil ? "\(target) started no download within \(Self.number(seconds)) s"
@@ -167,11 +167,12 @@ extension Browser {
             _ = await wait.changed.wait(timeout: .milliseconds(250))
         }
         let path = wait.path ?? ""
-        return Response(ok: true, sections: [.result("saved \(path) (\(wait.bytes) bytes)")] + (await context(tab, in: workspace)))
+        return Response(ok: true, sections: [.result("saved \(path) (\(wait.bytes) bytes)")] + (await context(tab, in: workspace)),
+                        artifactPath: wait.path)
     }
 
     /// When the click opened a PDF in the tab (or in a popup it made current) instead of downloading it, its bytes.
-    private func savedInline(_ tab: Tab, _ wait: DownloadWait) async throws -> String? {
+    private func savedInline(_ tab: Tab, _ wait: DownloadWait) async throws -> (text: String, path: String)? {
         let shown = tab.workspace?.currentTab ?? tab
         guard let type = try? await shown.session?.cdp.evaluate("document.contentType"), type == "application/pdf" else { return nil }
         let json = try await pageScript(shown, PageScripts.documentBytesBody, [:], in: nil)
@@ -180,6 +181,6 @@ extension Browser {
         let name = URL(string: shown.url)?.lastPathComponent ?? "document.pdf"
         let path = try wait.out ?? Tab.managedDownloadPath(name.hasSuffix(".pdf") ? name : name + ".pdf")
         try PrivateFile.write(data, toPath: path)
-        return "saved \(path) (\(data.count) bytes) from the PDF the page showed"
+        return ("saved \(path) (\(data.count) bytes) from the PDF the page showed", path)
     }
 }

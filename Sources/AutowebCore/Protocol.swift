@@ -29,11 +29,15 @@ public struct Response: Codable, Sendable, Equatable {
     public var sections: [Section]
     /// Why it failed, without an "Error: " prefix.
     public var error: String?
+    /// The file the command wrote (a screenshot, a PDF, a download, a Dashboard picture), so a client can find it
+    /// without parsing the answer's text.
+    public var artifactPath: String?
 
-    public init(ok: Bool, sections: [Section], error: String? = nil) {
+    public init(ok: Bool, sections: [Section], error: String? = nil, artifactPath: String? = nil) {
         self.ok = ok
         self.sections = sections
         self.error = error
+        self.artifactPath = artifactPath
     }
 
     public static func failure(_ error: String, sections: [Section] = []) -> Response { Response(ok: false, sections: sections, error: error) }
@@ -78,6 +82,12 @@ public enum Autoweb {
         public var cefFolder: URL { root.appendingPathComponent("cef") }
         public var logsFolder: URL { root.appendingPathComponent("logs") }
         public var configFile: URL { root.appendingPathComponent("config.json") }
+        /// Where a download goes when the caller gave no -o.
+        public var downloadsFolder: URL { root.appendingPathComponent("downloads") }
+        /// Files the CLI hands the app by path (a `media set` file), so large bytes never travel through the socket.
+        public var stagingFolder: URL { root.appendingPathComponent("tmp") }
+        /// Held while a CLI launches the app for this root, so parallel agents start one copy.
+        public var launchLock: URL { root.appendingPathComponent("autoweb.sock.launch") }
     }
 
     private static let resolved = resolveRoot(ProcessInfo.processInfo.environment[rootEnvironmentVariable], home: FileManager.default.homeDirectoryForCurrentUser)

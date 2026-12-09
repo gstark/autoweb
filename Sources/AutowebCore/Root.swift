@@ -9,9 +9,9 @@ extension Autoweb {
     /// Names autoweb creates directly in a root that are distinctive enough to recognize a root made before the marker
     /// existed. A generic name such as `logs` never proves ownership by itself.
     private static let distinctiveRootEntries: Set<String> = [
-        "autoweb.sock", "autoweb.sock.lock", "cef", "profiles", "config.json", "Autoweb.app",
+        "autoweb.sock", "autoweb.sock.lock", "autoweb.sock.launch", "cef", "profiles", "config.json", "Autoweb.app",
     ]
-    private static let genericRootEntries: Set<String> = ["logs", ".DS_Store"]
+    private static let genericRootEntries: Set<String> = ["logs", "tmp", ".DS_Store"]
 
     /// nil when `root` may be used as an autoweb root, else a message for the person. This stops
     /// `AUTOWEB_ROOT=<some project>` from filling an unrelated folder with sockets and browser profiles.

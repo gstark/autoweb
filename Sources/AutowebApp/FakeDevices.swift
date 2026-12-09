@@ -42,11 +42,12 @@ extension Browser {
                 }
                 config = FakeMediaConfig(kind: .pattern)
             } else {
-                // The CLI read the file and sent it as a data URI.
-                guard let data = request.options["data"], data.hasPrefix("data:") else {
+                // The CLI copied the file into the root's staging folder; the caller's own folders stay closed to the app.
+                guard let staged = request.options[MediaFile.stagedOption] else {
                     throw Failure("media set takes pattern or a file path; the file did not arrive")
                 }
-                config = FakeMediaConfig(mediaURL: data, kind: MediaKind(rawValue: request.options["kind"] ?? "both") ?? .both)
+                let uri = try MediaFile.readStaged(staged, stagingFolder: Autoweb.paths.stagingFolder)
+                config = FakeMediaConfig(mediaURL: uri, kind: MediaKind(rawValue: request.options["kind"] ?? "both") ?? .both)
             }
             workspace.fakeMedia = config
             workspace.fakeMediaSource = request.args[0]

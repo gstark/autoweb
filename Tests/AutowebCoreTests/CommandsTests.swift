@@ -288,7 +288,8 @@ private func error(_ argv: String...) -> String? {
 
     for verb in ["show", "get"] {
         let detail = try run("net", verb, "3", "--res-headers", "--res-body")
-        #expect(detail.command == "net \(verb)")
+        // net get is an alias: the app only ever sees net show.
+        #expect(detail.command == "net show")
         #expect(detail.args == ["3"])
         #expect(detail.options == ["res-body": "", "res-headers": ""])
     }
@@ -328,7 +329,9 @@ private func error(_ argv: String...) -> String? {
     #expect(pdf.options == ["format": "A4", "single-page": ""])
 
     #expect(try run("viewport", "resize", "800", "600").command == "viewport resize")
-    #expect(try run("viewport", "set", "800", "600").command == "viewport set")
+    #expect(try run("viewport", "set", "800", "600").command == "viewport resize")
+    #expect(try CommandRegistry.help(["net", "get"]).hasPrefix("usage: autoweb net show <id>"))
+    #expect(try CommandRegistry.help(["viewport", "set"]).hasPrefix("usage: autoweb viewport resize"))
     let emu = try run("viewport", "emulate", "--color-scheme=dark", "--device=iphone")
     #expect(emu.command == "viewport emulate")
     #expect(emu.options == ["color-scheme": "dark", "device": "iphone"])
@@ -478,13 +481,13 @@ private func error(_ argv: String...) -> String? {
     #expect(error("media", "set", "clip.mp4", "--kind", "screen") == "--kind must be pattern, video, audio or both, not 'screen'")
 }
 
-@Test func mediaDataStaysOutOfTheLog() throws {
+@Test func mediaStagedPathStaysOutOfTheLog() throws {
     let request = Request(workspace: "w", command: "media set", args: ["/tmp/clip.mp4"],
-                          options: ["kind": "both", "data": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"])
+                          options: ["kind": "both", MediaFile.stagedOption: "/root/tmp/media-1/clip.mp4"])
     let line = CommandLog.line(request, ok: true, error: nil, at: Date(timeIntervalSince1970: 0), seconds: 0)
     #expect(line.contains("/tmp/clip.mp4"))
     #expect(line.contains("\"kind\":\"both\""))
-    #expect(!line.contains("AAAAIGZ0eXBpc29t"))
+    #expect(!line.contains("/root/tmp/media-1"))
 }
 
 @Test func videoCommandsParse() throws {
