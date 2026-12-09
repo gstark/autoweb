@@ -179,15 +179,19 @@ private func linkTarget(_ path: String) -> String? { try? FileManager.default.de
     for needle in ["snapshot", "click", "fill", "-p <name>", "never activate the window", "cdp url", "connectOverCDP", "ext load", "--secret-cmd", "1Password", "- Login: required", "clipboard get"] {
         #expect(text.contains(needle), "skill text lacks \(needle)")
     }
-    let repoSkill = URL(fileURLWithPath: #filePath)
+    let repoRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-        .appendingPathComponent("skill/SKILL.md")
-    if FileManager.default.fileExists(atPath: repoSkill.path) {
-        let onDisk = try String(contentsOf: repoSkill, encoding: .utf8)
-        #expect(onDisk == text, "skill/SKILL.md must stay in sync with SkillContent.markdown")
-    }
+    let repoSkill = repoRoot.appendingPathComponent("skill/SKILL.md")
+    try #require(FileManager.default.fileExists(atPath: repoSkill.path), "skill/SKILL.md must exist")
+    let onDisk = try String(contentsOf: repoSkill, encoding: .utf8)
+    #expect(onDisk == text, "skill/SKILL.md must stay in sync with SkillContent.markdown")
+
+    let repoRemoteCLI = repoRoot.appendingPathComponent("scripts/autoweb-remote.py")
+    try #require(FileManager.default.fileExists(atPath: repoRemoteCLI.path), "scripts/autoweb-remote.py must exist")
+    let onDiskRemoteCLI = try String(contentsOf: repoRemoteCLI, encoding: .utf8)
+    #expect(onDiskRemoteCLI == RemoteCLI.script, "scripts/autoweb-remote.py must stay in sync with RemoteCLI.script")
 }
 
 // MARK: SemVer

@@ -22,7 +22,7 @@ usage: scripts/release.sh [--dry-run] [--version <version>]
 Options:
   --dry-run            Build, inside-out sign (ad-hoc if AUTOWEB_RELEASE_IDENTITY is
                        unset), create the DMG and .sha256, and skip notarization.
-  --version <version>  Override CFBundleShortVersionString for the release artifact.
+  --version <version>  Assert the release version matches top-level VERSION.
   -h, --help           Show this help message.
 EOF
 }
@@ -72,23 +72,21 @@ done
 cd "$(dirname "$0")/.."
 root=$PWD
 
-app_entitlements="$root/Resources/Entitlements.plist"
-helper_entitlements="$root/Resources/Helper-Entitlements.plist"
-
-for plist in "$app_entitlements" "$helper_entitlements"; do
-    if [ ! -f "$plist" ]; then
-        echo "release: missing entitlements file: $plist" >&2
-        exit 1
-    fi
-done
-
-if [ -z "$version" ]; then
-    version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
-fi
-if [ -z "$version" ]; then
-    echo "release: could not determine version from Resources/Info.plist" >&2
+if [ ! -f "$root/VERSION" ]; then
+    echo "release: VERSION file is missing at $root/VERSION" >&2
     exit 1
 fi
+file_version=$(/usr/bin/tr -d ' \t\r\n' < "$root/VERSION")
+if [ -z "$file_version" ]; then
+    echo "release: VERSION file is empty" >&2
+    exit 1
+fi
+
+if [ -n "$version" ] && [ "$version" != "$file_version" ]; then
+    echo "release: --version $version does not match VERSION ($file_version); update VERSION first so compiled CLI and app plists stay in sync" >&2
+    exit 2
+fi
+version=$file_version
 
 identity=${AUTOWEB_RELEASE_IDENTITY:-}
 notary_profile=${AUTOWEB_NOTARY_PROFILE:-}
@@ -116,24 +114,6 @@ if ! $dry_run && [ -n "$notary_profile" ]; then
     fi
 fi
 
-sign_item() {
-    entitlements=$1
-    target=$2
-    if [ "$identity" = "-" ]; then
-        if [ -n "$entitlements" ]; then
-            /usr/bin/codesign --force --options runtime --entitlements "$entitlements" --sign - "$target" >&2
-        else
-            /usr/bin/codesign --force --options runtime --sign - "$target" >&2
-        fi
-    else
-        if [ -n "$entitlements" ]; then
-            /usr/bin/codesign --force --options runtime --timestamp --entitlements "$entitlements" --sign "$identity" "$target" >&2
-        else
-            /usr/bin/codesign --force --options runtime --timestamp --sign "$identity" "$target" >&2
-        fi
-    fi
-}
-
 stage=
 app_zip=
 cleanup() {
@@ -146,14 +126,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "release: building Autoweb $version (arm64)" >&2
-# Build with ad-hoc signing in build.sh; we immediately re-sign inside-out below with Hardened Runtime entitlements.
-AUTOWEB_SIGN=- "$root/scripts/build.sh"
+echo "release: building and signing Autoweb $version (arm64, identity: $identity)" >&2
+if [ "$identity" != "-" ]; then
+    CONFIG=release "$root/scripts/build.sh" --sign "$identity" --runtime --timestamp
+else
+    CONFIG=release "$root/scripts/build.sh" --sign "$identity" --runtime
+fi
 
 app="$root/build/Autoweb.app"
-contents="$app/Contents"
-frameworks="$contents/Frameworks"
-framework="$frameworks/Chromium Embedded Framework.framework"
 dmg="$root/build/Autoweb-${version}-arm64.dmg"
 sha="$dmg.sha256"
 
@@ -161,43 +141,6 @@ if [ ! -d "$app" ]; then
     echo "release: expected app bundle at $app" >&2
     exit 1
 fi
-
-# Stamp the built bundle plists with the requested release version without modifying tracked Resources/*.plist.
-/usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$contents/Info.plist"
-for suffix in "" " (GPU)" " (Renderer)" " (Plugin)"; do
-    helper="$frameworks/Autoweb Helper${suffix}.app"
-    if [ -f "$helper/Contents/Info.plist" ]; then
-        /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$helper/Contents/Info.plist"
-    fi
-done
-
-echo "release: re-signing $app inside-out (identity: $identity)" >&2
-
-# 1. CEF framework nested dylibs.
-for dylib in "$framework"/Libraries/*.dylib; do
-    if [ -f "$dylib" ]; then
-        sign_item "" "$dylib"
-    fi
-done
-
-# 2. Chromium Embedded Framework bundle itself.
-sign_item "" "$framework"
-
-# 3. All four CEF helper apps with JIT / unsigned-executable-memory entitlements.
-for suffix in "" " (GPU)" " (Renderer)" " (Plugin)"; do
-    helper="$frameworks/Autoweb Helper${suffix}.app"
-    if [ ! -d "$helper" ]; then
-        echo "release: missing CEF helper bundle: $helper" >&2
-        exit 1
-    fi
-    sign_item "$helper_entitlements" "$helper"
-done
-
-# 4. Bundled autoweb CLI helper binary.
-sign_item "" "$contents/Helpers/autoweb"
-
-# 5. Main Autoweb.app bundle with Hardened Runtime + library-validation/network entitlements.
-sign_item "$app_entitlements" "$app"
 
 echo "release: verifying code signature" >&2
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$app" >&2

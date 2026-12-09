@@ -132,5 +132,17 @@ private final class AtomicBool: @unchecked Sendable {
     #expect(Autoweb.isTestBuild("com.gstark.autoweb.test"))
     #expect(!Autoweb.isTestBuild("com.gstark.autoweb"))
     #expect(Autoweb.maxRequestBytes == 16 << 20)
-    #expect(Autoweb.version == "0.1.0")
+    #expect(SemVer(Autoweb.version) != nil)
+}
+
+@Test func versionMatchesTopLevelVersionFile() throws {
+    let versionURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("VERSION")
+    try #require(FileManager.default.fileExists(atPath: versionURL.path), "top-level VERSION file must exist")
+    let onDisk = try String(contentsOf: versionURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    #expect(SemVer(Autoweb.version) != nil)
+    #expect(Autoweb.version == onDisk, "Autoweb.version must match top-level VERSION")
 }

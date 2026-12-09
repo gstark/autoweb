@@ -122,8 +122,8 @@ autoweb -w t state save state.json && autoweb -w other state load state.json
 autoweb -w t cdp url                                                # focus-safe proxy URL for chromium.connectOverCDP(url)
 autoweb -w t cdp targets                                            # target IDs for this workspace
 autoweb -w t cdp call Runtime.evaluate '{"expression":"1+1"}'
-autoweb -p work ext load ./my-mv3-extension                         # staged in <root>/extensions/; loads on next launch
-autoweb -p work ext list && autoweb -p work ext remove <id>
+autoweb ext load ./my-mv3-extension                                 # staged in <root>/extensions/; loads into every persistent profile on next launch (ephemeral profiles stay extension-free)
+autoweb ext list && autoweb ext remove <id>
 ```
 
 Playwright attaches through `cdp url` without activating Autoweb (`Page.bringToFront` is intercepted) and coexists with `autoweb` commands; `browser.close()` only disconnects.
@@ -162,9 +162,13 @@ for u in cands:
             if json.loads(r.read()).get("service") == "autoweb": print(u); break
     except Exception: pass
 ')
-  mkdir -p "$HOME/.local/bin"
-  curl -fsSL "${BASE}/v1/cli" -o "$HOME/.local/bin/autoweb" && chmod +x "$HOME/.local/bin/autoweb"
-  export PATH="$HOME/.local/bin:$PATH"
+  if [ -n "$BASE" ]; then
+    mkdir -p "$HOME/.local/bin"
+    curl -fsSL "${BASE}/v1/cli" -o "$HOME/.local/bin/autoweb" && chmod +x "$HOME/.local/bin/autoweb"
+    export PATH="$HOME/.local/bin:$PATH"
+  else
+    echo "autoweb: no Mac host found on Tailscale" >&2
+  fi
 fi
 autoweb remote status
 ```

@@ -21,7 +21,9 @@ let cefTargets: [Target] = [
 
 // Pure Swift: the CLI and its unit tests must build and run on a machine or worktree without a CEF checkout.
 let coreTargets: [Target] = [
-    .target(name: "AutowebCore"),
+    .executableTarget(name: "EmbedAssetsTool", path: "Sources/EmbedAssetsTool"),
+    .plugin(name: "EmbedAssets", capability: .buildTool(), dependencies: ["EmbedAssetsTool"], path: "Plugins/EmbedAssets"),
+    .target(name: "AutowebCore", plugins: [.plugin(name: "EmbedAssets")]),
     .executableTarget(name: "autoweb", dependencies: ["AutowebCore"]),
     .testTarget(name: "AutowebCoreTests", dependencies: ["AutowebCore"]),
 ]

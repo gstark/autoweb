@@ -10,6 +10,22 @@ Chromium adds what WebKit cannot give agweb:
 - Chrome extensions.
 - Sites that only work in Chrome.
 
-## Status
+## Build, Install, and Test
 
-Early planning. Nothing to install yet.
+Requires macOS 15+ (Apple Silicon), Xcode/Swift toolchain, `cmake`, `ninja`, and `just`.
+
+```sh
+# 1. Fetch prebuilt CEF and build libcef_dll_wrapper (cached across worktrees)
+scripts/fetch-cef.sh
+
+# 2. Build and install /Applications/Autoweb.app and link the `autoweb` CLI
+just install
+
+# 3. Install the agent skill for Claude Code, Codex, and Antigravity
+autoweb install skill
+
+# Run unit tests (works with or without .cef)
+just test
+```
+
+See [skill/SKILL.md](skill/SKILL.md) for the full CLI usage guide, agent patterns, and remote Tailscale setup.

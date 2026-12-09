@@ -312,7 +312,8 @@ final class Browser {
         }
         switch request.command {
         case "version":
-            return Response(ok: true, sections: [.bare("Autoweb \(Autoweb.version)")])
+            let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? Autoweb.version
+            return Response(ok: true, sections: [.bare("Autoweb \(appVersion)")])
         case "open", "goto":
             return try await open(request)
         case "back", "forward", "reload":

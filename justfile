@@ -2,6 +2,27 @@
 default:
     @just --list
 
+# Runs the Swift unit test suite.
+test *args:
+    CC=/usr/bin/clang /usr/bin/swift test --manifest-cache none {{args}}
+
+# Runs the isolated end-to-end selftest suite in a temporary directory.
+selftest *args:
+    #!/bin/sh
+    set -eu
+    tmp=$(/usr/bin/mktemp -d /tmp/aw-selftest.XXXXXX)
+    cleanup() {
+        if [ "${KEEP:-0}" != "1" ]; then
+            /bin/rm -rf "$tmp"
+        fi
+    }
+    trap cleanup EXIT
+    if [ -n "{{args}}" ]; then
+        scripts/selftest.sh {{args}}
+    else
+        scripts/selftest.sh "$tmp"
+    fi
+
 # Builds build/debug/Autoweb.app without optimization.
 debug:
     CONFIG=debug scripts/build.sh
@@ -21,15 +42,34 @@ install config="release":
     esac
     CONFIG="{{config}}" scripts/build.sh
     dest="/Applications/Autoweb.app"
-    if /usr/bin/pgrep -f "$dest/Contents/MacOS/Autoweb" >/dev/null 2>&1; then
+    exe="$dest/Contents/MacOS/Autoweb"
+    is_running() {
+        /bin/ps -eo comm= | /usr/bin/grep -Fqx "$exe"
+    }
+    if is_running; then
         if [ -x "$dest/Contents/Helpers/autoweb" ]; then
             "$dest/Contents/Helpers/autoweb" quit >/dev/null 2>&1 || true
         fi
-        /usr/bin/pkill -TERM -f "$dest/Contents/MacOS/Autoweb" 2>/dev/null || true
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
-            /usr/bin/pgrep -f "$dest/Contents/MacOS/Autoweb" >/dev/null 2>&1 || break
-            /bin/sleep 0.3
+        if is_running; then
+            pids=$(/bin/ps -eo pid=,comm= | /usr/bin/awk -v target="$exe" '{
+                pid = $1
+                sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+                if ($0 == target) print pid
+            }')
+            if [ -n "$pids" ]; then
+                /bin/kill -TERM $pids 2>/dev/null || true
+            fi
+        fi
+        i=0
+        while [ "$i" -lt 25 ]; do
+            is_running || break
+            /bin/sleep 0.2
+            i=$((i + 1))
         done
+        if is_running; then
+            echo "install: Autoweb is still running from $dest after waiting 5s; quit it manually and retry" >&2
+            exit 1
+        fi
     fi
     /bin/rm -rf "$dest"
     /usr/bin/ditto "$src" "$dest"

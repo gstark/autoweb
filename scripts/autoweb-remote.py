@@ -1,9 +1,3 @@
-import Foundation
-
-/// The standalone, zero-dependency Python 3 client served at `GET /v1/cli` for remote Linux (and macOS) machines
-/// reaching Autoweb over Tailscale (`svc:autoweb`).
-public enum RemoteCLI {
-    public static let script = #"""
 #!/usr/bin/env python3
 """Remote CLI for Autoweb over Tailscale (auto-discovers svc:autoweb)."""
 
@@ -603,5 +597,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-"""#
-}
