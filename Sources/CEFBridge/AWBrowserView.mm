@@ -248,8 +248,33 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   }
 }
 
+- (BOOL)hasDevTools {
+  return _browser && _browser->GetHost()->HasDevTools() ? YES : NO;
+}
+
+- (void)showDevTools {
+  if (!_browser) {
+    return;
+  }
+  // No parent view, so CEF opens DevTools in its own top-level window. CEF 158 refuses Alloy style for that window
+  // ("Alloy style is not supported for this browser", browser_host_create.cc:245) and falls back to Chrome style.
+  // The DevTools browser gets no client: AWClient would keep it in its browser list and, in DoClose, keep its
+  // window open. Without one, CEF closes the window itself.
+  CefWindowInfo windowInfo;
+  windowInfo.runtime_style = CEF_RUNTIME_STYLE_CHROME;
+  CefBrowserSettings settings;
+  _browser->GetHost()->ShowDevTools(windowInfo, nullptr, settings, CefPoint());
+}
+
+- (void)closeDevTools {
+  if (_browser && _browser->GetHost()->HasDevTools()) {
+    _browser->GetHost()->CloseDevTools();
+  }
+}
+
 - (void)closeBrowserForce:(BOOL)force {
   if (_browser) {
+    [self closeDevTools];
     _browser->GetHost()->CloseBrowser(force ? true : false);
   } else if (!_closed) {
     // CEF has not created the browser yet. AWClient keeps this view until then, even if Swift drops it now.
@@ -286,6 +311,8 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
 }
 
 - (void)detachBrowser {
+  // Every close passes here, the quit's CloseAllBrowsers too, so no DevTools window outlives its tab.
+  [self closeDevTools];
   if (_devToolsObserver) {
     _devToolsObserver->FailAll(@"{\"error\":\"browser detached\"}");
   }

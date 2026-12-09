@@ -137,6 +137,7 @@ When you interact with the Autoweb window directly:
 | `⌘F` / `⌘G` / `⇧⌘G` | Find in page / Next / Previous |
 | `⌘,` | Settings (theme, Chrome UI scale, global config except `proxy`, extensions, passkeys) |
 | `⇧⌘0` | Show browser |
+| `⌥⌘I` | Toggle Chrome DevTools for the current tab |
 
 ---
 

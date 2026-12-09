@@ -172,6 +172,12 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
 @property(nonatomic) double zoomLevel;
 @property(nonatomic, getter=isAudioMuted) BOOL audioMuted;
 
+// Chrome's DevTools for this page, in its own window, for the person to inspect it. showDevTools focuses the window
+// when it is already open. Closing the browser closes its DevTools window too.
+@property(nonatomic, readonly) BOOL hasDevTools;
+- (void)showDevTools;
+- (void)closeDevTools;
+
 // Closes only this browser without quitting the message loop. Before CEF has created the browser, it closes as soon
 // as it is created, and the delegate hears browserViewWillClose: but not browserViewDidAttach:.
 - (void)closeBrowserForce:(BOOL)force;

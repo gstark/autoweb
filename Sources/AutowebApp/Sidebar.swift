@@ -62,6 +62,9 @@ struct SidebarView: View {
                         .contextMenu {
                             Button("Close Tab") { window.browser?.personClose(tab) }
                             Button("New Tab in \(workspace.name)") { window.openAddressPalette(newTab: true, in: workspace) }
+                            if !tab.isUnloaded {
+                                Button("Toggle DevTools") { window.toggleDevTools(for: tab) }
+                            }
                         }
                     }
                 } header: {

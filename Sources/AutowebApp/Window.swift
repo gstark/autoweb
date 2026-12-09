@@ -565,6 +565,16 @@ extension MainWindow {
         if let tab = actionTab { browser?.personZoom(tab, by: step) }
     }
 
+    // MARK: DevTools
+
+    @objc func toggleDevTools(_ sender: Any?) { if let tab = actionTab { toggleDevTools(for: tab) } }
+
+    /// Chrome's DevTools window for a loaded tab. An unloaded tab has no page to inspect, so this does nothing.
+    func toggleDevTools(for tab: Tab) {
+        guard let view = tab.view, view.isAttached else { return }
+        if view.hasDevTools { view.closeDevTools() } else { view.showDevTools() }
+    }
+
     // MARK: Mouse
 
     /// The side buttons: 3 goes back and 4 forward, as in Safari and Chrome. true when the click was used.

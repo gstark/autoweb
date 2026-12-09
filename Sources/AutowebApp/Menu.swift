@@ -58,6 +58,8 @@ enum MainMenu {
         item(view, "Reload Page", #selector(MainWindow.reloadPage(_:)), "r", main)
         item(view, "Back", #selector(MainWindow.goBack(_:)), "[", main)
         item(view, "Forward", #selector(MainWindow.goForward(_:)), "]", main)
+        view.addItem(.separator())
+        item(view, "Developer Tools", #selector(MainWindow.toggleDevTools(_:)), "i", main, [.command, .option])
 
         let window = submenu(bar, "Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
