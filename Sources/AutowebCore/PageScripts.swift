@@ -160,13 +160,7 @@ public enum PageScripts {
 
     /// Encodes a Swift string as a safe JavaScript string literal.
     public static func jsString(_ value: String) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-        let raw = (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
-        // JSON allows raw U+2028/U+2029, which older JS parsers treat as line terminators.
-        return raw
-            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        JSLiteral.string(value)
     }
 
     /// Shared `window.__autoweb` ref registry, role/name calculation, shadow DOM / same-origin iframe traversal,
@@ -736,12 +730,11 @@ public enum PageScripts {
 
     /// Runs `body` with `core` in scope and `args` as `a`. The body returns JSON text; the expression awaits it.
     public static func call(_ body: String, _ args: [String: Any] = [:], refSeed: Int = 0) -> String {
-        let data = (try? JSONSerialization.data(withJSONObject: args, options: [.withoutEscapingSlashes])) ?? Data("{}".utf8)
-        return """
+        """
         (async (a, refSeed, framePrefix) => {
         \(core)
         \(body)
-        })(\(String(decoding: data, as: UTF8.self)), \(refSeed), "")
+        })(\(JSLiteral.encodeJSONObject(args)), \(refSeed), "")
         """
     }
 

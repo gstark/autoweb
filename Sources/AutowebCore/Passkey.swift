@@ -98,8 +98,12 @@ public struct PasskeyStore: Sendable {
     public static let minimumPrefixLength = 8
 
     public let file: URL
+    private let lockFile: URL
 
-    public init(root: URL) { file = root.appendingPathComponent(Self.fileName) }
+    public init(root: URL) {
+        file = root.appendingPathComponent(Self.fileName)
+        lockFile = root.appendingPathComponent(".passkeys.lock")
+    }
 
     /// The passkeys of `profile` (all profiles when nil) for `rpId` (all sites when nil), in the order they were added.
     public func list(profile: String? = nil, rpId: String? = nil) throws -> [StoredPasskey] {
@@ -111,15 +115,17 @@ public struct PasskeyStore: Sendable {
     public func upsert(_ passkey: StoredPasskey) throws {
         guard !passkey.profile.isEmpty else { throw Failure("passkey \(passkey.id) for \(passkey.rpId) has no profile") }
         guard !passkey.isEphemeral else { throw Failure("passkeys of profile \(StoredPasskey.ephemeralProfile) are not saved") }
-        var all = try load()
-        if let index = all.firstIndex(where: { $0.profile == passkey.profile && $0.id == passkey.id }) {
-            var updated = passkey
-            updated.createdAt = all[index].createdAt
-            all[index] = updated
-        } else {
-            all.append(passkey)
+        try POSIXIO.withFileLock(at: lockFile) {
+            var all = try load()
+            if let index = all.firstIndex(where: { $0.profile == passkey.profile && $0.id == passkey.id }) {
+                var updated = passkey
+                updated.createdAt = all[index].createdAt
+                all[index] = updated
+            } else {
+                all.append(passkey)
+            }
+            try save(all)
         }
-        try save(all)
     }
 
     /// Deletes the passkey whose ID is `id`, or starts with `id` when that is at least `minimumPrefixLength`
@@ -128,20 +134,22 @@ public struct PasskeyStore: Sendable {
     @discardableResult
     public func remove(id: String, profile: String? = nil) throws -> StoredPasskey? {
         guard !id.isEmpty else { return nil }
-        var all = try load()
-        let inScope = all.indices.filter { profile == nil || all[$0].profile == profile }
-        var matches = inScope.filter { all[$0].id == id }
-        if matches.isEmpty, id.count >= Self.minimumPrefixLength {
-            matches = inScope.filter { all[$0].id.hasPrefix(id) }
+        return try POSIXIO.withFileLock(at: lockFile) {
+            var all = try load()
+            let inScope = all.indices.filter { profile == nil || all[$0].profile == profile }
+            var matches = inScope.filter { all[$0].id == id }
+            if matches.isEmpty, id.count >= Self.minimumPrefixLength {
+                matches = inScope.filter { all[$0].id.hasPrefix(id) }
+            }
+            guard !matches.isEmpty else { return nil }
+            guard matches.count == 1 else {
+                let names = matches.map { "\(all[$0].id) (\(all[$0].rpId), profile \(all[$0].profile))" }.joined(separator: ", ")
+                throw Failure("\(id) matches \(matches.count) passkeys: \(names)")
+            }
+            let removed = all.remove(at: matches[0])
+            try save(all)
+            return removed
         }
-        guard !matches.isEmpty else { return nil }
-        guard matches.count == 1 else {
-            let names = matches.map { "\(all[$0].id) (\(all[$0].rpId), profile \(all[$0].profile))" }.joined(separator: ", ")
-            throw Failure("\(id) matches \(matches.count) passkeys: \(names)")
-        }
-        let removed = all.remove(at: matches[0])
-        try save(all)
-        return removed
     }
 
     /// `remove`, as whether anything matched.
@@ -154,23 +162,17 @@ public struct PasskeyStore: Sendable {
     /// alone when there were none.
     @discardableResult
     public func removeProfile(_ profile: String) throws -> Int {
-        let all = try load()
-        let kept = all.filter { $0.profile != profile }
-        guard kept.count != all.count else { return 0 }
-        try save(kept)
-        return all.count - kept.count
+        try POSIXIO.withFileLock(at: lockFile) {
+            let all = try load()
+            let kept = all.filter { $0.profile != profile }
+            guard kept.count != all.count else { return 0 }
+            try save(kept)
+            return all.count - kept.count
+        }
     }
 
     private func load() throws -> [StoredPasskey] {
-        let data: Data
-        do {
-            data = try Data(contentsOf: file)
-        } catch {
-            // A broken symlink also fails with ENOENT on open; lstat tells a missing file from a link on disk.
-            var st = stat()
-            if lstat(file.path, &st) != 0 && errno == ENOENT { return [] }
-            throw Failure("could not read \(file.path): \(error.localizedDescription)")
-        }
+        guard let data = try POSIXIO.readDataOrMissing(at: file) else { return [] }
         do {
             return try Self.decoder.decode([StoredPasskey].self, from: data)
         } catch {

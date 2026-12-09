@@ -105,17 +105,16 @@ public enum LinkInstall {
         return outcome
     }
 
-    /// Writes `SkillContent.markdown` to `path`. Replaces an older autoweb skill, or a link into an Autoweb.app;
-    /// anything else only with `force`.
+    /// Writes `SkillContent.markdown` to `path` atomically (writing a sibling 0600 temp file and renaming it directly
+    /// over `path`, never unlinking first or writing through a symlink). Replaces an older autoweb skill or a link into
+    /// an Autoweb.app; anything else only with `force`.
     @discardableResult
     public static func installSkill(at path: String, content: String = SkillContent.markdown, force: Bool = false) throws -> Outcome {
         let data = Data(content.utf8)
         let outcome: Outcome
         switch state(at: path) {
         case .missing: outcome = .installed
-        case .ours:
-            try remove(path)
-            outcome = .replaced
+        case .ours: outcome = .replaced
         case .foreign("a folder"): throw Failure("\(path) is a folder; not replaced")
         case .foreign("a file"):
             // A regular file is read, never a link: the read cannot leave the skill folder.
@@ -127,14 +126,40 @@ public enum LinkInstall {
             outcome = .replaced
         case .foreign(let what):
             guard force else { throw Failure("\(path) is \(what), not autoweb's; left alone (--force replaces it)") }
-            try remove(path)
             outcome = .replaced
         }
-        try PrivateFile.write(data, toPath: path)
+        try writeAtomicallyReplacingEntry(data, at: path)
         return outcome
     }
 
     public static func abbreviated(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
+
+    /// Writes `data` to a new 0600 sibling temp file and renames it atomically over `path`. Refuses directories;
+    /// replaces an existing regular file or symlink entry itself without ever writing through a symlink target.
+    private static func writeAtomicallyReplacingEntry(_ data: Data, at path: String) throws {
+        guard !path.isEmpty else { throw Failure("missing file path") }
+        try makeParent(of: path)
+        let parent = (path as NSString).deletingLastPathComponent
+        let temporary = (parent as NSString).appendingPathComponent(".autoweb-skill-\(UUID().uuidString)")
+        let fd = open(temporary, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0o600)
+        guard fd >= 0 else {
+            throw Failure("could not create a temporary file in \(parent): \(errorText())")
+        }
+        var moved = false
+        defer { if !moved { unlink(temporary) } }
+        let failed = fchmod(fd, 0o600) != 0 ? errno : POSIXIO.writeAllReturningErrno(fd: fd, data: data)
+        let closed = close(fd) == 0
+        if let failed { throw Failure("could not write \(path): \(String(cString: strerror(failed)))") }
+        guard closed else { throw Failure("could not write \(path): \(errorText())") }
+        var st = stat()
+        if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
+            throw Failure("\(path) is a folder; not replaced")
+        }
+        guard rename(temporary, path) == 0 else {
+            throw Failure("could not save \(path): \(errorText())")
+        }
+        moved = true
+    }
 
     private static func makeParent(of path: String) throws {
         let parent = (path as NSString).deletingLastPathComponent
@@ -143,10 +168,6 @@ public enum LinkInstall {
         } catch {
             throw Failure("could not create \(parent): \(error.localizedDescription)")
         }
-    }
-
-    private static func remove(_ path: String) throws {
-        guard unlink(path) == 0 else { throw Failure("could not remove \(path): \(errorText())") }
     }
 
     private static func errorText() -> String { String(cString: strerror(errno)) }

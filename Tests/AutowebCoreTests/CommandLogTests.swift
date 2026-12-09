@@ -27,6 +27,7 @@ private func entry(_ request: Request, ok: Bool = true, error: String? = nil) th
     #expect(try entry(Request(workspace: "w", command: "eval", args: ["document.cookie"], options: [:]))["args"] as? [String] == ["<hidden>"])
     #expect(try entry(Request(workspace: "w", command: "cookie set", args: ["sid", "abc"], options: [:]))["args"] as? [String] == ["sid", "<hidden>"])
     #expect(try entry(Request(workspace: "w", command: "state load", args: ["{\"cookies\":[]}"], options: [:]))["args"] as? [String] == ["<hidden>"])
+    #expect(try entry(Request(workspace: "w", command: "key press", args: ["s"], options: [:]))["args"] as? [String] == ["<hidden>"])
 }
 
 @Test func urlQueriesAndFragmentsAreStripped() throws {
@@ -84,11 +85,21 @@ private func entry(_ request: Request, ok: Bool = true, error: String? = nil) th
     #expect(!err.contains("my-secret-password"))
     #expect(!err.contains("supersecret123"))
 
-    let rawBasic = try entry(
-        Request(workspace: "w", command: "goto", args: ["https://example.com"], options: ["basic-auth": "bob:hunter2"]),
+    let encodedBasic = Data("alice:my-secret-password".utf8).base64EncodedString()
+    let basicErr = try entry(
+        req,
         ok: false,
-        error: "auth failed for hunter2"
+        error: "upstream rejected Basic \(encodedBasic) and password=my-secret-password and my-secret-password"
     )
-    #expect((rawBasic["options"] as? [String: String])?["basic-auth"] == "<hidden>")
-    #expect(!(rawBasic["error"] as? String ?? "").contains("hunter2"))
+    let scrubbed = try #require(basicErr["error"] as? String)
+    #expect(!scrubbed.contains(encodedBasic))
+    #expect(!scrubbed.contains("my-secret-password"))
+}
+
+@Test func hugeBinaryDataOptionIsMaskedWithoutScanningForErrorRedaction() throws {
+    let huge = String(repeating: "A", count: 100_000)
+    let req = Request(workspace: "w", command: "media set", args: [], options: ["data": huge])
+    let e = try entry(req, ok: false, error: "failed to decode media")
+    #expect((e["options"] as? [String: String])?["data"] == "<hidden>")
+    #expect(e["error"] as? String == "failed to decode media")
 }

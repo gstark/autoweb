@@ -3,18 +3,36 @@
 public enum Snapshot {
     private static func depth(_ line: Substring) -> Int { line.prefix { $0 == " " }.count / 2 }
 
-    /// Indices of the lines that enclose a line at `depth` sitting just before `index`, outermost first.
-    private static func ancestors(of depth: Int, before index: Int, in lines: [Substring]) -> [Int] {
-        var found: [Int] = [], depth = depth, k = index - 1
-        while k >= 0, depth > 0 {
-            let d = Self.depth(lines[k])
-            if d < depth {
-                found.append(k)
-                depth = d
-            }
-            k -= 1
+    /// Strips only the trailing ` [focused]` attribute suffix that `PageScripts` emits immediately after ` [ref=...]`,
+    /// preserving any literal `[focused]` text inside page names or content.
+    private static func stripFocused(_ line: Substring) -> Substring {
+        let suffix = " [focused]"
+        guard line.hasSuffix(suffix) else { return line }
+        let withoutFocused = line.dropLast(suffix.count)
+        guard withoutFocused.hasSuffix("]") else { return line }
+        let body = withoutFocused.dropLast()
+        guard let open = body.lastIndex(of: "["),
+              open > body.startIndex,
+              body[body.index(before: open)] == " " else { return line }
+        let tag = body[body.index(after: open)...]
+        guard tag.hasPrefix("ref="), tag.count > 4,
+              tag.dropFirst(4).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return line
         }
-        return found.reversed()
+        return withoutFocused
+    }
+
+    /// Single-pass indent stack yielding each line's immediate enclosing ancestor index (or -1 at root).
+    private static func parentIndices(of lines: [Substring]) -> [Int] {
+        var parent = [Int](repeating: -1, count: lines.count)
+        var stack: [(depth: Int, index: Int)] = []
+        for idx in lines.indices {
+            let level = depth(lines[idx])
+            while let last = stack.last, last.depth >= level { stack.removeLast() }
+            if let last = stack.last { parent[idx] = last.index }
+            stack.append((level, idx))
+        }
+        return parent
     }
 
     /// `+ ` added and `- ` removed lines, each under the unchanged lines enclosing it (indented by two); nil when
@@ -22,7 +40,7 @@ public enum Snapshot {
     public static func diff(from old: String, to new: String) -> String? {
         func lines(_ tree: String) -> [Substring] {
             // An empty tree has no lines, not one empty line.
-            tree.isEmpty ? [] : tree.replacingOccurrences(of: " [focused]", with: "").split(separator: "\n", omittingEmptySubsequences: false)
+            tree.isEmpty ? [] : Output.lines(tree).map(stripFocused)
         }
         let before = lines(old), after = lines(new)
         let changes = after.difference(from: before)
@@ -34,22 +52,57 @@ public enum Snapshot {
             case .insert(let offset, _, _): inserted.insert(offset)
             }
         }
-        var out: [String] = [], shown = Set<Substring>()
+        let beforeParents = parentIndices(of: before)
+        let afterParents = parentIndices(of: after)
+        // Map each unchanged `before` index to its paired `after` index so an unchanged ancestor shared by a removal
+        // and an insertion is emitted once, while distinct identical siblings each emit their own context line.
+        var beforeToAfter: [Int: Int] = [:]
+        do {
+            var bi = 0, aj = 0
+            while bi < before.count || aj < after.count {
+                if bi < before.count, removed.contains(bi) {
+                    bi += 1
+                } else if aj < after.count, inserted.contains(aj) {
+                    aj += 1
+                } else {
+                    beforeToAfter[bi] = aj
+                    bi += 1
+                    aj += 1
+                }
+            }
+        }
+        var out: [String] = [], shown = Set<Int>()
         // A removed line's parents come from the old tree, an added one's from the new; neither from changed lines.
-        func context(_ line: Substring, _ index: Int, in tree: [Substring], changed: Set<Int>) {
-            for k in ancestors(of: depth(line), before: index, in: tree) where !changed.contains(k) && !shown.contains(tree[k]) {
-                out.append("  " + tree[k])
-                shown.insert(tree[k])
+        func context(
+            _ index: Int,
+            in tree: [Substring],
+            parents: [Int],
+            changed: Set<Int>,
+            canonical: (Int) -> Int
+        ) {
+            var pending: [(index: Int, key: Int)] = []
+            var p = parents[index]
+            while p >= 0 {
+                if !changed.contains(p) {
+                    let key = canonical(p)
+                    if shown.contains(key) { break }
+                    pending.append((p, key))
+                }
+                p = parents[p]
+            }
+            for item in pending.reversed() {
+                out.append("  " + tree[item.index])
+                shown.insert(item.key)
             }
         }
         var i = 0, j = 0
         while i < before.count || j < after.count {
             if i < before.count, removed.contains(i) {
-                context(before[i], i, in: before, changed: removed)
+                context(i, in: before, parents: beforeParents, changed: removed, canonical: { beforeToAfter[$0]! })
                 out.append("- " + before[i])
                 i += 1
             } else if j < after.count, inserted.contains(j) {
-                context(after[j], j, in: after, changed: inserted)
+                context(j, in: after, parents: afterParents, changed: inserted, canonical: { $0 })
                 out.append("+ " + after[j])
                 j += 1
             } else {
@@ -58,11 +111,6 @@ public enum Snapshot {
             }
         }
         return out.joined(separator: "\n")
-    }
-
-    /// Convenience label alias for `diff(from:to:)`.
-    public static func diff(before: String, after: String) -> String? {
-        diff(from: before, to: after)
     }
 
     /// Concise `### Changes` section summarizing snapshot diff (capped at `maxDiffLines`) and any fetches;

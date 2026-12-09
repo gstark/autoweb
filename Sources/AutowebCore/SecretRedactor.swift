@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Masks secrets in replies so values given through `--secret-cmd` or `--secret-file` stay out of the agent's
@@ -119,35 +120,140 @@ public enum SecretSource {
     }
 
     public static func read(command: String, timeout: Int = commandTimeout) throws -> String {
+        try read(command: command, timeout: timeout, killGrace: .seconds(2))
+    }
+
+    static func read(command: String, timeout: Int, killGrace: Duration) throws -> String {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", command]
         process.standardOutput = output
         process.standardInput = FileHandle.nullDevice
-        do { try process.run() } catch { throw Failure("cannot run --secret-cmd: \(error.localizedDescription)") }
-        // Read off this thread: a grandchild (gpg under pass, waiting on pinentry) can hold the pipe open after the
-        // shell exits, and only the timeout ends that wait.
-        final class Box: @unchecked Sendable { var data = Data() }
-        let box = Box()
-        let done = DispatchSemaphore(value: 0)
-        let reader = output.fileHandleForReading
-        DispatchQueue.global().async {
-            box.data = (try? reader.read(upToCount: maxBytes + 1)) ?? Data()
-            done.signal()
+
+        final class State: @unchecked Sendable {
+            let lock = NSLock()
+            let done = DispatchSemaphore(value: 0)
+            let exitDone = DispatchSemaphore(value: 0)
+            var data = Data()
+            var pipeClosed = false
+            var exited = false
+            var cut = false
+            var signaledDone = false
+            var signaledExit = false
+            var terminationReason: Process.TerminationReason = .exit
+            var terminationStatus: Int32 = -1
+
+            func signalDoneLocked() {
+                guard !signaledDone else { return }
+                signaledDone = true
+                done.signal()
+            }
+
+            func signalExitLocked() {
+                guard !signaledExit else { return }
+                signaledExit = true
+                exitDone.signal()
+            }
         }
-        if done.wait(timeout: .now() + .seconds(timeout)) == .timedOut {
+
+        let state = State()
+        let reader = output.fileHandleForReading
+        let limit = maxBytes + 1
+
+        // Read asynchronously via readabilityHandler so a grandchild holding stdout open or a command ignoring
+        // SIGTERM never leaks a blocked global-queue thread.
+        reader.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            state.lock.lock()
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                state.pipeClosed = true
+                if state.exited { state.signalDoneLocked() }
+            } else if state.data.count < limit {
+                let remaining = limit - state.data.count
+                state.data.append(chunk.prefix(remaining))
+                if state.data.count >= limit {
+                    state.cut = true
+                    state.pipeClosed = true
+                    handle.readabilityHandler = nil
+                    state.signalDoneLocked()
+                }
+            }
+            state.lock.unlock()
+        }
+
+        process.terminationHandler = { proc in
+            state.lock.lock()
+            state.exited = true
+            state.terminationReason = proc.terminationReason
+            state.terminationStatus = proc.terminationStatus
+            state.signalExitLocked()
+            let shouldDrain = !state.pipeClosed
+            if !shouldDrain { state.signalDoneLocked() }
+            state.lock.unlock()
+            if shouldDrain {
+                // Allow a short drain after the shell exits so buffered stdout arrives without blocking on a
+                // grandchild that inherited the write end of the pipe.
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+                    state.lock.lock()
+                    reader.readabilityHandler = nil
+                    state.pipeClosed = true
+                    state.signalDoneLocked()
+                    state.lock.unlock()
+                }
+            }
+        }
+
+        defer {
+            reader.readabilityHandler = nil
+            process.terminationHandler = nil
+        }
+
+        do {
+            try process.run()
+        } catch {
+            throw Failure("cannot run --secret-cmd: \(error.localizedDescription)")
+        }
+        // Close the parent's copy of the write end so EOF arrives as soon as the child closes stdout.
+        try? output.fileHandleForWriting.close()
+
+        func terminateAndReap() {
+            let pid = process.processIdentifier
+            let alreadyExited = state.lock.withLock { state.exited }
+            guard !alreadyExited else { return }
             process.terminate()
+            let graceParts = killGrace.components
+            let graceMs = max(1, Int(graceParts.seconds * 1000 + graceParts.attoseconds / 1_000_000_000_000_000))
+            if state.exitDone.wait(timeout: .now() + .milliseconds(graceMs)) == .timedOut {
+                let stillRunning = state.lock.withLock { !state.exited }
+                if stillRunning {
+                    _ = kill(pid, SIGKILL)
+                    _ = state.exitDone.wait(timeout: .now() + .seconds(1))
+                }
+            }
+        }
+
+        if state.done.wait(timeout: .now() + .seconds(timeout)) == .timedOut {
+            state.lock.withLock {
+                reader.readabilityHandler = nil
+                state.pipeClosed = true
+            }
+            terminateAndReap()
             throw Failure("--secret-cmd timed out after \(timeout) s")
         }
-        // A long entry (pass with notes) is cut here; only its first line matters.
-        let cut = box.data.count > maxBytes
-        if cut { process.terminate() }
-        process.waitUntilExit()
-        guard cut || (process.terminationReason == .exit && process.terminationStatus == 0) else {
-            throw Failure(process.terminationReason == .exit ? "--secret-cmd exited with status \(process.terminationStatus)" : "--secret-cmd was killed")
+
+        let (cut, data, reason, status) = state.lock.withLock {
+            (state.cut, state.data, state.terminationReason, state.terminationStatus)
         }
-        return try firstLine(box.data)
+        if cut {
+            terminateAndReap()
+            return try firstLine(data)
+        }
+        guard reason == .exit && status == 0 else {
+            throw Failure(reason == .exit ? "--secret-cmd exited with status \(status)" : "--secret-cmd was killed")
+        }
+        return try firstLine(data)
     }
 
     static func firstLine(_ data: Data) throws -> String {

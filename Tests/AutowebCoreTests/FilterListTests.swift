@@ -106,6 +106,9 @@ private func blocks(_ list: FilterList, _ url: String, page: String? = page, _ t
     // Different sites under the same two-label public suffix.
     #expect(blocks(FilterList("||a.co.uk^$third-party"), "https://a.co.uk/x", page: "https://b.co.uk/"))
     #expect(!blocks(FilterList("||a.co.uk^$third-party"), "https://cdn.a.co.uk/x", page: "https://www.a.co.uk/"))
+    // Multi-label platform suffixes from the shared Domain PSL (e.g. s3.amazonaws.com, up.railway.app).
+    #expect(blocks(FilterList("||a.s3.amazonaws.com^$third-party"), "https://a.s3.amazonaws.com/x", page: "https://b.s3.amazonaws.com/"))
+    #expect(blocks(FilterList("||a.up.railway.app^$third-party"), "https://a.up.railway.app/x", page: "https://b.up.railway.app/"))
 }
 
 @Test func resourceTypes() {

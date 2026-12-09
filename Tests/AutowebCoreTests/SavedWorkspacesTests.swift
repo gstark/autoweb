@@ -12,7 +12,7 @@ private func sampleState() -> SavedState {
                      sessionStorage: ["auth": "t0k3n", "quote": "say \"hi\"\n</script>"],
                      thumbnailFile: "1.png", lastUsedAt: used),
             SavedTab(id: 2, url: "https://example.org/", title: "B"),
-        ], currentTabID: 2, config: ["adblock": "off"]),
+        ], currentTabID: 2),
         SavedWorkspace(name: "empty", tabs: []),
     ])
 }
@@ -78,6 +78,18 @@ private func entries(_ dir: TempDir) -> [String] {
     let file = dir.file("workspaces.json")
     try Data(#"{"version":1,"workspaces":[{"name":"w","tabs":[{"id":7,"url":"about:blank","title":""}]}]}"#.utf8).write(to: file)
     let expected = SavedState(workspaces: [SavedWorkspace(name: "w", tabs: [SavedTab(id: 7, url: "about:blank", title: "")])])
+    #expect(SavedWorkspacesStore.load(from: file, logsFolder: dir.file("logs")) == .loaded(expected))
+}
+
+@Test func savedWorkspacesIgnoresLegacyWorkspaceConfigField() throws {
+    let dir = TempDir("ws-legacy-config")
+    defer { dir.cleanup() }
+    let file = dir.file("workspaces.json")
+    try Data(#"{"version":1,"workspaces":[{"name":"work","config":{"adblock":"off"},"tabs":[{"id":3,"url":"https://example.com","title":"Ex"}]}]}"#.utf8)
+        .write(to: file)
+    let expected = SavedState(workspaces: [
+        SavedWorkspace(name: "work", tabs: [SavedTab(id: 3, url: "https://example.com", title: "Ex")]),
+    ])
     #expect(SavedWorkspacesStore.load(from: file, logsFolder: dir.file("logs")) == .loaded(expected))
 }
 

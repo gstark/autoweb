@@ -31,7 +31,7 @@ public enum PrivateFile {
         var moved = false
         defer { if !moved { unlink(temporary) } }
         // open's mode passes through the umask; fchmod makes 0600 exact whatever the umask is.
-        let failed = fchmod(fd, 0o600) != 0 ? errno : writeAll(data, to: fd)
+        let failed = fchmod(fd, 0o600) != 0 ? errno : POSIXIO.writeAllReturningErrno(fd: fd, data: data)
         let closed = close(fd) == 0
         if let failed { throw Failure("could not write \(target.path): \(String(cString: strerror(failed)))") }
         guard closed else { throw Failure("could not write \(target.path): \(String(cString: strerror(errno)))") }
@@ -57,11 +57,18 @@ public enum PrivateFile {
                 continue
             }
             guard errno == ENOENT else { throw Failure("cannot inspect \(current.path): \(String(cString: strerror(errno)))") }
-            if mkdir(current.path, 0o700) != 0, errno != EEXIST {
+            if mkdir(current.path, 0o700) == 0 {
+                // mkdir's mode passes through the umask; only chmod directories we actually created.
+                chmod(current.path, 0o700)
+            } else if errno == EEXIST {
+                // Another actor created it after lstat; verify it is a real directory and leave its mode untouched.
+                var existing = stat()
+                guard lstat(current.path, &existing) == 0, (existing.st_mode & S_IFMT) == S_IFDIR else {
+                    throw Failure("\(current.path) is not a directory")
+                }
+            } else {
                 throw Failure("could not create \(current.path): \(String(cString: strerror(errno)))")
             }
-            // mkdir's mode passes through the umask.
-            chmod(current.path, 0o700)
         }
     }
 
@@ -81,22 +88,6 @@ public enum PrivateFile {
             throw Failure("\(path): \(String(cString: strerror(errno)))")
         }
         return URL(fileURLWithPath: path)
-    }
-
-    private static func writeAll(_ data: Data, to fd: Int32) -> Int32? {
-        data.withUnsafeBytes { raw -> Int32? in
-            guard let base = raw.baseAddress else { return nil }
-            var offset = 0
-            while offset < raw.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return errno
-                }
-                offset += n
-            }
-            return nil
-        }
     }
 
     private static func hasDirectorySuffix(_ path: String) -> Bool {

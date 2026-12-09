@@ -125,6 +125,23 @@ private func close(_ a: Double, _ b: Double, _ tolerance: Double = 1e-9) -> Bool
     #expect(timeline.rings(at: 0.6).map(\.center) == [CGPoint(x: 9, y: 9)])
 }
 
+@Test func videoTimelineRingsBinarySearchMatchesExactWindowInLargeStream() {
+    var timeline = VideoTimeline(maxIdleSeconds: 100, keptIdleSeconds: 100, ringSeconds: 0.5, ringRadius: 20)
+    timeline.addFrame(at: 0)
+    // Populate thousands of move events with clicks at t = 10.0, 10.2, 10.5.
+    for i in 1...2000 {
+        let t = Double(i) * 0.01
+        let kind: VideoCursorEvent.Kind = (i == 1000 || i == 1020 || i == 1050) ? .click : .move
+        timeline.add(VideoCursorEvent(time: t, x: Double(i), y: 0, kind: kind))
+    }
+    #expect(timeline.rings(at: 9.99).isEmpty)
+    #expect(timeline.rings(at: 10.0).map(\.center) == [CGPoint(x: 1000, y: 0)])
+    #expect(timeline.rings(at: 10.25).map(\.center) == [CGPoint(x: 1000, y: 0), CGPoint(x: 1020, y: 0)])
+    // At t = 10.5, the t = 10.0 click has age == ringSeconds (0.5) so it has expired; 10.2 and 10.5 are active.
+    #expect(timeline.rings(at: 10.5).map(\.center) == [CGPoint(x: 1020, y: 0), CGPoint(x: 1050, y: 0)])
+    #expect(timeline.rings(at: 11.0).isEmpty)
+}
+
 // MARK: - Overlay
 
 private struct Bitmap {

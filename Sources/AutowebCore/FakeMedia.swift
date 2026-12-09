@@ -132,12 +132,7 @@ public struct FakeMediaConfig: Codable, Equatable, Sendable {
 public enum FakeMediaScripts {
     /// Encodes `config` as a JS-safe JSON literal (escaping U+2028/U+2029 line terminators).
     static func configJSON(_ config: FakeMediaConfig) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let raw = (try? encoder.encode(config)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-        return raw
-            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        JSLiteral.encode(config)
     }
 
     /// Returns a JavaScript call that hot-swaps the fake media config on an already-loaded page where

@@ -75,8 +75,44 @@ import AutowebCore
     """
     #expect(Snapshot.diff(from: old, to: new) == "  - main\n    - list\n+     - listitem \"Pear\"")
     #expect(Snapshot.diff(from: old, to: old) == nil)
-    #expect(Snapshot.diff(before: old, after: old.replacingOccurrences(of: "[ref=e5]", with: "[ref=e5] [focused]")) == nil)
+    #expect(Snapshot.diff(from: old, to: old.replacingOccurrences(of: "[ref=e5]", with: "[ref=e5] [focused]")) == nil)
     #expect(Snapshot.diff(from: "", to: "- a") == "+ - a")
+}
+
+@Test func snapshotDiffPreservesLiteralFocusedTextAndDeduplicatesAncestorsByIndex() {
+    // Literal "[focused]" inside page text is NOT stripped, whereas trailing `[ref=...] [focused]` is.
+    let before = """
+    - main
+      - heading "Stay today" [level=1] [ref=e1]
+      - button "Go" [ref=e2]
+    """
+    let after = """
+    - main
+      - heading "Stay [focused] today" [level=1] [ref=e1]
+      - button "Go" [ref=e2] [focused]
+    """
+    let diff = Snapshot.diff(from: before, to: after)
+    #expect(diff == "  - main\n-   - heading \"Stay today\" [level=1] [ref=e1]\n+   - heading \"Stay [focused] today\" [level=1] [ref=e1]")
+
+    // Identical sibling containers (`- list`) both emit their own context header when changes happen in each.
+    let twoListsBefore = """
+    - main
+      - list
+        - listitem "A"
+      - list
+        - listitem "B"
+    """
+    let twoListsAfter = """
+    - main
+      - list
+        - listitem "A"
+        - listitem "A2"
+      - list
+        - listitem "B"
+        - listitem "B2"
+    """
+    let twoListsDiff = Snapshot.diff(from: twoListsBefore, to: twoListsAfter)
+    #expect(twoListsDiff == "  - main\n    - list\n+     - listitem \"A2\"\n    - list\n+     - listitem \"B2\"")
 }
 
 @Test func snapshotChangesSectionSummarizesAndCapsDiffAndFetches() throws {

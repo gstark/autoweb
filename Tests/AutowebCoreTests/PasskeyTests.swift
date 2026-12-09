@@ -25,8 +25,9 @@ private func passkey(_ id: String, profile: String = "work", rpId: String = "exa
     #expect(mode(store.file.path) == 0o600)
     // A second store on the same root reads the file again.
     #expect(try PasskeyStore(root: dir.url).list() == [first, second])
-    let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
-    #expect(entries == ["passkeys.json"])
+    let entries = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
+    #expect(entries == ["passkeys.json", ".passkeys.lock"])
+    #expect(mode(dir.file(".passkeys.lock").path) == 0o600)
 }
 
 @Test func passkeyStoreWritesSortedKeys() throws {
@@ -264,4 +265,35 @@ private func passkey(_ id: String, profile: String = "work", rpId: String = "exa
     var p = passkey("AAAAAAAAAAAA", userName: "")
     p.userDisplayName = nil
     #expect(p.publicSummary().contains("user -"))
+}
+
+@Test func passkeyStoreSerializesConcurrentUpserts() throws {
+    let dir = TempDir("passkey-concurrent")
+    defer { dir.cleanup() }
+    let store = PasskeyStore(root: dir.url)
+    final class ErrorBox: @unchecked Sendable {
+        let lock = NSLock()
+        var firstError: Error?
+        func record(_ error: Error) { lock.withLock { if firstError == nil { firstError = error } } }
+    }
+    let errors = ErrorBox()
+    DispatchQueue.concurrentPerform(iterations: 24) { i in
+        do {
+            try store.upsert(passkey("cred-\(String(format: "%04d", i))", profile: "work", rpId: "example.com"))
+        } catch {
+            errors.record(error)
+        }
+    }
+    if let err = errors.firstError { throw err }
+    let stored = try store.list()
+    #expect(stored.count == 24)
+    #expect(Set(stored.map(\.id)).count == 24)
+}
+
+@Test func passkeyStoreRefusesBrokenSymlink() throws {
+    let dir = TempDir("passkey-broken-sym")
+    defer { dir.cleanup() }
+    let store = PasskeyStore(root: dir.url)
+    #expect(symlink(dir.file("missing-target").path, store.file.path) == 0)
+    #expect(throws: Failure.self) { try store.list() }
 }

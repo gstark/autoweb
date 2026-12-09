@@ -47,6 +47,18 @@ import AutowebCore
     try PrivateFile.createDirectory(target)  // idempotent
     try Data().write(to: dir.file("file"))
     #expect(throws: Failure.self) { try PrivateFile.createDirectory(dir.file("file")) }
+
+    // Existing directory preserves its mode (never chmods existing folders) and refuses a symlink target.
+    let existing = dir.file("existing-755")
+    try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: false)
+    chmod(existing.path, 0o755)
+    try PrivateFile.createDirectory(existing)
+    #expect(mode(existing.path) == 0o755)
+
+    let linkedDir = dir.file("linked-dir")
+    #expect(symlink(existing.path, linkedDir.path) == 0)
+    #expect(throws: Failure.self) { try PrivateFile.createDirectory(linkedDir) }
+    #expect(mode(existing.path) == 0o755)
 }
 
 @Test func resolveExpandsRelativePathsAndKeepsDirectoryIntent() {

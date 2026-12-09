@@ -29,16 +29,12 @@ public struct SavedWorkspace: Codable, Equatable, Sendable {
     public var profileName: String?
     public var tabs: [SavedTab]
     public var currentTabID: Int?
-    /// Workspace-level settings; nil when empty.
-    public var config: [String: String]?
 
-    public init(name: String, profileName: String? = nil, tabs: [SavedTab], currentTabID: Int? = nil,
-                config: [String: String]? = nil) {
+    public init(name: String, profileName: String? = nil, tabs: [SavedTab], currentTabID: Int? = nil) {
         self.name = name
         self.profileName = profileName
         self.tabs = tabs
         self.currentTabID = currentTabID
-        self.config = config
     }
 }
 
@@ -73,12 +69,10 @@ public enum SavedWorkspacesStore {
     public static func load(from file: URL, logsFolder: URL, now: Date = Date()) -> LoadResult {
         let data: Data
         do {
-            data = try Data(contentsOf: file)
+            guard let loaded = try POSIXIO.readDataOrMissing(at: file) else { return .missing }
+            data = loaded
         } catch {
-            // A broken symlink also fails with ENOENT on open; lstat tells a missing file from a link on disk.
-            var st = stat()
-            if lstat(file.path, &st) != 0 && errno == ENOENT { return .missing }
-            return quarantine(file, reason: "unreadable: \(error.localizedDescription)", logsFolder: logsFolder, now: now)
+            return quarantine(file, reason: "unreadable: \(error)", logsFolder: logsFolder, now: now)
         }
         let state: SavedState
         do {
@@ -112,8 +106,8 @@ public enum SavedWorkspacesStore {
     /// key the page already set, so a reload in the same tab keeps the page's own changes.
     public static func sessionStorageRestoreScript(_ items: [String: String], origin: String? = nil) -> String {
         // JSON.parse, not an object literal: a literal treats a "__proto__" key as the prototype and drops it.
-        let itemsJSON = jsLiteral(jsLiteral(items))
-        let originJSON = origin.map { jsLiteral($0) } ?? "null"
+        let itemsJSON = JSLiteral.string(JSLiteral.encode(items))
+        let originJSON = origin.map(JSLiteral.string) ?? "null"
         return """
         (function () {
           try {
@@ -138,16 +132,6 @@ public enum SavedWorkspacesStore {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
-    }
-
-    /// JSON is a JS expression once U+2028 and U+2029 are escaped (older engines reject them in string literals).
-    private static func jsLiteral<T: Encodable>(_ value: T) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let json = (try? encoder.encode(value)).flatMap { String(data: $0, encoding: .utf8) } ?? "null"
-        return json
-            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }
 
     private static func quarantine(_ file: URL, reason: String, logsFolder: URL, now: Date) -> LoadResult {
@@ -181,16 +165,7 @@ public enum SavedWorkspacesStore {
     /// Appends one line to `<logsFolder>/workspaces.log`, created 0600. Never follows a planted symlink. Logging is
     /// best effort: a failure here must not hide the corrupt-file alert.
     private static func appendLog(_ line: String, logsFolder: URL) {
-        guard (try? PrivateFile.createDirectory(logsFolder)) != nil else { return }
-        let path = logsFolder.appendingPathComponent(logFileName).path
-        let fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-        var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return }
-        fchmod(fd, 0o600)
-        let bytes = Array(line.utf8)
-        _ = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        try? POSIXIO.appendPrivateLine(line, to: logFileName, in: logsFolder)
     }
 
     private static func timestamp(_ date: Date) -> String {

@@ -146,3 +146,78 @@ private final class AtomicBool: @unchecked Sendable {
     #expect(SemVer(Autoweb.version) != nil)
     #expect(Autoweb.version == onDisk, "Autoweb.version must match top-level VERSION")
 }
+
+@Test func socketServerHandleStopsCleanlyAndUnlinksSocket() throws {
+    let dir = TempDir("sock-stop")
+    defer { dir.cleanup() }
+    let path = dir.file("sub/autoweb.sock").path
+    let handle = try SocketServer.serve(path: path) { _ in
+        Response(ok: true, sections: [.bare("pong")])
+    }
+    #expect(mode(dir.file("sub").path) == 0o700)
+    #expect(mode(path) == 0o600)
+    let first = SocketClient.send(Request(workspace: "w", command: "ping", args: [], options: [:]), path: path, timeout: 5)
+    #expect(first?.sections.first?.text == "pong")
+
+    handle.stop()
+    handle.stop()  // idempotent
+    #expect(!FileManager.default.fileExists(atPath: path))
+    #expect(!SocketClient.isServing(path))
+}
+
+@Test func socketClientEnforcesMaxResponseBytes() throws {
+    let path = tempSocketPath("resp-cap")
+    let handle = try SocketServer.serve(path: path) { _ in
+        Response(ok: true, sections: [.bare(String(repeating: "x", count: 4096))])
+    }
+    defer { handle.stop() }
+    let request = Request(workspace: "w", command: "big", args: [], options: [:])
+    #expect(SocketClient.send(request, path: path, timeout: 5, maxResponseBytes: 512) == nil)
+    #expect(SocketClient.send(request, path: path, timeout: 5, maxResponseBytes: 16_384)?.ok == true)
+}
+
+@Test func socketServerBoundsConcurrentConnections() throws {
+    let path = tempSocketPath("cap")
+    final class Counter: @unchecked Sendable {
+        let lock = NSLock()
+        var current = 0
+        var peak = 0
+        var okCount = 0
+        func enter() {
+            lock.withLock {
+                current += 1
+                if current > peak { peak = current }
+            }
+        }
+        func leave() {
+            lock.withLock { current -= 1 }
+        }
+        func recordOK() {
+            lock.withLock { okCount += 1 }
+        }
+    }
+    let counter = Counter()
+    let handle = try SocketServer.serve(path: path, maxConcurrentConnections: 2) { _ in
+        counter.enter()
+        try? await Task.sleep(for: .milliseconds(80))
+        counter.leave()
+        return Response(ok: true, sections: [.bare("ok")])
+    }
+    defer { handle.stop() }
+    // Run blocking SocketClient.send calls on GCD threads rather than Swift Concurrency's cooperative pool so they
+    // never starve the server's async handler Tasks.
+    let group = DispatchGroup()
+    for _ in 0..<6 {
+        group.enter()
+        DispatchQueue.global().async {
+            if SocketClient.send(Request(workspace: "w", command: "ping", args: [], options: [:]), path: path, timeout: 5)?.ok == true {
+                counter.recordOK()
+            }
+            group.leave()
+        }
+    }
+    group.wait()
+    #expect(counter.okCount == 6)
+    #expect(counter.peak <= 2)
+    #expect(counter.peak >= 1)
+}

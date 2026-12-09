@@ -121,21 +121,11 @@ private func withSockaddr<T>(_ addr: inout sockaddr_un, _ body: (UnsafePointer<s
     }
 }
 
-@discardableResult
-private func setOption<T>(_ fd: Int32, _ name: Int32, _ value: T) -> Bool {
-    withUnsafeBytes(of: value) { setsockopt(fd, SOL_SOCKET, name, $0.baseAddress, socklen_t($0.count)) } == 0
-}
-
-private func setTimeouts(_ fd: Int32, seconds: Int) {
-    let tv = timeval(tv_sec: seconds, tv_usec: 0)
-    setOption(fd, SO_RCVTIMEO, tv)
-    setOption(fd, SO_SNDTIMEO, tv)
-}
-
 public enum SocketReadResult: Equatable, Sendable {
     case ok(Data)
     case tooLarge
     case timedOut
+    case failed(Int32)
 }
 
 public enum SocketClient {
@@ -143,7 +133,7 @@ public enum SocketClient {
         guard var addr = try? unixAddress(path) else { return nil }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
-        setOption(fd, SO_NOSIGPIPE, Int32(1))
+        POSIXIO.setSocketOption(fd, SO_NOSIGPIPE, Int32(1))
         if withSockaddr(&addr, { Darwin.connect(fd, $0, $1) }) != 0 {
             close(fd)
             return nil
@@ -157,146 +147,219 @@ public enum SocketClient {
         return true
     }
 
-    /// Returns nil when nobody serves `path` or the answer did not come within `timeout` seconds.
-    public static func send(_ request: Request, path: String, timeout: Int) -> Response? {
+    /// Returns nil when nobody serves `path`, the answer exceeds `maxResponseBytes`, or it did not arrive within
+    /// `timeout` seconds.
+    public static func send(
+        _ request: Request,
+        path: String,
+        timeout: Int,
+        maxResponseBytes: Int = Autoweb.maxRequestBytes
+    ) -> Response? {
         guard let fd = connect(path) else { return nil }
         defer { close(fd) }
-        setTimeouts(fd, seconds: timeout)
+        POSIXIO.setTimeouts(fd, seconds: timeout)
         guard var line = try? JSONEncoder().encode(request) else { return nil }
         line.append(10)
-        writeAll(fd, line)
-        guard case .ok(let data) = readAll(fd, untilNewline: false, timeout: timeout > 0 ? .seconds(timeout) : nil) else { return nil }
+        guard (try? POSIXIO.writeAll(fd: fd, data: line)) != nil else { return nil }
+        guard case .ok(let data) = POSIXIO.readWithDeadline(
+            fd: fd,
+            untilNewline: false,
+            maxBytes: maxResponseBytes,
+            timeout: timeout > 0 ? .seconds(timeout) : nil
+        ) else { return nil }
         return try? JSONDecoder().decode(Response.self, from: data)
     }
 
+    /// Compatibility wrapper forwarding to `POSIXIO.writeAll`.
     public static func writeAll(_ fd: Int32, _ data: Data) {
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var offset = 0
-            while offset < raw.count {
-                let n = write(fd, base + offset, raw.count - offset)
-                if n < 0, errno == EINTR { continue }
-                if n <= 0 { return }
-                offset += n
-            }
-        }
+        _ = try? POSIXIO.writeAll(fd: fd, data: data)
     }
 
     /// Reads until EOF, or through the first newline with `untilNewline`. `maxBytes` refuses a longer stream without
     /// buffering it; `timeout` is a total deadline, not a per-read one, so a slow drip cannot extend it.
     public static func readAll(_ fd: Int32, untilNewline: Bool, maxBytes: Int? = nil, timeout: Duration? = nil) -> SocketReadResult {
-        let cap = maxBytes.map { max(0, $0) }
-        let deadline = timeout.map { ContinuousClock.now + $0 }
-        var data = Data()
-        var buf = [UInt8](repeating: 0, count: 65536)
-        while true {
-            if let deadline {
-                guard let ms = pollMilliseconds(until: deadline) else { return .timedOut }
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                let ready = poll(&pfd, 1, ms)
-                if ready == 0 { continue }
-                if ready < 0 {
-                    if errno == EINTR { continue }
-                    return .ok(data)
-                }
-            }
-            let toRead = cap.map { min(buf.count, $0 - data.count + 1) } ?? buf.count
-            let n = read(fd, &buf, toRead)
-            if n < 0 {
-                if errno == EINTR { continue }
-                if errno == EAGAIN || errno == EWOULDBLOCK { return .timedOut }
-                return .ok(data)
-            }
-            if n == 0 { return .ok(data) }
-            var take = n
-            if untilNewline, let nl = buf[..<n].firstIndex(of: 10) { take = nl + 1 }
-            if let cap, data.count + take > cap { return .tooLarge }
-            data.append(buf, count: take)
-            if take < n || (untilNewline && buf[take - 1] == 10) { return .ok(data) }
-        }
+        POSIXIO.readWithDeadline(fd: fd, untilNewline: untilNewline, maxBytes: maxBytes, timeout: timeout)
+    }
+}
+
+/// Lifecycle handle for a running `SocketServer`. Dropping the handle leaves the server running; call `stop()` to
+/// shut down the accept loop cleanly and unlink the socket file.
+public final class SocketServerHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let path: String
+    private var wakeWriteFD: Int32
+    private var stopped = false
+    private let acceptGroup = DispatchGroup()
+
+    init(path: String, wakeWriteFD: Int32) {
+        self.path = path
+        self.wakeWriteFD = wakeWriteFD
+        acceptGroup.enter()
     }
 
-    private static func pollMilliseconds(until deadline: ContinuousClock.Instant) -> Int32? {
-        let remaining = deadline - ContinuousClock.now
-        guard remaining > .zero else { return nil }
-        let (seconds, attoseconds) = remaining.components
-        if seconds >= Int64(Int32.max / 1000) { return Int32.max }
-        let ms = seconds * 1000 + (attoseconds + 999_999_999_999_999) / 1_000_000_000_000_000
-        return Int32(clamping: max(1, ms))
+    var isStopped: Bool {
+        lock.withLock { stopped }
+    }
+
+    func acceptLoopDidExit() {
+        acceptGroup.leave()
+    }
+
+    /// Stops accepting new connections, waits for the accept thread to exit, and unlinks the socket path. Idempotent.
+    public func stop() {
+        let writeFD: Int32 = lock.withLock {
+            guard !stopped else { return -1 }
+            stopped = true
+            let fd = wakeWriteFD
+            wakeWriteFD = -1
+            return fd
+        }
+        guard writeFD >= 0 else { return }
+        var byte: UInt8 = 1
+        _ = Darwin.write(writeFD, &byte, 1)
+        close(writeFD)
+        acceptGroup.wait()
+        unlink(path)
     }
 }
 
 public enum SocketServer {
-    private static let bindUmaskLock = NSLock()
+    private static let connectionQueue = DispatchQueue(label: "com.gstark.autoweb.socket.connection", attributes: .concurrent)
+    private static let ioQueue = DispatchQueue(label: "com.gstark.autoweb.socket.io", attributes: .concurrent)
+    public static let defaultMaxConcurrentConnections = 64
 
-    /// Answers each connection on `path` with `handler` on background threads for the life of the process.
+    /// Answers each connection on `path` with `handler` on background threads until `stop()` is called on the returned
+    /// handle (or the process exits).
+    @discardableResult
     public static func serve(
         path: String,
         maxRequestBytes: Int = Autoweb.maxRequestBytes,
         readTimeout: Duration = Autoweb.requestReadTimeout,
+        maxConcurrentConnections: Int = defaultMaxConcurrentConnections,
         handler: @escaping @Sendable (Request) async -> Response
-    ) throws {
+    ) throws -> SocketServerHandle {
         var addr = try unixAddress(path)
-        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+        // /tmp is a macOS system symlink to /private/tmp (and standardizedFileURL collapses /private/tmp back to /tmp),
+        // so skip creating /tmp itself; every real socket parent directory is created 0700 via PrivateFile.
+        if parent.standardizedFileURL.path != "/tmp" {
+            try PrivateFile.createDirectory(parent)
+        }
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        var bindErrno: Int32 = 0
-        // bind creates the socket file. umask 077 keeps group and other out from the first instant; chmod alone
-        // would leave a window where another user could connect.
-        let bound: Bool = bindUmaskLock.withLock {
-            let previousMask = umask(0o077)
-            defer { umask(previousMask) }
-            guard fd >= 0, withSockaddr(&addr, { bind(fd, $0, $1) }) == 0 else {
-                bindErrno = errno
-                return false
-            }
-            chmod(path, 0o600)
-            return true
+        guard fd >= 0 else {
+            throw Failure("cannot listen on \(path): \(String(cString: strerror(errno)))")
         }
-        // Accepted sockets inherit this. Setting it only after accept is not enough: when the client has already gone,
-        // Darwin refuses the option with EINVAL and the reply write would raise SIGPIPE and kill the app.
-        setOption(fd, SO_NOSIGPIPE, Int32(1))
-        guard bound, listen(fd, 64) == 0 else {
-            let code = bound ? errno : bindErrno
-            if fd >= 0 { close(fd) }
+        // Keep the listening socket inside a 0700 parent directory (created above) and immediately chmod 0600 after
+        // bind, avoiding process-wide umask() mutation races.
+        guard withSockaddr(&addr, { bind(fd, $0, $1) }) == 0 else {
+            let code = errno
+            close(fd)
             throw Failure("cannot listen on \(path): \(String(cString: strerror(code)))")
         }
+        chmod(path, 0o600)
+        // Accepted sockets inherit this. Setting it only after accept is not enough: when the client has already gone,
+        // Darwin refuses the option with EINVAL and the reply write would raise SIGPIPE and kill the app.
+        POSIXIO.setSocketOption(fd, SO_NOSIGPIPE, Int32(1))
+        guard listen(fd, 64) == 0 else {
+            let code = errno
+            close(fd)
+            unlink(path)
+            throw Failure("cannot listen on \(path): \(String(cString: strerror(code)))")
+        }
+        var wakeFDs: [Int32] = [-1, -1]
+        guard pipe(&wakeFDs) == 0 else {
+            let code = errno
+            close(fd)
+            unlink(path)
+            throw Failure("cannot create socket wake pipe: \(String(cString: strerror(code)))")
+        }
+        let wakeReadFD = wakeFDs[0]
+        let wakeWriteFD = wakeFDs[1]
+        let handle = SocketServerHandle(path: path, wakeWriteFD: wakeWriteFD)
+        let semaphore = DispatchSemaphore(value: max(1, maxConcurrentConnections))
         let socketTimeout = max(1, Int((Double(readTimeout.components.seconds) + Double(readTimeout.components.attoseconds) / 1e18).rounded(.up)))
         Thread.detachNewThread {
-            while true {
+            defer {
+                close(fd)
+                close(wakeReadFD)
+                handle.acceptLoopDidExit()
+            }
+            while !handle.isStopped {
+                var pfds = [
+                    pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
+                    pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0),
+                ]
+                let ready = poll(&pfds, 2, -1)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    usleep(10_000)
+                    continue
+                }
+                if (pfds[1].revents & Int16(POLLIN | POLLHUP | POLLNVAL)) != 0 || handle.isStopped {
+                    break
+                }
+                guard (pfds[0].revents & Int16(POLLIN)) != 0 else { continue }
                 let client = accept(fd, nil, nil)
                 if client < 0 {
+                    if errno == EINTR { continue }
+                    if handle.isStopped { break }
                     usleep(10_000)  // EMFILE and friends: back off instead of spinning.
                     continue
                 }
-                guard setOption(client, SO_NOSIGPIPE, Int32(1)) else {
+                guard POSIXIO.setSocketOption(client, SO_NOSIGPIPE, Int32(1)) else {
                     // The client already hung up; nobody is left to answer.
                     close(client)
                     continue
                 }
-                // A safety net on the fd itself; readAll enforces the total deadline with poll.
-                setTimeouts(client, seconds: socketTimeout)
-                DispatchQueue.global().async {
-                    switch SocketClient.readAll(client, untilNewline: true, maxBytes: maxRequestBytes, timeout: readTimeout) {
+                var acquired = false
+                while !handle.isStopped {
+                    if semaphore.wait(timeout: .now() + .milliseconds(50)) == .success {
+                        acquired = true
+                        break
+                    }
+                }
+                guard acquired else {
+                    close(client)
+                    break
+                }
+                // A safety net on the fd itself; readWithDeadline enforces the total deadline with poll.
+                POSIXIO.setTimeouts(client, seconds: socketTimeout)
+                connectionQueue.async {
+                    switch POSIXIO.readWithDeadline(fd: client, untilNewline: true, maxBytes: maxRequestBytes, timeout: readTimeout) {
                     case .tooLarge:
                         finish(client, .failure("request too large"))
+                        semaphore.signal()
                     case .timedOut:
                         finish(client, .failure("request timed out"))
+                        semaphore.signal()
+                    case .failed:
+                        close(client)
+                        semaphore.signal()
                     case .ok(let data):
                         guard let request = try? JSONDecoder().decode(Request.self, from: data) else {
                             finish(client, .failure("malformed request"))
+                            semaphore.signal()
                             return
                         }
-                        Task { finish(client, await handler(request), timeout: 30) }
+                        Task {
+                            let response = await handler(request)
+                            // Never run blocking Darwin.write on Swift Concurrency's cooperative thread pool.
+                            ioQueue.async {
+                                finish(client, response, timeout: 30)
+                                semaphore.signal()
+                            }
+                        }
                     }
                 }
             }
         }
+        return handle
     }
 
     private static func finish(_ fd: Int32, _ response: Response, timeout: Int = 5) {
-        setTimeouts(fd, seconds: timeout)
-        SocketClient.writeAll(fd, (try? JSONEncoder().encode(response)) ?? Data())
+        POSIXIO.setTimeouts(fd, seconds: timeout)
+        _ = try? POSIXIO.writeAll(fd: fd, data: (try? JSONEncoder().encode(response)) ?? Data())
         close(fd)
     }
 }

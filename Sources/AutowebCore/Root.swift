@@ -52,7 +52,7 @@ extension Autoweb {
         let fd = open(marker, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { return errno == EEXIST && isRegularFile(marker) }
         defer { close(fd) }
-        _ = "autoweb\n".withCString { write(fd, $0, 8) }
+        guard (try? POSIXIO.writeAll(fd: fd, data: Data("autoweb\n".utf8))) != nil else { return false }
         return true
     }
 

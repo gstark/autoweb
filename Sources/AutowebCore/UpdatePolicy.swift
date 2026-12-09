@@ -164,7 +164,7 @@ public enum UpdatePolicy {
 
     private static func normalizedHex(_ text: String) -> String? {
         let hex = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return hex.count == 64 && hex.allSatisfy(\.isHexDigit) ? hex : nil
+        return hex.count == 64 && hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) ? hex : nil
     }
 
     private static func url(_ text: String) throws -> URL {

@@ -165,27 +165,9 @@ public struct FilterList: Sendable {
         return true
     }
 
-    /// Well-known two-label public suffixes, so `a.co.uk` and `b.co.uk` count as different sites. Not the full
-    /// public suffix list: a site under a rarer suffix can look first-party to a neighbor under the same suffix.
-    static let twoLabelSuffixes: Set<String> = [
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "com.au", "net.au", "org.au", "edu.au",
-        "gov.au", "co.nz", "org.nz", "co.jp", "ne.jp", "or.jp", "ac.jp", "co.kr", "or.kr", "com.br", "net.br",
-        "com.cn", "net.cn", "org.cn", "com.hk", "com.tw", "com.sg", "com.my", "co.in", "net.in", "org.in", "co.id",
-        "co.za", "com.mx", "com.ar", "com.tr", "com.ua", "co.il", "co.th", "com.vn", "com.ph", "com.pk", "com.sa",
-        "com.eg", "com.ng", "com.co", "com.pe", "github.io", "herokuapp.com", "vercel.app", "netlify.app",
-        "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "appspot.com", "blogspot.com", "cloudfront.net",
-        "azurewebsites.net",
-    ]
-
     /// The registrable part of a host (`news.bbc.co.uk` → `bbc.co.uk`); an IP address stays whole.
-    static func site(of host: String) -> Substring {
-        if host.hasPrefix("[") || host.allSatisfy({ $0.isNumber || $0 == "." }) { return Substring(host) }
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard labels.count > 2 else { return Substring(host) }
-        let lastTwo = labels.suffix(2).joined(separator: ".")
-        let keep = twoLabelSuffixes.contains(lastTwo) ? 3 : 2
-        let start = labels[labels.count - keep].startIndex
-        return host[start...]
+    static func site(of host: String) -> String {
+        Domain.registrableDomain(of: host)
     }
 
     // MARK: Built-in list
@@ -475,6 +457,6 @@ struct FilterRequest {
 
     /// `host` is `site` or one of its subdomains, on a dot boundary so `x.com` does not match `dropbox.com`.
     static func host(_ host: String, isOn site: String) -> Bool {
-        host == site || host.hasSuffix("." + site)
+        Domain.hostMatches(host, domain: site)
     }
 }

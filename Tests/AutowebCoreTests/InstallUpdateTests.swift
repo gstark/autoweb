@@ -173,6 +173,24 @@ private func linkTarget(_ path: String) -> String? { try? FileManager.default.de
     #expect(LinkInstall.state(at: linked) == .foreign("a file"))
 }
 
+@Test func skillInstallReplacesAtomicallyWithoutUnlinkingOnFailure() throws {
+    let dir = TempDir("li-skill-atomic")
+    defer {
+        chmod(dir.file("ro").path, 0o755)
+        dir.cleanup()
+    }
+    let ro = dir.file("ro")
+    try FileManager.default.createDirectory(at: ro, withIntermediateDirectories: false)
+    let link = ro.appendingPathComponent("SKILL.md").path
+    let oldTarget = "/Applications/Old/Autoweb.app/Contents/Resources/SKILL.md"
+    try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: oldTarget)
+    chmod(ro.path, 0o555)
+    // Because installSkill writes a sibling temp file and renames atomically (never unlinking first), a failure
+    // leaves the existing link intact.
+    #expect(throws: Failure.self) { try LinkInstall.installSkill(at: link) }
+    #expect(LinkInstall.state(at: link) == .ours(target: oldTarget))
+}
+
 @Test func skillContentNamesTheCoreCommands() throws {
     let text = SkillContent.markdown
     #expect(text.hasPrefix("---\nname: autoweb\ndescription: "))
@@ -329,6 +347,12 @@ private func releaseJSON(tag: String = "v0.2.0", draft: Bool = false, assets: [[
     #expect(UpdatePolicy.parseChecksumFile("\(sha.uppercased())  Autoweb.dmg\n") == sha)
     #expect(UpdatePolicy.parseChecksumFile("") == nil)
     #expect(UpdatePolicy.parseChecksumFile("abc  Autoweb.dmg") == nil)
+    // Fullwidth Unicode hex digits (U+FF10, U+FF41) are rejected.
+    let fullwidthHex = "０" + String(sha.dropFirst())
+    #expect(UpdatePolicy.parseChecksumFile(fullwidthHex) == nil)
+    #expect(throws: Failure("the expected checksum is not a SHA-256 hex digest")) {
+        try UpdatePolicy.verifyChecksum(expectedHex: fullwidthHex, actualHex: sha)
+    }
 }
 
 @Test func checksumVerification() throws {

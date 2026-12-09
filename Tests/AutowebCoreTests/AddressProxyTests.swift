@@ -12,6 +12,11 @@ import AutowebCore
     #expect(try Address.url("http://example.com").absoluteString == "http://example.com")
     #expect(try Address.url("about:blank").absoluteString == "about:blank")
     #expect(try Address.url("/tmp/page.html").absoluteString == "file:///tmp/page.html")
+    #expect(try Address.url("user:pass@example.com").absoluteString == "https://user:pass@example.com")
+    #expect(try Address.url("user:pass@example.com/a?b=1").absoluteString == "https://user:pass@example.com/a?b=1")
+    #expect(try Address.url("user:pass@localhost:3000/x").absoluteString == "http://user:pass@localhost:3000/x")
+    #expect(try Address.url("user:pass@[::1]:8080").absoluteString == "http://user:pass@[::1]:8080")
+    #expect(try Address.url("mailto:alice@example.com").absoluteString == "mailto:alice@example.com")
 }
 
 @Test func addressRefusesUnsafeAndEmptyInput() {
@@ -19,6 +24,7 @@ import AutowebCore
     #expect(throws: Failure("javascript: URLs are not allowed; use eval")) { try Address.url("javascript:alert(1)") }
     #expect(throws: Failure.self) { try Address.url("JavaScript:alert(1)") }
     #expect(throws: Failure.self) { try Address.url("data:text/html,<script>") }
+    #expect(throws: Failure.self) { try Address.url("data:text/plain,a@b.com") }
 }
 
 @Test func originsAndCookieDomains() {

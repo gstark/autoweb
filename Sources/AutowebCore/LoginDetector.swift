@@ -338,7 +338,7 @@ public enum LoginDetector {
             return host
         }
         for suffix in suffixIdPHosts {
-            if host == suffix || host.hasSuffix("." + suffix) {
+            if Domain.hostMatches(host, domain: suffix) {
                 return host
             }
         }

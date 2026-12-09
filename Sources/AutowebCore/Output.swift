@@ -66,7 +66,7 @@ public enum Output {
         }.joined(separator: "\n")
     }
 
-    static let contextTitles: Set<String> = ["### Page", "### Tabs", "### Events"]
+    static let contextTitles: Set<String> = ["### Page", "### Tabs", "### Events", "### Changes", "### Result"]
 
     static func demoted(_ text: String) -> String {
         guard text.contains("### ") else { return text }
@@ -78,13 +78,48 @@ public enum Output {
     }
 
     /// The command's own answer without the context around it or the blank lines at its ends.
+    /// Joins all non-context sections (for example `CLI` and `App` in `autoweb --raw version`).
     public static func raw(_ sections: [Section]) -> String {
-        guard let answer = sections.first(where: { !$0.context }) else { return "" }
-        if answer.format == .json, answer.text.hasPrefix("\""),
-           let string = try? JSONDecoder().decode(String.self, from: Data(answer.text.utf8)) {
+        let answers = sections.filter { !$0.context }
+        guard !answers.isEmpty else { return "" }
+        return answers.map { answer -> String in
+            if answer.format == .json, answer.text.hasPrefix("\""), let decoded = decodeRawJSONString(answer.text) {
+                return decoded
+            }
+            return trimmed(answer.text)
+        }.joined(separator: "\n")
+    }
+
+    private static let capNoticePrefix = "\n\n… (output cut at "
+
+    private static func decodeRawJSONString(_ text: String) -> String? {
+        if let string = try? JSONDecoder().decode(String.self, from: Data(text.utf8)) {
             return string
         }
-        return trimmed(answer.text)
+        // `capMarkdown` appends a truncation notice after cutting a large `.json` string under `--raw`; repair the
+        // truncated literal so `--raw` still prints unquoted text followed by the truncation note.
+        guard let marker = text.range(of: capNoticePrefix, options: .backwards) else { return nil }
+        var body = String(text[..<marker.lowerBound])
+        let notice = String(text[marker.lowerBound...])
+        // Drop a trailing incomplete backslash escape (`\` or `\uXXX`).
+        var backslashes = 0
+        for ch in body.reversed() {
+            if ch == "\\" { backslashes += 1 } else { break }
+        }
+        if backslashes % 2 == 1 { body.removeLast() }
+        if let range = body.range(of: #"\\u[0-9a-fA-F]{0,3}$"#, options: .regularExpression) {
+            body.removeSubrange(range)
+        }
+        if let decoded = try? JSONDecoder().decode(String.self, from: Data((body + "\"").utf8)) {
+            return decoded + notice
+        }
+        if let range = body.range(of: #"\\u[0-9a-fA-F]{4}$"#, options: .regularExpression) {
+            body.removeSubrange(range)
+            if let decoded = try? JSONDecoder().decode(String.self, from: Data((body + "\"").utf8)) {
+                return decoded + notice
+            }
+        }
+        return nil
     }
 
     public static func trimmed(_ text: String) -> String {
@@ -98,8 +133,8 @@ public enum Output {
     public static func rawNotes(_ sections: [Section]) -> [String] {
         sections.filter(\.context).flatMap { section -> [Substring] in
             switch section.key {
-            case "events": return section.text.split(separator: "\n")
-            case "page": return section.text.split(separator: "\n").filter { $0.hasPrefix("- Note: ") || $0.hasPrefix("- Login: ") || $0.hasPrefix("- Console: ") }
+            case "events": return lines(section.text).filter { !$0.isEmpty }
+            case "page": return lines(section.text).filter { $0.hasPrefix("- Note: ") || $0.hasPrefix("- Login: ") || $0.hasPrefix("- Console: ") }
             default: return []
             }
         }.map { $0.hasPrefix("- ") ? String($0.dropFirst(2)) : String($0) }
@@ -114,7 +149,10 @@ public enum Output {
         for section in sections {
             let value = value(section)
             if section.key.isEmpty, let whole = value as? [String: Any] {
-                object.merge(whole) { _, new in new }
+                // Keep authoritative top-level `ok` and `error` fields immune to whole-object section payloads.
+                for (k, v) in whole where k != "ok" && k != "error" {
+                    object[k] = v
+                }
             } else {
                 if values[section.key] == nil { order.append(section.key) }
                 values[section.key, default: []].append(value)
@@ -130,9 +168,9 @@ public enum Output {
         case .text: return section.text
         case .json, .body:
             return (try? JSONSerialization.jsonObject(with: Data(section.text.utf8), options: .fragmentsAllowed)) ?? section.text
-        case .lines: return section.text.split(separator: "\n").map(String.init)
+        case .lines: return lines(section.text).filter { !$0.isEmpty }.map(String.init)
         case .fields:
-            let pairs = section.text.split(separator: "\n").compactMap { line -> (String, String)? in
+            let pairs = lines(section.text).compactMap { line -> (String, String)? in
                 guard line.hasPrefix("- "), let colon = line.firstIndex(of: ":") else { return nil }
                 let key = line[line.index(line.startIndex, offsetBy: 2)..<colon].lowercased()
                 return (key, line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
@@ -142,7 +180,8 @@ public enum Output {
     }
 
     /// `text` cut to at most `maxBytes` UTF-8 bytes, at a line break when one falls in the second half, never inside a
-    /// character, followed by a line that says what was cut.
+    /// character, followed by a line that says what was cut. Intended for markdown/raw display only; never apply before
+    /// `Output.json`, which parses `.json` sections as JSON.
     public static func capMarkdown(_ text: String, maxBytes: Int = defaultMarkdownBytes) -> String {
         let total = text.utf8.count
         guard total > maxBytes else { return text }
@@ -152,7 +191,7 @@ public enum Output {
         if let newline = kept.lastIndex(of: "\n"), kept.utf8.distance(from: kept.startIndex, to: newline) > maxBytes / 2 {
             kept = String(kept[..<newline])
         }
-        return kept + "\n\n… (output cut at \(kilobytes(kept.utf8.count)) of \(kilobytes(total)); -o FILE saves all of it)"
+        return kept + "\(capNoticePrefix)\(kilobytes(kept.utf8.count)) of \(kilobytes(total)); -o FILE saves all of it)"
     }
 
     /// A snapshot tree cut to `maxLines` lines, with a final line that says how many were left out.

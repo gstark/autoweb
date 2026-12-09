@@ -71,3 +71,19 @@ import AutowebCore
 @Test func secretCommandStopsReadingEndlessOutput() throws {
     #expect(try SecretSource.read(command: "/usr/bin/yes abc") == "abc")
 }
+
+@Test func secretCommandDoesNotBlockOnGrandchildHoldingStdout() throws {
+    let start = ContinuousClock.now
+    let secret = try SecretSource.read(command: "/bin/sleep 5 & /usr/bin/printf 'tok3n\\n'", timeout: 5)
+    #expect(secret == "tok3n")
+    #expect(ContinuousClock.now - start < .seconds(2))
+}
+
+@Test func secretCommandKillsChildThatIgnoresSIGTERM() throws {
+    let start = ContinuousClock.now
+    #expect(throws: Failure("--secret-cmd timed out after 1 s")) {
+        try SecretSource.read(command: "trap '' TERM; while :; do /bin/sleep 1; done", timeout: 1)
+    }
+    // 1s timeout + 2s SIGKILL grace must complete well under 6s (never hangs waiting on ignored SIGTERM).
+    #expect(ContinuousClock.now - start < .seconds(6))
+}

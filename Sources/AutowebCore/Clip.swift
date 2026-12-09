@@ -80,10 +80,7 @@ public struct WorkspaceClipboard: Equatable, Sendable {
     }
 
     public static func json(_ text: String) -> String {
-        let data = (try? JSONSerialization.data(withJSONObject: text, options: [.fragmentsAllowed, .withoutEscapingSlashes])) ?? Data()
-        return String(decoding: data, as: UTF8.self)
-            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        JSLiteral.string(text)
     }
 }
 

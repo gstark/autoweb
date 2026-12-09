@@ -72,7 +72,7 @@ public struct StorageState: Equatable, Sendable {
                 let location = "origin #\(index + 1)"
                 do {
                     guard let object = entry as? [String: Any] else { throw Failure("expected object") }
-                    let name = try string(object, "origin", required: true)!
+                    let name = try requiredString(object, "origin")
                     guard !name.isEmpty else { throw Failure("origin is empty") }
                     var items: [Item] = []
                     let rawItems = object["localStorage"] ?? [Any]()
@@ -80,7 +80,7 @@ public struct StorageState: Equatable, Sendable {
                     for (itemIndex, rawItem) in itemList.enumerated() {
                         do {
                             guard let item = rawItem as? [String: Any] else { throw Failure("expected object") }
-                            items.append(Item(name: try string(item, "name", required: true)!, value: try string(item, "value") ?? ""))
+                            items.append(Item(name: try requiredString(item, "name"), value: try optionalString(item, "value") ?? ""))
                         } catch let failure as Failure {
                             result.skipped.append(Skipped(location: "\(location) localStorage #\(itemIndex + 1)", reason: failure.description))
                         }
@@ -116,10 +116,10 @@ public struct StorageState: Equatable, Sendable {
 
     private static func cookie(_ raw: Any) throws -> Cookie {
         guard let entry = raw as? [String: Any] else { throw Failure("expected object") }
-        let name = try string(entry, "name", required: true)!
+        let name = try requiredString(entry, "name")
         guard !name.isEmpty else { throw Failure("name is empty") }
-        let value = try string(entry, "value") ?? ""
-        let domain = try string(entry, "domain", required: true)!
+        let value = try optionalString(entry, "value") ?? ""
+        let domain = try requiredString(entry, "domain")
         guard !domain.isEmpty else { throw Failure("domain is empty") }
         var expires: Double?
         if let raw = entry["expires"] {
@@ -128,21 +128,24 @@ public struct StorageState: Equatable, Sendable {
             if number.doubleValue > 0 { expires = number.doubleValue }
         }
         var sameSite = SameSite.lax
-        if let raw = try string(entry, "sameSite") {
+        if let raw = try optionalString(entry, "sameSite") {
             guard let parsed = SameSite.allCases.first(where: { $0.rawValue.lowercased() == raw.lowercased() }) else {
                 throw Failure("sameSite must be Strict, Lax or None")
             }
             sameSite = parsed
         }
-        return Cookie(name: name, value: value, domain: domain, path: try string(entry, "path") ?? "/", expires: expires,
+        return Cookie(name: name, value: value, domain: domain, path: try optionalString(entry, "path") ?? "/", expires: expires,
                       secure: try bool(entry, "secure"), httpOnly: try bool(entry, "httpOnly"), sameSite: sameSite)
     }
 
-    private static func string(_ object: [String: Any], _ key: String, required: Bool = false) throws -> String? {
-        guard let raw = object[key] else {
-            if required { throw Failure("missing \(key)") }
-            return nil
-        }
+    private static func requiredString(_ object: [String: Any], _ key: String) throws -> String {
+        guard let raw = object[key] else { throw Failure("missing \(key)") }
+        guard let value = raw as? String else { throw Failure("\(key) must be a string") }
+        return value
+    }
+
+    private static func optionalString(_ object: [String: Any], _ key: String) throws -> String? {
+        guard let raw = object[key] else { return nil }
         guard let value = raw as? String else { throw Failure("\(key) must be a string") }
         return value
     }

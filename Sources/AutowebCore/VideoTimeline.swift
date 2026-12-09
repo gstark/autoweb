@@ -120,13 +120,20 @@ public struct VideoTimeline: Sendable {
 
     /// The click rings visible at a video time, oldest first. A `.click` or a `.down` starts a ring.
     public func rings(at video: Double) -> [ActiveClickRing] {
-        events.compactMap { event in
-            guard event.kind == .click || event.kind == .down else { return nil }
+        guard ringSeconds > 0, !events.isEmpty else { return [] }
+        // `events` is ordered by monotonically non-decreasing video time; binary-search the active window.
+        let start = events.partitionIndex { $0.time >= video - ringSeconds }
+        let end = events.partitionIndex { $0.time > video }
+        guard start < end else { return [] }
+        var active: [ActiveClickRing] = []
+        for event in events[start..<end] {
+            guard event.kind == .click || event.kind == .down else { continue }
             let age = video - event.time
-            guard age >= 0, age < ringSeconds else { return nil }
+            guard age >= 0, age < ringSeconds else { continue }
             let u = age / ringSeconds
-            return ActiveClickRing(center: event.point, radius: ringRadius * u, alpha: 1 - u, progress: u)
+            active.append(ActiveClickRing(center: event.point, radius: ringRadius * u, alpha: 1 - u, progress: u))
         }
+        return active
     }
 
     private mutating func record(_ wall: Double) -> Double {

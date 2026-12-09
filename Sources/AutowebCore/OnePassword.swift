@@ -131,39 +131,6 @@ public enum OnePasswordParser {
 }
 
 public enum OnePasswordMatcher {
-    /// Public suffixes of more than one label, from the Public Suffix List. Not the full list: a host under a suffix
-    /// left out here gets its last two labels as its registrable domain.
-    static let multiLabelSuffixes: Set<String> = [
-        // Country second-level domains.
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk", "nhs.uk",
-        "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
-        "co.nz", "org.nz", "net.nz", "ac.nz", "govt.nz", "geek.nz",
-        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "gr.jp", "ad.jp",
-        "co.kr", "or.kr", "ne.kr", "ac.kr", "go.kr",
-        "com.br", "net.br", "org.br", "gov.br",
-        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-        "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk",
-        "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw",
-        "com.sg", "org.sg", "net.sg", "edu.sg", "gov.sg",
-        "co.in", "net.in", "org.in", "firm.in", "gen.in", "ind.in", "ac.in", "gov.in",
-        "co.za", "org.za", "net.za", "gov.za", "ac.za",
-        "co.il", "org.il", "net.il", "ac.il", "gov.il",
-        "com.mx", "org.mx", "net.mx", "gob.mx", "edu.mx",
-        "com.ar", "com.tr", "com.ua", "com.my", "com.ph", "com.pk", "com.sa", "com.eg", "com.ng", "com.co",
-        "com.pe", "com.vn", "com.bd", "com.np", "com.qa", "com.kw", "com.lb", "com.gh", "com.ec", "com.uy",
-        "com.ve", "com.do", "com.gt", "com.pr", "com.cy", "com.mt", "co.id", "co.th", "co.ke", "co.tz", "co.ug",
-        "co.zw", "co.ma", "co.ve", "co.cr", "or.at", "co.at", "ac.at", "gv.at", "com.pl", "net.pl", "org.pl",
-        "com.ru", "net.ru", "org.ru", "com.es", "org.es", "com.pt", "com.gr", "com.ro", "com.hr",
-        // Hosting platforms where each customer gets a subdomain.
-        "github.io", "githubusercontent.com", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "now.sh",
-        "netlify.app", "netlify.com", "herokuapp.com", "herokussl.com", "appspot.com", "web.app",
-        "firebaseapp.com", "blogspot.com", "cloudfront.net", "amazonaws.com", "s3.amazonaws.com",
-        "elasticbeanstalk.com", "azurewebsites.net", "azurestaticapps.net", "cloudapp.net", "trafficmanager.net",
-        "fly.dev", "onrender.com", "up.railway.app", "railway.app", "glitch.me", "repl.co", "ngrok.io",
-        "ngrok-free.app", "myshopify.com", "wixsite.com", "squarespace.com", "readthedocs.io", "surge.sh",
-        "deno.dev", "fastly.net", "global.ssl.fastly.net", "edgeapp.net",
-    ]
-
     /// Domain groups that share one account, after Apple's `shared-credentials` list and common real-world sets.
     static let equivalentGroups: [[String]] = [
         ["google.com", "youtube.com", "gmail.com", "googlemail.com", "android.com", "blogger.com", "google.co.uk",
@@ -207,18 +174,7 @@ public enum OnePasswordMatcher {
     /// The registrable domain (eTLD+1) of a host: `news.bbc.co.uk` → `bbc.co.uk`. IP addresses, `localhost` and
     /// one-label hosts stay whole.
     public static func registrableDomain(of host: String) -> String {
-        let host = normalize(host)
-        if isAddress(host) || host == "localhost" || host.hasSuffix(".localhost") { return host }
-        let labels = host.split(separator: ".").map(String.init)
-        guard labels.count > 2 else { return host }
-        // The longest listed suffix wins: `bucket.s3.amazonaws.com` is under `s3.amazonaws.com`.
-        for take in stride(from: labels.count - 1, through: 2, by: -1) {
-            let suffix = labels.suffix(take).joined(separator: ".")
-            if multiLabelSuffixes.contains(suffix) {
-                return labels.suffix(take + 1).joined(separator: ".")
-            }
-        }
-        return labels.suffix(2).joined(separator: ".")
+        Domain.registrableDomain(of: host)
     }
 
     /// Whether two hosts belong to one equivalent-domains group.
@@ -300,20 +256,13 @@ public enum OnePasswordMatcher {
         return normalize(host)
     }
 
-    static func normalize(_ host: String) -> String {
-        var host = host.lowercased()
-        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
-        while host.hasSuffix(".") { host.removeLast() }
-        return host
-    }
+    static func normalize(_ host: String) -> String { Domain.normalizeHost(host) }
 
     static func stripWWW(_ host: String) -> String {
         host.hasPrefix("www.") && host.split(separator: ".").count > 2 ? String(host.dropFirst(4)) : host
     }
 
-    static func isAddress(_ host: String) -> Bool {
-        host.contains(":") || (!host.isEmpty && host.allSatisfy { $0.isNumber || $0 == "." })
-    }
+    static func isAddress(_ host: String) -> Bool { Domain.isIPAddress(host) }
 }
 
 // MARK: - Autofill policy
