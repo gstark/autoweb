@@ -94,6 +94,24 @@ autoweb -w t --raw eval "(el) => el.value" e5                       # JS express
 autoweb -w t --json eval "document.title"                           # structured JSON for scripts
 ```
 
+### Batches
+
+`batch` runs known steps in one round-trip. The CLI checks every step before any step runs. The app stops at the first failure and names the step. The reply lists each step, then one `### Page` for the end state. Steps take `-w`, `-p`, `--instant` and `--timeout` from the batch.
+
+```sh
+autoweb -w t --instant batch <<'STEPS'
+["fill","e3","Alice"]
+{"command":"fill","args":["e4"],"options":{"secret-cmd":"pass show site"}}
+["click","role=button[name=\"Sign in\"]"]
+["wait","--url","/dashboard"]
+STEPS
+```
+
+- Input: a JSON array of steps, or one step per line (JSONL), from `batch FILE` or stdin. At most 100 steps and 1 MB.
+- A step is an argv array or `{"command", "args", "options"}`. Flags take `true`.
+- Use `batch` when you already know the steps. When the page can surprise you, snapshot and decide between steps.
+- Remote clients cannot run `batch`.
+
 ### Dialogs, popups, uploads, and downloads
 
 ```sh

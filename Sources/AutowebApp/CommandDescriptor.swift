@@ -158,6 +158,8 @@ enum CommandDescriptors {
         "show": workspace(recordUse: true),
         "clipboard get": workspace(),
         "clipboard set": workspace(),
+        // Holds the workspace's queue for every step; each step loads the tab and records its own use.
+        "batch": workspace(),
 
         // Workspace devices: they reach only loaded tabs, and a tab that loads later gets them when it starts.
         "geo set": workspace(dismissDialogs: true),

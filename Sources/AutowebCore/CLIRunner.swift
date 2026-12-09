@@ -32,6 +32,14 @@ public protocol CLIFileBridge: AnyObject {
     func collect(artifact path: String) throws -> String?
     /// Removes whatever `prepare` staged.
     func cleanUp()
+    /// The text of `batch`'s steps: its file argument, or stdin.
+    func batchInput(_ invocation: Invocation) throws -> String
+}
+
+extension CLIFileBridge {
+    public func batchInput(_ invocation: Invocation) throws -> String {
+        throw Failure("batch reads its steps from a file or stdin on this Mac; remote clients send one command at a time")
+    }
 }
 
 /// The one pipeline from a parsed command line to printed output, shared by the local CLI and the remote bridge:
@@ -45,8 +53,8 @@ public enum CLIRunner {
     }
 
     /// The app times out its own work; this only catches a wedged app. `ask` waits on a person.
-    static func waitSeconds(_ invocation: Invocation) -> Int {
-        (invocation.timeout ?? (invocation.command == "ask" ? 600 : 120)) + 10
+    static func waitSeconds(_ request: Request) -> Int {
+        (request.timeout ?? (request.command == "ask" ? 600 : 120)) + 10
     }
 
     public static func run(_ invocation: Invocation, defaultWorkspace: String, host: CLIHost, files: CLIFileBridge) -> Output.Rendered {
@@ -81,9 +89,21 @@ public enum CLIRunner {
 
         let secrets: Set<String>
         let savesAnswer: Bool
+        var request: Request
         do {
-            secrets = try bindSecrets(&invocation, secret: try files.secret(for: invocation))
+            var steps: [Request] = []
+            if invocation.command == "batch" {
+                (steps, secrets) = try batchSteps(invocation, defaultWorkspace: defaultWorkspace, files: files)
+            } else {
+                secrets = try bindSecrets(&invocation, secret: try files.secret(for: invocation))
+            }
             savesAnswer = try files.prepare(&invocation)
+            request = invocation.request(defaultWorkspace: defaultWorkspace)
+            if !steps.isEmpty {
+                request.args = []
+                request.options["steps"] = try Batch.encode(steps)
+                request.timeout = Batch.timeout(of: steps)
+            }
         } catch { return .failure("\(error)") }
 
         if !host.isRunning() {
@@ -93,7 +113,7 @@ public enum CLIRunner {
             if let problem = host.launch() { return .failure(problem) }
         }
 
-        guard let response = host.send(invocation.request(defaultWorkspace: defaultWorkspace), waitSeconds(invocation)) else {
+        guard let response = host.send(request, waitSeconds(request)) else {
             return .failure("no response from Autoweb \(files.appLocation)")
         }
 
@@ -116,13 +136,34 @@ public enum CLIRunner {
             }
         } catch { return .failure("\(error)") }
 
-        if let answer = sections.firstIndex(where: { !$0.context }) {
+        // A batch's answers are its summary and its last step's answer; each gets the cap.
+        let answers = invocation.command == "batch" ? Array(sections.indices.filter { !sections[$0].context })
+            : Array(sections.indices.first { !sections[$0].context }.map { [$0] } ?? [])
+        for answer in answers {
             switch invocation.command {
             case "snapshot", "find": sections[answer].text = Output.capSnapshot(sections[answer].text)
             default: if mode != .json { sections[answer].text = Output.capMarkdown(sections[answer].text) }
             }
         }
         return Output.render(sections, ok: true, error: nil, mode: mode)
+    }
+
+    /// Reads, parses and checks every step, reads each step's secret and stages its files, so nothing reaches the app
+    /// unless the whole batch can run. Returns the steps' requests, and every secret to hide.
+    static func batchSteps(_ invocation: Invocation, defaultWorkspace: String, files: CLIFileBridge) throws -> ([Request], Set<String>) {
+        var steps = try Batch.invocations(Batch.parse(files.batchInput(invocation)), batch: invocation)
+        var secrets: Set<String> = []
+        for index in steps.indices {
+            do {
+                secrets.formUnion(try bindSecrets(&steps[index], secret: try files.secret(for: steps[index])))
+                if try files.prepare(&steps[index]) {
+                    throw Failure("-o on \(steps[index].command) saves its answer to a file; run that command on its own")
+                }
+            } catch {
+                throw Failure("batch step \(index + 1): \(error)")
+            }
+        }
+        return (steps.map { $0.request(defaultWorkspace: defaultWorkspace) }, secrets)
     }
 
     /// Puts the secret where its command reads it and returns every value to hide from the reply: the secret, an
@@ -259,5 +300,16 @@ public final class LocalFileBridge: CLIFileBridge {
     public func cleanUp() {
         for dir in staged { try? FileManager.default.removeItem(at: dir) }
         staged = []
+    }
+
+    public func batchInput(_ invocation: Invocation) throws -> String {
+        let data: Data
+        if let file = invocation.args.first, file != "-" {
+            data = try PrivateFile.read(absolute(file), maxBytes: Batch.maxBytes, followLinks: true)
+        } else {
+            data = (try? FileHandle.standardInput.read(upToCount: Batch.maxBytes + 1)) ?? Data()
+        }
+        guard data.count <= Batch.maxBytes else { throw Failure("batch input is larger than \(Batch.maxBytes / 1024) KB") }
+        return String(decoding: data, as: UTF8.self)
     }
 }

@@ -184,6 +184,46 @@ func runInputSuite(_ args: SuiteArgs) {
         return readFileText("\(root)/logs/commands.log").contains(secret) ? "the secret is in commands.log" : nil
     }())
 
+    // MARK: Batch: many steps in one round-trip, stopping at the first failure.
+    check("input-batch-form", {
+        _ = js("(document.querySelector('#name').value = '', document.querySelector('#out').textContent = 'none', true)")
+        let file = "\(tempBase)/batch.json"
+        try? #"""
+            [{"command":"fill","args":["#name","Grace Hopper"],"options":{"instant":true}},
+             ["select","#color","Blue"],
+             ["--instant","click","#save"]]
+            """#.write(toFile: file, atomically: true, encoding: .utf8)
+        let res = cli.run("batch", file)
+        guard res.status == 0 else { return "batch: \(res.stdout) \(res.stderr)" }
+        let expected = ["### Batch", "1. fill #name Grace Hopper -> ok", "2. select #color Blue -> ok", "3. click #save -> ok"]
+        guard expected.allSatisfy(res.stdout.contains) else { return "summary: \(res.stdout)" }
+        guard res.stdout.components(separatedBy: "### Page").count == 2 else { return "not one Page section: \(res.stdout)" }
+        guard js("document.querySelector('#out').textContent") == "submitted Grace Hopper" else { return "no submit: \(res.stdout)" }
+        return js("document.querySelector('#color').value") == "b" ? nil : "select did not run: \(res.stdout)"
+    }())
+    check("input-batch-fail-fast", {
+        _ = js("(window.clicks = 0, document.querySelector('#btn').textContent = 'Press me', true)")
+        let file = "\(tempBase)/batch.jsonl"
+        try? """
+            ["--instant","click","#btn"]
+            ["--instant","click","#missing","--timeout","1"]
+            ["--instant","click","#btn"]
+            """.write(toFile: file, atomically: true, encoding: .utf8)
+        let res = cli.run("batch", file)
+        guard res.status != 0, res.stderr.contains("batch failed at step 2/3 (click)") else { return "batch: \(res.status) \(res.stdout) \(res.stderr)" }
+        guard res.stderr.contains("1. click #btn -> ok"), res.stderr.contains("2. click #missing -> failed"),
+              res.stderr.contains("### Page") else { return "failure reply: \(res.stderr)" }
+        guard js("window.clicks") == "1" else { return "step 3 ran after step 2 failed: clicks \(js("window.clicks"))" }
+        // Steps from stdin; a bad step stops the batch before any step runs.
+        let bad = "\(tempBase)/bad-batch.json"
+        try? ##"[["click","#btn"],["clik","#btn"]]"##.write(toFile: bad, atomically: true, encoding: .utf8)
+        let invalid = runProcess("/bin/sh", ["-c", "exec \"$0\" batch < \"$1\"", cli.path, bad], env: cli.env)
+        guard invalid.status != 0, invalid.stderr.contains("batch step 2: unknown command 'clik'") else {
+            return "an invalid step: \(invalid.status) \(invalid.stderr)"
+        }
+        return js("window.clicks") == "1" ? nil : "an invalid batch ran a step: clicks \(js("window.clicks"))"
+    }())
+
     // MARK: Type, press, key.
     check("input-type-press", {
         _ = cli.run("--instant", "click", "#note")

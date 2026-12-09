@@ -93,16 +93,22 @@ final class Browser {
 
     /// Commands for one workspace run one at a time, in arrival order; different workspaces run concurrently.
     func handle(_ request: Request) async -> Response {
-        let started = Date()
         queue.beginActivity()
         defer { queue.endActivity() }
+        return await perform(request, inQueue: false)
+    }
+
+    /// One command through the whole pipeline. `inQueue` says the caller already holds the workspace's queue (a batch
+    /// step), so the command runs at once: waiting for the queue would wait for itself.
+    private func perform(_ request: Request, inQueue: Bool) async -> Response {
+        let started = Date()
         noteSecrets(request)
         var response: Response
         let descriptor = CommandDescriptors.descriptor(for: request.command)
         if let spec = Self.specs[request.command], let descriptor {
             if !Self.argumentCountFits(request, spec) {
                 response = .failure("usage: autoweb \(spec.usage)")
-            } else if case .immediate = descriptor.execution {
+            } else if inQueue || descriptor.execution == .immediate {
                 response = await execute(request, descriptor)
             } else {
                 response = await queue.enqueue(
@@ -324,6 +330,7 @@ final class Browser {
         case "ext list": return extensionList()
         case "ext load": return try await loadExtension(request)
         case "ext remove": return try removeExtension(args[0])
+        case "batch": return try await batch(request)
         default:
             return .failure("command '\(request.command)' is not implemented yet")
         }
@@ -508,5 +515,49 @@ final class Browser {
             let state = tab.isUnloaded ? " (unloaded)" : ""
             return "\(marker) \(tab.id): \(tab.title.isEmpty ? "(untitled)" : tab.title) <\(tab.url)>\(state)"
         }.joined(separator: "\n")
+    }
+}
+
+// MARK: Batch
+
+extension Browser {
+    /// Runs the steps in order while the batch holds the workspace's queue, and stops at the first that fails. The reply
+    /// is a summary of the steps, then the last step's answer and context, with every step's events.
+    func batch(_ request: Request) async throws -> Response {
+        let steps = try Batch.decode(request.options["steps"])
+        if let index = steps.firstIndex(where: { $0.command == "batch" || $0.workspace != request.workspace }) {
+            throw Failure("batch step \(index + 1): every step is one command in the batch's workspace")
+        }
+        var summary: [String] = []
+        var events: [String] = []
+        for (index, step) in steps.enumerated() {
+            var response = await perform(step, inQueue: true)
+            if let found = response.sections.firstIndex(where: { $0.context && $0.key == "events" }) {
+                events.append(response.sections.remove(at: found).text)
+            }
+            let line = "\(index + 1). \(Batch.label(step))"
+            guard response.ok else {
+                summary.append("\(line) -> failed")
+                var sections = response.sections
+                if !sections.contains(where: \.context), let workspace = model.workspace(named: request.workspace),
+                   let tab = workspace.currentTab {
+                    sections += await context(tab, in: workspace)
+                }
+                return Response(ok: false, sections: Self.batchSections(summary, sections, events: events),
+                                error: "batch failed at step \(index + 1)/\(steps.count) (\(step.command)): \(response.error ?? "failed")")
+            }
+            summary.append("\(line) -> ok")
+            if index == steps.count - 1 {
+                return Response(ok: true, sections: Self.batchSections(summary, response.sections, events: events),
+                                artifactPath: response.artifactPath)
+            }
+        }
+        throw Failure("batch has no steps")
+    }
+
+    private static func batchSections(_ summary: [String], _ last: [Section], events: [String]) -> [Section] {
+        var sections = [Section("Batch", summary.joined(separator: "\n"), format: .lines)] + last
+        if !events.isEmpty { sections.append(Section("Events", events.joined(separator: "\n"), format: .lines, context: true)) }
+        return sections
     }
 }

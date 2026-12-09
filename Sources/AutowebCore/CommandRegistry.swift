@@ -192,6 +192,7 @@ public enum CommandRegistry {
                     options: [.format, .singlePage]),
         CommandSpec("ask", "<question> [target]", "ask the person at the browser and wait for Done or a condition", args: 1...2,
                     options: [.text, .url]),
+        CommandSpec("batch", "[file]", "run a sequence of commands in one round-trip (JSON array or JSONL from file or stdin)", args: 0...1),
         CommandSpec("show", "show the workspace's window without taking focus"),
         CommandSpec("dashboard", "show every tab as a thumbnail grid, --hide to close it, or -o to save the grid as a PNG",
                     options: [.hide]),

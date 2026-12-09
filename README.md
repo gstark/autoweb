@@ -52,6 +52,7 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 - `snapshot` emits a compact accessibility tree with persistent `[ref=eN]` handles that work across open shadow roots and cross-origin iframes.
 - Target elements by ref (`e12`), ARIA role (`role=button[name="Save"]`), text (`text="Save"`), or CSS selector, with `>> nth=0` disambiguation.
 - Actions auto-wait for visibility and enabled state, detect occluding overlays, run at human speed by default (or `--instant`), and return a `### Changes` diff so agents rarely need to re-snapshot after every click.
+- `batch` runs a list of commands in one round-trip: the CLI checks every step first, the app runs them in order and stops at the first failure, and the reply has one step summary plus a single `### Page` for the end state.
 - Extract clean readable articles with `markdown` (powered by [Defuddle](https://github.com/kepano/defuddle)) or search the full tree with `find`.
 - Read structured parts of a page: `forms` lists each form's fields with label, name, value, checked, required, disabled, and validation message (password values show as `<hidden>`); `tables` prints each visible table as a GitHub-flavored markdown table; `links` lists visible links with text and resolved URLs (`--max-results`, default 100). Each takes an optional target to read one part of the page.
 
@@ -110,6 +111,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | **Navigation** | `open`, `goto`, `back`, `forward`, `reload`, `history`, `tab list\|new\|select\|close\|clone` |
 | **Reading** | `snapshot`, `find`, `markdown`, `forms`, `tables`, `links`, `eval` (`js`), `screenshot` (`--annotate`, `--baseline`, `--diff-out`), `pdf` |
 | **Interaction** | `click`, `check`, `uncheck`, `hover`, `drag`, `fill`, `select`, `type`, `press`, `scroll`, `highlight`, `mouse`, `key` |
+| **Sequences** | `batch [file]` (JSON array or JSONL, from a file or stdin; not available to remote clients) |
 | **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`), `ask`, `dialog accept\|dismiss\|status` |
 | **Files & state** | `upload`, `download`, `cookie`, `storage list\|get\|set\|delete\|clear` (`--scope local\|session`), `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
 | **Debugging & CDP** | `log`, `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
