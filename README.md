@@ -57,6 +57,7 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 ### Secrets, 1Password, and human handoff
 - **Zero-leak credentials**: Pass `--secret-cmd` (e.g. `pass`, `op`, `bw`) or `--secret-file` to `fill`, `open --basic-auth`, or `profile proxy set`. The secret is never passed on the command line or stored in the agent transcript, and is redacted to `<hidden>` in replies, snapshots, evals, and logs.
 - **Login detection & `ask` bar**: When a page requires login, MFA, or SSO, autoweb flags it in `### Page`. The agent runs `autoweb ask "Please sign in" --url /dashboard`, which reveals a non-activating inline Ask Bar with a native **1Password** button (`⌘\`) that fills credentials (including two-step forms and TOTP codes) via trusted CDP input—and resumes the agent automatically as soon as the condition is met or you click Done.
+- **Dock badge & notifications for `ask`**: The Dock icon shows how many workspaces are waiting on `ask`. When an agent asks while you are in another app, Autoweb posts a macOS notification with the workspace name and the question (secrets hidden). Click it to bring Autoweb forward on the waiting tab. The notification goes away when the ask ends. Autoweb never comes forward on its own.
 
 | Parallel workspaces in the sidebar | Inline `ask` handoff with 1Password (`⌘\`) |
 | --- | --- |

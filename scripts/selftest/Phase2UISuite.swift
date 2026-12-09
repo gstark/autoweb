@@ -110,8 +110,51 @@ func runPhase2UISuite(_ args: SuiteArgs) {
         return res.status != 0 && res.stderr.contains("not both") ? nil : "dashboard --hide -o: \(res.status) \(res.stdout) \(res.stderr)"
     }())
 
+    // `ask` from the background: the Dock badge counts the waiting workspace while the ask bar is up and clears when
+    // the ask ends. The frontmost and window samples show that Autoweb never came forward for it.
+    check("p2ui-ask-dock-badge", {
+        if let label = dockBadge(pid: pid) { return "Dock badge is \(label) before any ask" }
+        let failures = ResultBox()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            let res = cli(["-w", "p2-a", "ask", "Please check the page", "--timeout", "3"])
+            if res.status == 0 || !(res.stdout + res.stderr).contains("timed out") {
+                failures.append("ask: \(res.status) \(res.stdout) \(res.stderr)")
+            }
+            group.leave()
+        }
+        var during: String?
+        for _ in 0..<25 where during == nil {
+            usleep(100_000)
+            during = dockBadge(pid: pid)
+        }
+        ctx.sample("during-ask")
+        group.wait()
+        if let first = failures.values.first { return first }
+        guard during == "1" else { return "Dock badge during the ask was \(during ?? "none"), expected 1" }
+        var after = dockBadge(pid: pid)
+        for _ in 0..<20 where after != nil {
+            usleep(100_000)
+            after = dockBadge(pid: pid)
+        }
+        return after == nil ? nil : "Dock badge is still \(after!) after the ask ended"
+    }())
+    ctx.sample("after-ask")
+
     ctx.quitClean(cli: shell, prefix: "p2ui-")
     ctx.finish()
+}
+
+/// The app's Dock badge text, from LaunchServices; nil when it shows none. lsappinfo needs the ASN in its own case
+/// (runningASN lowercases it), and its `-only StatusLabel` prints nothing, so this reads the long form.
+private func dockBadge(pid: pid_t) -> String? {
+    let found = runProcess("/usr/bin/lsappinfo", ["find", "pid=\(pid)"]).stdout
+    guard let asnRange = found.range(of: #"ASN:0x[0-9a-fA-F]+-0x[0-9a-fA-F]+"#, options: .regularExpression) else { return nil }
+    let out = runProcess("/usr/bin/lsappinfo", ["info", "-long", String(found[asnRange])]).stdout
+    guard let range = out.range(of: #""label"="[^"]*""#, options: .regularExpression) else { return nil }
+    let label = out[range].dropFirst(#""label"=""#.count).dropLast()
+    return label.isEmpty ? nil : String(label)
 }
 
 /// Failure messages from concurrent workers.

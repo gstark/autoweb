@@ -74,6 +74,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     private var persistedTheme: SettingsTheme
     private var persistedChromeScale: Double
     private var sidebarItem: NSSplitViewItem?
+    /// The Dock badge and the notifications for workspaces waiting on `autoweb ask`.
+    private var askNotifications: AskNotifications?
 
     static let defaultSize = NSSize(width: 1280, height: 820)
 
@@ -168,6 +170,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
             return handled ? nil : event
         }
         trackUIState()
+        askNotifications = AskNotifications(model: model, window: self)
     }
 
     deinit {
