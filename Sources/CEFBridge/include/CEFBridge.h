@@ -12,8 +12,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Loads the CEF framework and initializes CEF. Returns NO if either step fails.
 // Pass remoteDebuggingPort 0 to keep raw CDP disabled.
+// unpackedExtensionPath: an unpacked extension directory that Chrome loads at startup, or nil. Test builds only.
 + (BOOL)startWithRootCachePath:(NSString *)path
-           remoteDebuggingPort:(int)port NS_SWIFT_NAME(start(rootCachePath:remoteDebuggingPort:));
+           remoteDebuggingPort:(int)port
+         unpackedExtensionPath:(nullable NSString *)extensionPath
+    NS_SWIFT_NAME(start(rootCachePath:remoteDebuggingPort:unpackedExtensionPath:));
 
 // Runs until the last browser closes.
 + (void)runMessageLoop;

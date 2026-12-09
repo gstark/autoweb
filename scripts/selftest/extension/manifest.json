@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Autoweb Selftest Extension",
+  "version": "1.0",
+  "description": "Checks that content scripts, a service worker and declarativeNetRequest run in Autoweb.",
+  "background": {
+    "service_worker": "autoweb-selftest-sw.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "autoweb_selftest_rules",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "permissions": ["declarativeNetRequest", "storage"],
+  "host_permissions": ["<all_urls>"]
+}

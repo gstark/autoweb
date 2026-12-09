@@ -5,7 +5,7 @@ import Network
 // A one-request-per-connection HTTP/1.1 server on 127.0.0.1. Every reply closes its connection, so stopping the
 // server leaves Chrome no kept-alive socket to reuse.
 final class TestHTTPServer: @unchecked Sendable {
-    typealias Reply = (status: String, body: String)
+    typealias Reply = (status: String, body: String, contentType: String)
 
     private let queue: DispatchQueue
     private let listener: NWListener
@@ -127,7 +127,7 @@ final class TestHTTPServer: @unchecked Sendable {
     private func reply(on connection: NWConnection, _ reply: Reply) {
         let body = Data(reply.body.utf8)
         let head = "HTTP/1.1 \(reply.status)\r\n"
-            + "Content-Type: text/html; charset=utf-8\r\n"
+            + "Content-Type: \(reply.contentType)\r\n"
             + "Content-Length: \(body.count)\r\n"
             + "Cache-Control: no-store\r\n"
             + "Connection: close\r\n\r\n"
@@ -154,14 +154,33 @@ func portAcceptsConnections(_ port: Int) -> Bool {
     return res == 0
 }
 
-// Serves the same small page for every GET. Cookie and storage checks run on this origin; Chrome sends loopback
-// requests direct even when a proxy is set, so it also works for the proxied profile.
+let htmlType = "text/html; charset=utf-8"
+
+// Serves a small page for every GET, plus the extension test page. Cookie and storage checks run on this origin;
+// Chrome sends loopback requests direct even when a proxy is set, so it also works for the proxied profile.
+//   /ext?b=<id>                  loads /autoweb-blocked.js?b=<id>, which the test extension's rule must block
+//   /autoweb-blocked.js?b=<id>   sets window.blockedScriptRan and is recorded as "blocked-js <id>"
 func makeOriginServer() throws -> TestHTTPServer {
-    let server = try TestHTTPServer(name: "origin") { _ in
-        ("200 OK", "<!doctype html><title>origin</title><p>origin</p>")
+    var server: TestHTTPServer?
+    server = try TestHTTPServer(name: "origin") { requestLine in
+        let parts = requestLine.split(separator: " ")
+        let target = parts.count == 3 ? URLComponents(string: String(parts[1])) : nil
+        let id = target?.queryItems?.first(where: { $0.name == "b" })?.value ?? ""
+        switch target?.path {
+        case "/ext":
+            return ("200 OK", """
+                <!doctype html><title>ext</title><p>ext</p>
+                <script src="/autoweb-blocked.js?b=\(id)"></script>
+                """, htmlType)
+        case "/autoweb-blocked.js":
+            server?.record("blocked-js \(id)")
+            return ("200 OK", "window.blockedScriptRan = true;", "text/javascript; charset=utf-8")
+        default:
+            return ("200 OK", "<!doctype html><title>origin</title><p>origin</p>", htmlType)
+        }
     }
-    try server.start()
-    return server
+    try server!.start()
+    return server!
 }
 
 // A fake HTTP proxy. It answers every absolute-URI request itself with a via-proxy page and records it, so a page
@@ -171,16 +190,16 @@ func makeProxyServer() throws -> TestHTTPServer {
     server = try TestHTTPServer(name: "proxy") { requestLine in
         let parts = requestLine.split(separator: " ")
         guard parts.count == 3 else {
-            return ("400 Bad Request", "bad request")
+            return ("400 Bad Request", "bad request", htmlType)
         }
         server?.record("proxy \(parts[0]) \(parts[1])")
         if parts[0] == "CONNECT" {
-            return ("502 Bad Gateway", "")
+            return ("502 Bad Gateway", "", htmlType)
         }
         if parts[1].hasPrefix("http://") {
-            return ("200 OK", "<!doctype html><title>via-proxy</title><p>via-proxy</p>")
+            return ("200 OK", "<!doctype html><title>via-proxy</title><p>via-proxy</p>", htmlType)
         }
-        return ("400 Bad Request", "not a proxy request")
+        return ("400 Bad Request", "not a proxy request", htmlType)
     }
     try server!.start()
     return server!

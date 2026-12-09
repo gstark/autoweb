@@ -42,7 +42,13 @@ let resolvedRoot = realpath(root.path, nil).map { pointer in
     return URL(filePath: String(cString: pointer))
 } ?? root
 let cefRoot = resolvedRoot.appending(path: "cef")
-guard AWCEFRuntime.start(rootCachePath: cefRoot.path, remoteDebuggingPort: cdpPort) else {
+// Test-only for now: the product's ext load command will decide how extensions are installed per profile. Until then
+// the selftest needs a way to load its own extension at startup.
+let testExtensionPath: String? = isTestBundle
+    ? ProcessInfo.processInfo.environment["AUTOWEB_TEST_LOAD_EXTENSION"].flatMap { $0.isEmpty ? nil : $0 }
+    : nil
+guard AWCEFRuntime.start(
+    rootCachePath: cefRoot.path, remoteDebuggingPort: cdpPort, unpackedExtensionPath: testExtensionPath) else {
     FileHandle.standardError.write(Data("autoweb: CEF failed to start\n".utf8))
     exit(1)
 }

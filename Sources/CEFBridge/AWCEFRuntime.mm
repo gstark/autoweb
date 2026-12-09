@@ -14,6 +14,8 @@ namespace {
 
 class AWApp : public CefApp {
  public:
+  explicit AWApp(std::string extension_path) : extension_path_(std::move(extension_path)) {}
+
   void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
     // Chrome style reads "Chromium Safe Storage" from the login keychain to encrypt cookies. That item belongs to
     // other Chromium apps, so macOS shows a SecurityAgent access dialog and the first load waits on it. The mock
@@ -21,6 +23,9 @@ class AWApp : public CefApp {
     if (process_type.empty()) {
       command_line->AppendSwitch("use-mock-keychain");
       DisableFeature(command_line, "HttpsFirstBalancedModeAutoEnable");
+      if (!extension_path_.empty()) {
+        command_line->AppendSwitchWithValue("load-extension", extension_path_);
+      }
     }
   }
 
@@ -35,6 +40,8 @@ class AWApp : public CefApp {
     command_line->AppendSwitchWithValue("disable-features", features.empty() ? feature : features + "," + feature);
   }
 
+  const std::string extension_path_;
+
   IMPLEMENT_REFCOUNTING(AWApp);
 };
 
@@ -42,7 +49,9 @@ class AWApp : public CefApp {
 
 @implementation AWCEFRuntime
 
-+ (BOOL)startWithRootCachePath:(NSString *)path remoteDebuggingPort:(int)port {
++ (BOOL)startWithRootCachePath:(NSString *)path
+           remoteDebuggingPort:(int)port
+         unpackedExtensionPath:(NSString *)extensionPath {
   libraryLoader = new CefScopedLibraryLoader();
   if (!libraryLoader->LoadInMain()) {
     return NO;
@@ -59,7 +68,7 @@ class AWApp : public CefApp {
   if (port > 0) {
     settings.remote_debugging_port = port;
   }
-  CefRefPtr<CefApp> app = new AWApp();
+  CefRefPtr<CefApp> app = new AWApp(extensionPath ? std::string(extensionPath.UTF8String) : std::string());
   return CefInitialize(mainArgs, settings, app, nullptr) ? YES : NO;
 }
 

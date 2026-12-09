@@ -1,17 +1,18 @@
 import CoreGraphics
 import Foundation
 
-guard CommandLine.arguments.count == 3 else {
-    fputs("usage: selftest <app path> <test page path>  (SUITE=focus|profiles runs one suite)\n", stderr)
+guard CommandLine.arguments.count == 4 else {
+    fputs("usage: selftest <app path> <test page path> <extension dir>  (SUITE=focus|profiles|extensions runs one suite)\n", stderr)
     exit(2)
 }
 
 let appPath = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL.path
 let testPagePath = URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFileURL.path
+let extensionPath = URL(fileURLWithPath: CommandLine.arguments[3]).standardizedFileURL.path
 let appID = appBundleID(appPath: appPath)
 let suite = ProcessInfo.processInfo.environment["SUITE"] ?? ""
-guard ["", "focus", "profiles"].contains(suite) else {
-    fputs("selftest: SUITE must be focus or profiles, not '\(suite)'\n", stderr)
+guard ["", "focus", "profiles", "extensions"].contains(suite) else {
+    fputs("selftest: SUITE must be focus, profiles or extensions, not '\(suite)'\n", stderr)
     exit(2)
 }
 
@@ -25,11 +26,14 @@ if (session["CGSSessionScreenIsLocked"] as? Bool) == true {
 }
 
 // The suites run one after another: each launches its own app instance with its own AUTOWEB_ROOT.
-if suite != "profiles" {
+if suite == "" || suite == "focus" {
     runFocusSuite(appPath: appPath, appID: appID, testPagePath: testPagePath)
 }
-if suite != "focus" {
+if suite == "" || suite == "profiles" {
     runProfileSuite(appPath: appPath, appID: appID)
+}
+if suite == "" || suite == "extensions" {
+    runExtensionSuite(appPath: appPath, appID: appID, extensionPath: extensionPath)
 }
 
 print("SUMMARY: \(passedCount) passed, \(failedCount) failed")

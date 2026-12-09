@@ -107,18 +107,10 @@ func normalizedASN(_ text: String) -> String? {
     return String(text[range]).lowercased()
 }
 
-func runningASN(bundleID: String) -> String? {
-    normalizedASN(runProcess("/usr/bin/lsappinfo", ["find", "bundleid=\(bundleID)"]).stdout)
-}
-
-func bundleID(forASN asn: String) -> String? {
-    let out = runProcess("/usr/bin/lsappinfo", ["info", "-only", "bundleid", asn]).stdout
-    guard let regex = try? NSRegularExpression(pattern: #"bundleID="([^"]*)""#, options: [.caseInsensitive]),
-          let match = regex.firstMatch(in: out, range: NSRange(out.startIndex..., in: out)),
-          let range = Range(match.range(at: 1), in: out) else {
-        return nil
-    }
-    return String(out[range])
+// By PID, because another copy of the test app (a demo run) can share the bundle ID, and lsappinfo find bundleid=
+// then lists both.
+func runningASN(pid: pid_t) -> String? {
+    normalizedASN(runProcess("/usr/bin/lsappinfo", ["find", "pid=\(pid)"]).stdout)
 }
 
 func matchingPIDs(pattern: String) -> [pid_t] {
@@ -498,6 +490,11 @@ extension CDPClient {
 
 // Several browsers share one CDP port, so targets are picked by URL: each test browser opens a distinct one.
 func pageTargets(port: Int) -> [[String: Any]] {
+    cdpTargets(port: port).filter { ($0["type"] as? String) == "page" }
+}
+
+// Every target in /json/list: pages, service workers, background pages and others.
+func cdpTargets(port: Int) -> [[String: Any]] {
     let config = URLSessionConfiguration.ephemeral
     config.timeoutIntervalForRequest = 1.0
     let session = URLSession(configuration: config)
@@ -514,7 +511,7 @@ func pageTargets(port: Int) -> [[String: Any]] {
     guard let data = fetched, let targets = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
         return []
     }
-    return targets.filter { ($0["type"] as? String) == "page" }
+    return targets
 }
 
 func waitForPageWebSocket(port: Int, timeout: TimeInterval, matching: (String) -> Bool) -> URL? {
@@ -540,29 +537,31 @@ final class AppInstance {
     let root: String
     let stderrPath: String
     let cdpPort: Int
+    let extraEnv: [String: String]
     private(set) var mainPID: pid_t?
     private(set) var asn: String?
 
     var exePattern: String { "\(appPath)/Contents/MacOS/Autoweb" }
 
-    init(appPath: String, bundleID: String, root: String, logName: String = "stderr.log") {
+    // extraEnv reaches the app through open --env: open -n does not pass the selftest's environment on.
+    init(appPath: String, bundleID: String, root: String, logName: String = "stderr.log",
+         extraEnv: [String: String] = [:]) {
         self.appPath = appPath
         self.bundleID = bundleID
         self.root = root
         self.stderrPath = "\(root)/\(logName)"
         self.cdpPort = pickFreePort()
+        self.extraEnv = extraEnv
     }
 
     // Returns an error message, or nil once the app runs and its ASN is known.
     func launch() -> String? {
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
-        let res = runProcess("/usr/bin/open", [
-            "-g", "-n",
-            "--env", "AUTOWEB_ROOT=\(root)",
-            "--env", "AUTOWEB_TEST_CDP_PORT=\(cdpPort)",
-            "--stderr", stderrPath,
-            appPath
-        ])
+        var args = ["-g", "-n", "--env", "AUTOWEB_ROOT=\(root)", "--env", "AUTOWEB_TEST_CDP_PORT=\(cdpPort)"]
+        for (key, value) in extraEnv.sorted(by: { $0.key < $1.key }) {
+            args += ["--env", "\(key)=\(value)"]
+        }
+        let res = runProcess("/usr/bin/open", args + ["--stderr", stderrPath, appPath])
         if res.status != 0 {
             return "open exited \(res.status): \(res.stderr)"
         }
@@ -574,8 +573,8 @@ final class AppInstance {
         // LaunchServices forgets an app's ASN once it exits, so the ASN must be learned while the app runs;
         // resolving the sampled ASNs only at the end would never match Autoweb.
         let asnDeadline = Date().addingTimeInterval(5.0)
-        while asn == nil, Date() < asnDeadline {
-            asn = runningASN(bundleID: bundleID)
+        while let pid = mainPID, asn == nil, Date() < asnDeadline {
+            asn = runningASN(pid: pid)
             if asn == nil { usleep(50_000) }
         }
         return mainPID == nil ? "the Autoweb process did not appear" : nil
@@ -691,9 +690,8 @@ func reportWindowNeverRaised(_ tracker: WindowTracker) {
 func reportNeverFrontmost(sampler: FrontmostSampler, appID: String, asns: [String?]) {
     let recorded = sampler.stop()
     let known = Set(asns.compactMap { $0 })
-    let becameFront = recorded.contains { asn in
-        normalizedASN(asn).map(known.contains) == true || bundleID(forASN: asn) == appID
-    }
+    // Only our own instances' ASNs count: a demo copy of the test app has the same bundle ID.
+    let becameFront = recorded.contains { asn in normalizedASN(asn).map(known.contains) == true }
     if recorded.isEmpty {
         fail("never-frontmost", "lsappinfo front sampler collected no ASNs")
     } else if known.isEmpty || asns.contains(where: { $0 == nil }) {
