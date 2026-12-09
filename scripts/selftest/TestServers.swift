@@ -158,12 +158,17 @@ final class TestHTTPServer: @unchecked Sendable {
 
     private func reply(on connection: NWConnection, _ reply: Reply, extra: [String]) {
         let body = Data(reply.body.utf8)
-        let head = "HTTP/1.1 \(reply.status)\r\n"
-            + extra.map { $0 + "\r\n" }.joined()
-            + "Content-Type: \(reply.contentType)\r\n"
-            + "Content-Length: \(body.count)\r\n"
-            + "Cache-Control: no-store\r\n"
-            + "Connection: close\r\n\r\n"
+        var lines = ["HTTP/1.1 \(reply.status)"]
+        lines.append(contentsOf: extra)
+        lines.append(contentsOf: [
+            "Content-Type: \(reply.contentType)",
+            "Content-Length: \(body.count)",
+            "Cache-Control: no-store",
+            "Connection: close",
+            "",
+            "",
+        ])
+        let head = lines.joined(separator: "\r\n")
         connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in
             connection.cancel()
         })
