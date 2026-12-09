@@ -165,7 +165,7 @@ public enum SkillContent {
     public static let markdown = """
     ---
     name: autoweb
-    description: "Drive a real, visible Chromium browser on macOS from the shell with the autoweb CLI (never steals focus; agents work in parallel, one workspace each). Use for any browser task: opening sites, logging in with a saved profile or a password from pass, 1Password or Bitwarden kept out of the transcript, passkeys, clicking, filling forms, reading page text or tables, screenshots, PDFs, waiting for SPAs, network calls and console errors, mocking APIs, a fake camera, microphone or location, cookies, uploads, downloads, demo videos, Chrome DevTools Protocol (Playwright connectOverCDP), and MV3 Chrome extensions."
+    description: "Drive a real, visible Chromium browser on macOS (or remotely from Linux VMs over Tailscale via svc:autoweb) from the shell with the autoweb CLI (never steals focus; agents work in parallel, one workspace each). Use for any browser task: opening sites, logging in with a saved profile or a password from pass, 1Password or Bitwarden kept out of the transcript, passkeys, clicking, filling forms, reading page text or tables, screenshots, PDFs, waiting for SPAs, network calls and console errors, mocking APIs, a fake camera, microphone or location, cookies, uploads, downloads, demo videos, Chrome DevTools Protocol (Playwright connectOverCDP), and MV3 Chrome extensions."
     ---
 
     # autoweb
@@ -305,6 +305,40 @@ public enum SkillContent {
     autoweb dashboard -o grid.png                                       # thumbnail grid of all workspaces; dashboard --hide
     autoweb -w t show                                                   # reveal tab behind other windows without taking focus
     ```
+
+    ## Remote Linux VMs (via Tailscale)
+
+    If you are not on macOS (e.g. a Linux VM on Tailscale) and `autoweb` is not installed yet, auto-discover the Mac host over Tailscale (checks `svc:autoweb` first, then online macOS peers on port 19415) and install the remote CLI (Python 3 stdlib, works on x86_64 and arm64):
+
+    ```sh
+    if ! command -v autoweb >/dev/null 2>&1 && command -v tailscale >/dev/null 2>&1; then
+      BASE=$(tailscale status --json | python3 -c '
+    import json, sys, urllib.request
+    st = json.load(sys.stdin)
+    cands = []
+    suf = (st.get("MagicDNSSuffix") or "").strip(".")
+    if suf: cands.append(f"https://autoweb.{suf}")
+    for p in sorted((st.get("Peer") or {}).values(), key=lambda x: (x.get("OS") or "").lower() != "macos"):
+        dns = (p.get("DNSName") or "").rstrip(".")
+        if p.get("Online") and dns: cands.append(f"https://{dns}:19415")
+    for u in cands:
+        try:
+            with urllib.request.urlopen(f"{u}/v1/health", timeout=2) as r:
+                if json.loads(r.read()).get("service") == "autoweb": print(u); break
+        except Exception: pass
+    ')
+      mkdir -p "$HOME/.local/bin"
+      curl -fsSL "${BASE}/v1/cli" -o "$HOME/.local/bin/autoweb" && chmod +x "$HOME/.local/bin/autoweb"
+      export PATH="$HOME/.local/bin:$PATH"
+    fi
+    autoweb remote status
+    ```
+
+    - Once installed, run `autoweb` identically to macOS (`open`, `goto`, `snapshot`, `markdown`, `click`, `fill`, `screenshot -o`, `pdf`, `download`, `upload`, `ask`, etc.).
+    - Auto-discovery checks `AUTOWEB_URL`, then caches the discovered endpoint from `https://autoweb.<MagicDNSSuffix>` (`svc:autoweb`) or online Tailscale peers on port 19415 (`~/.cache/autoweb/remote-url`, re-discovered automatically if the host changes).
+    - Default workspace is the VM's hostname (or `AUTOWEB_WORKSPACE`), isolating each VM's tabs automatically; still pass `-w <task>` for parallel tasks.
+    - Files (`-o`, `screenshot`, `pdf`, `download`, `upload`, `state save/load`, `media set`) are transferred over HTTPS to/from the VM—paths are always local to the VM.
+    - Update the remote CLI anytime with `autoweb remote update`. On the Mac host, enable remote access with `autoweb serve install` (and check with `autoweb serve status`).
 
     ## Troubleshooting
 

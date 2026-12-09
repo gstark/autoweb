@@ -45,6 +45,18 @@ install config="release":
 install-skill agent="all":
     /Applications/Autoweb.app/Contents/Helpers/autoweb install skill {{agent}}
 
+# Installs the LaunchAgent bridge and exposes Autoweb on Tailscale as svc:autoweb.
+install-serve *args:
+    /Applications/Autoweb.app/Contents/Helpers/autoweb serve install {{args}}
+
+# Removes the LaunchAgent bridge and clears svc:autoweb from Tailscale Serve.
+uninstall-serve *args:
+    /Applications/Autoweb.app/Contents/Helpers/autoweb serve uninstall {{args}}
+
+# Runs the loopback HTTP bridge in the foreground (for debugging).
+serve *args:
+    /Applications/Autoweb.app/Contents/Helpers/autoweb serve start {{args}}
+
 # Builds the signed release DMG. Arguments go to scripts/release.sh, e.g. `just dmg --dry-run`.
 dmg *args:
     scripts/release.sh {{args}}

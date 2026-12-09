@@ -344,7 +344,8 @@ final class Browser {
             return try await video(request)
         case "passkey list", "passkey delete":
             return try await passkey(request)
-        case "install cli", "install skill", "update check", "update install":
+        case "install cli", "install skill", "update check", "update install",
+             "serve start", "serve install", "serve uninstall", "serve status":
             return .failure("the autoweb CLI runs \(request.command) itself; update the CLI if this app received it")
         case "quit":
             for name in waiting.keys {

@@ -113,6 +113,251 @@ if Autoweb.isDefaultRoot, let app = appBundle(), let id = appBundleIdentifier(ap
 }
 if let problem = Autoweb.validateRoot(Autoweb.root, isDefault: Autoweb.isDefaultRoot) { fail(problem) }
 
+func waitForSocket(seconds: Double) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !SocketClient.isServing(socket) {
+        if Date() > deadline { return false }
+        usleep(100_000)
+    }
+    return true
+}
+
+func ensureAppRunning() -> String? {
+    if SocketClient.isServing(socket) { return nil }
+    // A held lock means an instance is starting up on this socket; a free one means nobody is.
+    if let fd = Autoweb.lockOwnership(of: socket) {
+        close(fd)
+        guard let app = appBundle() else { return "Autoweb is not running and Autoweb.app was not found; set AUTOWEB_APP" }
+        // -g: LaunchServices must not activate the app, or the launch itself steals focus.
+        // -n with the root in its environment: an instance for exactly this root, whatever else runs.
+        let launch = Process()
+        launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        launch.arguments = ["-g", "-n", "--env", "\(Autoweb.rootEnvironmentVariable)=\(Autoweb.root.path)", "-a", app]
+        do { try launch.run() } catch { return "cannot launch \(app): \(error.localizedDescription)" }
+        launch.waitUntilExit()
+        guard launch.terminationStatus == 0 else { return "cannot launch \(app)" }
+    }
+    return waitForSocket(seconds: 15) ? nil : "Autoweb did not start listening on \(socket)"
+}
+
+// `serve` exposes the local Unix socket to remote Tailscale nodes through a loopback HTTP bridge + `tailscale serve`.
+if invocation.command.hasPrefix("serve ") {
+    func parsePort(_ raw: String?) -> UInt16 {
+        guard let raw else { return RemoteBridge.defaultPort }
+        guard let p = UInt16(raw), p > 0 else { fail("invalid --port '\(raw)'; expected 1..65535") }
+        return p
+    }
+    func normalizeService(_ raw: String?) -> String {
+        let name = (raw?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? RemoteBridge.defaultService
+        return name.hasPrefix("svc:") ? name : "svc:\(name)"
+    }
+    func findTailscale() -> String? {
+        ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+    func runProcess(_ exe: String, _ args: [String]) -> (status: Int32, out: String, err: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: exe)
+        proc.arguments = args
+        let outPipe = Pipe(), errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do { try proc.run() } catch { return (-1, "", error.localizedDescription) }
+        proc.waitUntilExit()
+        let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return (proc.terminationStatus, out, err)
+    }
+    func tailscaleInfo(_ ts: String) -> (suffix: String?, selfDNS: String?) {
+        let res = runProcess(ts, ["status", "--json"])
+        guard res.status == 0,
+              let obj = try? JSONSerialization.jsonObject(with: Data(res.out.utf8)) as? [String: Any] else { return (nil, nil) }
+        let suffix = (obj["MagicDNSSuffix"] as? String).flatMap { $0.isEmpty ? nil : $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+        let selfDNS = ((obj["Self"] as? [String: Any])?["DNSName"] as? String).flatMap { $0.isEmpty ? nil : $0.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+        return (suffix, selfDNS)
+    }
+    func probeHealth(port: UInt16) -> RemoteHealth? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/health") else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 2)
+        req.httpMethod = "GET"
+        let sem = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var found: RemoteHealth?
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        URLSession(configuration: cfg).dataTask(with: req) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200, let data {
+                found = try? JSONDecoder().decode(RemoteHealth.self, from: data)
+            }
+            sem.signal()
+        }.resume()
+        sem.wait()
+        return found
+    }
+
+    let port = parsePort(invocation.options["port"])
+    let service = normalizeService(invocation.options["service"])
+    let shortService = service.hasPrefix("svc:") ? String(service.dropFirst(4)) : service
+    let launchAgentURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/LaunchAgents/\(RemoteBridge.launchAgentLabel).plist")
+
+    switch invocation.command {
+    case "serve start":
+        let token = invocation.options["token"] ?? env["AUTOWEB_BRIDGE_TOKEN"]
+        let allowed = Set((invocation.options["allow-user"] ?? env["AUTOWEB_ALLOW_USER"] ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty })
+        let config = RemoteBridgeServer.Config(
+            port: port,
+            token: token,
+            allowedUsers: allowed,
+            downloadsRoot: paths.root.appendingPathComponent("downloads"),
+            isRunning: { SocketClient.isServing(socket) },
+            backend: { request, timeout in
+                if let err = ensureAppRunning() {
+                    return .failure(err)
+                }
+                return SocketClient.send(request, path: socket, timeout: timeout)
+            }
+        )
+        do {
+            let server = try RemoteBridgeServer(config: config)
+            server.start()
+            FileHandle.standardError.write(Data("autoweb: listening on http://127.0.0.1:\(server.port) (tailscale serve target)\n".utf8))
+            dispatchMain()
+        } catch {
+            fail("\(error)")
+        }
+
+    case "serve install":
+        let helper = appBundle().map(LinkInstall.helper(inBundle:)).flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
+            ?? Bundle.main.executableURL?.resolvingSymlinksInPath().path
+        guard let helper else { fail("cannot find the autoweb CLI binary for the LaunchAgent") }
+        do {
+            try PrivateFile.createDirectory(paths.logsFolder)
+            try FileManager.default.createDirectory(at: launchAgentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var programArgs = [helper, "serve", "start", "--port", "\(port)"]
+            if let allow = invocation.options["allow-user"], !allow.isEmpty {
+                programArgs.append(contentsOf: ["--allow-user", allow])
+            }
+            var envVars: [String: String] = ["PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"]
+            if !Autoweb.isDefaultRoot { envVars[Autoweb.rootEnvironmentVariable] = Autoweb.root.path }
+            if let token = invocation.options["token"] ?? env["AUTOWEB_BRIDGE_TOKEN"], !token.isEmpty {
+                envVars["AUTOWEB_BRIDGE_TOKEN"] = token
+            }
+            let logPath = paths.logsFolder.appendingPathComponent("serve.log").path
+            let plist: [String: Any] = [
+                "Label": RemoteBridge.launchAgentLabel,
+                "ProgramArguments": programArgs,
+                "EnvironmentVariables": envVars,
+                "RunAtLoad": true,
+                "KeepAlive": true,
+                "StandardOutPath": logPath,
+                "StandardErrorPath": logPath,
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try PrivateFile.write(data, toPath: launchAgentURL.path)
+        } catch {
+            fail("could not write LaunchAgent: \(error)")
+        }
+
+        let uid = getuid()
+        _ = runProcess("/bin/launchctl", ["bootout", "gui/\(uid)", launchAgentURL.path])
+        let boot = runProcess("/bin/launchctl", ["bootstrap", "gui/\(uid)", launchAgentURL.path])
+        if boot.status != 0 {
+            fail("launchctl bootstrap failed: \(boot.err.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+
+        var healthy = false
+        for _ in 0..<25 {
+            if probeHealth(port: port) != nil { healthy = true; break }
+            usleep(200_000)
+        }
+        guard healthy else { fail("bridge LaunchAgent started but http://127.0.0.1:\(port)/v1/health did not respond") }
+
+        var fields = [
+            "- Bridge: http://127.0.0.1:\(port) (running)",
+            "- LaunchAgent: \(launchAgentURL.path)",
+        ]
+        if let ts = findTailscale() {
+            let info = tailscaleInfo(ts)
+            let serve = runProcess(ts, ["serve", "--bg", "--service=\(service)", "--https=443", "http://127.0.0.1:\(port)"])
+            let combined = [serve.out, serve.err].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
+            if serve.status == 0 {
+                fields.append("- Tailscale mode: service (\(service) -> http://127.0.0.1:\(port))")
+                if !combined.isEmpty { fields.append("- Tailscale output: \(combined.replacingOccurrences(of: "\n", with: " | "))") }
+                if let suffix = info.suffix {
+                    let url = "https://\(shortService).\(suffix)"
+                    fields.append("- Endpoint: \(url)")
+                    fields.append("- Linux VM install: curl -fsSL \(url)/v1/cli -o ~/.local/bin/autoweb && chmod +x ~/.local/bin/autoweb")
+                }
+            } else {
+                // Untagged personal Macs cannot advertise Tailscale Services; fall back to node-scoped HTTPS on <port>,
+                // which the remote CLI auto-discovers via `tailscale status --json`.
+                let nodeServe = runProcess(ts, ["serve", "--bg", "--https=\(port)", "http://127.0.0.1:\(port)"])
+                let nodeOut = [nodeServe.out, nodeServe.err].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
+                if nodeServe.status == 0 {
+                    fields.append("- Tailscale mode: node HTTPS (fell back from \(service): \(combined.replacingOccurrences(of: "\n", with: " | ")))")
+                    if let dns = info.selfDNS {
+                        let url = "https://\(dns):\(port)"
+                        fields.append("- Endpoint: \(url)")
+                        fields.append("- Linux VM install: curl -fsSL \(url)/v1/cli -o ~/.local/bin/autoweb && chmod +x ~/.local/bin/autoweb")
+                    }
+                } else {
+                    fields.append("- Tailscale warning: \(nodeOut.isEmpty ? combined : nodeOut)")
+                }
+            }
+        } else {
+            fields.append("- Tailscale: CLI not found; run `tailscale serve --bg --https=\(port) http://127.0.0.1:\(port)`")
+        }
+        finish([.result("installed autoweb remote bridge on 127.0.0.1:\(port)"), Section("Serve", fields.joined(separator: "\n"), format: .fields, context: true)])
+
+    case "serve uninstall":
+        let uid = getuid()
+        _ = runProcess("/bin/launchctl", ["bootout", "gui/\(uid)", launchAgentURL.path])
+        try? FileManager.default.removeItem(at: launchAgentURL)
+        var fields = ["- LaunchAgent: removed \(launchAgentURL.path)"]
+        if let ts = findTailscale() {
+            let cleared = runProcess(ts, ["serve", "clear", service])
+            let nodeOff = runProcess(ts, ["serve", "--https=\(port)", "off"])
+            if cleared.status == 0 || nodeOff.status == 0 {
+                fields.append("- Tailscale serve: cleared \(service) / port \(port)")
+            } else {
+                fields.append("- Tailscale serve: nothing to clear")
+            }
+        }
+        finish([.result("uninstalled autoweb remote bridge"), Section("Serve", fields.joined(separator: "\n"), format: .fields, context: true)])
+
+    case "serve status":
+        var fields: [String] = []
+        if let h = probeHealth(port: port) {
+            fields.append("- Bridge: running on http://127.0.0.1:\(port) (v\(h.version), host \(h.host))")
+        } else {
+            fields.append("- Bridge: not listening on 127.0.0.1:\(port)")
+        }
+        fields.append("- LaunchAgent: \(FileManager.default.fileExists(atPath: launchAgentURL.path) ? launchAgentURL.path : "not installed")")
+        if let ts = findTailscale() {
+            let info = tailscaleInfo(ts)
+            let st = runProcess(ts, ["serve", "status"])
+            let hasService = st.out.contains(service)
+            let hasNodePort = st.out.contains(":\(port)") && st.out.contains("127.0.0.1:\(port)")
+            if hasService, let suffix = info.suffix {
+                fields.append("- Endpoint: https://\(shortService).\(suffix) (Tailscale service)")
+            } else if hasNodePort, let dns = info.selfDNS {
+                fields.append("- Endpoint: https://\(dns):\(port) (Tailscale node HTTPS)")
+            } else {
+                fields.append("- Tailscale serve: not configured for \(service) or port \(port)")
+            }
+        } else {
+            fields.append("- Tailscale: CLI not found")
+        }
+        finish([Section("Serve", fields.joined(separator: "\n"), format: .fields)])
+
+    default:
+        fail("unknown serve command: \(invocation.command)")
+    }
+}
+
 // `update` asks GitHub directly; it never launches or talks to the app.
 if invocation.command == "update check" || invocation.command == "update install" {
     func fetch(_ url: URL, timeout: TimeInterval) throws -> Data {
@@ -257,33 +502,11 @@ default:
     break
 }
 
-func waitForSocket(seconds: Double) -> Bool {
-    let deadline = Date().addingTimeInterval(seconds)
-    while !SocketClient.isServing(socket) {
-        if Date() > deadline { return false }
-        usleep(100_000)
-    }
-    return true
-}
-
 if !SocketClient.isServing(socket) {
     if ["quit", "close", "ws close", "ws close-all", "ws list"].contains(invocation.command) {
         finish([.bare("autoweb is not running")])
     }
-    // A held lock means an instance is starting up on this socket; a free one means nobody is.
-    if let fd = Autoweb.lockOwnership(of: socket) {
-        close(fd)
-        guard let app = appBundle() else { fail("Autoweb is not running and Autoweb.app was not found; set AUTOWEB_APP") }
-        // -g: LaunchServices must not activate the app, or the launch itself steals focus.
-        // -n with the root in its environment: an instance for exactly this root, whatever else runs.
-        let launch = Process()
-        launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        launch.arguments = ["-g", "-n", "--env", "\(Autoweb.rootEnvironmentVariable)=\(Autoweb.root.path)", "-a", app]
-        do { try launch.run() } catch { fail("cannot launch \(app): \(error.localizedDescription)") }
-        launch.waitUntilExit()
-        guard launch.terminationStatus == 0 else { fail("cannot launch \(app)") }
-    }
-    if !waitForSocket(seconds: 15) { fail("Autoweb did not start listening on \(socket)") }
+    if let err = ensureAppRunning() { fail(err) }
 }
 
 // The app times out its own work; this only catches a wedged app. `ask` waits on a person.

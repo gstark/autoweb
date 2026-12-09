@@ -535,10 +535,23 @@ private func error(_ argv: String...) -> String? {
 @Test func phase3GroupsAreInHelp() throws {
     let overview = CommandRegistry.overview()
     for group in ["adblock status|update", "geo set|clear|get", "media set|clear|get", "video start|stop|status",
-                  "passkey list|delete", "install cli|skill", "update check|install"] {
+                  "passkey list|delete", "install cli|skill", "update check|install", "serve start|install|uninstall|status"] {
         #expect(overview.contains("  \(group)"), "missing \(group)")
     }
     #expect(try CommandRegistry.help(["geo", "set"]).contains("--accuracy <meters>"))
     #expect(try CommandRegistry.help(["install", "skill"]).contains("--dest <path>"))
     #expect(try CommandRegistry.help(["passkey", "list"]).contains("--rp <rp-id>"))
+    #expect(try CommandRegistry.help(["serve", "install"]).contains("--service <name>"))
+}
+
+@Test func serveCommandsParse() throws {
+    let start = try run("serve", "start", "--port", "19415", "--token", "abc", "--allow-user", "gavin@example.com")
+    #expect(start.command == "serve start")
+    #expect(start.options == ["port": "19415", "token": "abc", "allow-user": "gavin@example.com"])
+    let install = try run("serve", "install", "--service", "svc:autoweb", "--port", "19415")
+    #expect(install.command == "serve install")
+    #expect(install.options == ["service": "svc:autoweb", "port": "19415"])
+    #expect(try run("serve", "uninstall").command == "serve uninstall")
+    #expect(try run("serve", "status").command == "serve status")
+    #expect(error("serve") == "serve needs a command: start, install, uninstall, status; run autoweb help serve")
 }

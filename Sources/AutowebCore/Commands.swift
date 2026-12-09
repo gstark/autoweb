@@ -111,6 +111,10 @@ public enum CommandRegistry {
         OptionSpec("kind", value: "kind", "which fake tracks to give: pattern, video, audio or both"),
         OptionSpec("rp", value: "rp-id", "only passkeys for this site, such as example.com"),
         OptionSpec("dest", value: "path", "install to this path instead of the usual place"),
+        OptionSpec("port", value: "port", "loopback TCP port for the remote bridge (default \(RemoteBridge.defaultPort))"),
+        OptionSpec("service", value: "name", "Tailscale service name to advertise (default \(RemoteBridge.defaultService))"),
+        OptionSpec("token", value: "token", "optional bearer token required for remote execution"),
+        OptionSpec("allow-user", value: "logins", "comma-separated Tailscale-User-Login values allowed to execute commands"),
     ]
 
     static let secretOptions = ["secret-cmd", "secret-file"]
@@ -242,6 +246,10 @@ public enum CommandRegistry {
                     options: ["force", "dest"]),
         CommandSpec("update check", "ask GitHub whether a newer release exists"),
         CommandSpec("update install", "download the newer release's disk image and check its SHA-256"),
+        CommandSpec("serve start", "run the loopback HTTP bridge for remote VMs over Tailscale", options: ["port", "token", "allow-user"]),
+        CommandSpec("serve install", "install the LaunchAgent and expose the bridge via Tailscale Serve (svc:autoweb)", options: ["port", "service", "token", "allow-user"]),
+        CommandSpec("serve uninstall", "unload the LaunchAgent and clear the Tailscale Serve service", options: ["port", "service"]),
+        CommandSpec("serve status", "check the local bridge and Tailscale Serve service status", options: ["port", "service"]),
     ]
 
     static let aliases = ["js": "eval"]
@@ -269,6 +277,7 @@ public enum CommandRegistry {
         "passkey": "passkeys of named profiles",
         "install": "the CLI on PATH and the agent skill files",
         "update": "new releases from GitHub",
+        "serve": "expose Autoweb to remote VMs over Tailscale",
     ]
 
     static let byName = Dictionary(uniqueKeysWithValues: commands.map { ($0.name, $0) })
