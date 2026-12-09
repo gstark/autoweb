@@ -263,6 +263,14 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   // window resizes.
   NSView* view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
   view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  if (view.wantsLayer) {
+    view.layer.backgroundColor = [[NSColor windowBackgroundColor] CGColor];
+  }
+  NSView* wc = view.subviews.firstObject;
+  NSView* rwh = wc.subviews.firstObject;
+  if (rwh.wantsLayer) {
+    rwh.layer.backgroundColor = [[NSColor windowBackgroundColor] CGColor];
+  }
   self.hidden = !_active;
   if (_closeOnAttach) {
     browser->GetHost()->CloseBrowser(true);
