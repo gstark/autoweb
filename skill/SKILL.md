@@ -145,6 +145,21 @@ autoweb dashboard -o grid.png                                       # thumbnail 
 autoweb -w t show                                                   # reveal tab behind other windows without taking focus
 ```
 
+### Native MCP server (stdio)
+
+For agent harnesses that connect over Model Context Protocol instead of shelling out, run `autoweb mcp` (optionally with `-w <workspace>`, `-p <profile>`, or `--instant` to set defaults):
+
+```json
+{
+  "mcpServers": {
+    "autoweb": { "command": "autoweb", "args": ["mcp"] }
+  }
+}
+```
+
+- Exposes Autoweb's browser commands as `autoweb_<command>` tools (`autoweb_open`, `autoweb_snapshot`, `autoweb_click`, `autoweb_screenshot`, `autoweb_net_list`, etc.) while excluding destructive and CLI-meta commands (`quit`, `ws close-all`, `profile delete`, `install *`, `update *`, `serve *`, `help`, `mcp`).
+- `autoweb_screenshot` (and `autoweb_dashboard` with `out`) automatically includes the saved PNG/JPEG inline as an MCP `image` content block alongside the text reply.
+
 ## Remote Linux VMs (via Tailscale)
 
 If you are not on macOS (e.g. a Linux VM on Tailscale) and `autoweb` is not installed yet, auto-discover the Mac host over Tailscale (checks `svc:autoweb` first, then online macOS peers on port 19415) and install the remote CLI (Python 3 stdlib, works on x86_64 and arm64):

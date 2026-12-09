@@ -73,6 +73,22 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 - **Visuals & exports**: Element or full-page `screenshot` (`--2x`), `pdf`, real Chromium device & color-scheme `viewport emulate`, and 30 fps H.264 demo recordings (`video start`) with animated cursor, click rings, and idle trimming.
 - **Privacy & emulation**: Per-workspace EasyList/uBO `adblock`, fake `geo` location, fake camera/microphone `media` (test pattern or `.mp4`), Playwright `state save|load`, cookie management, and CDP WebAuthn `passkey` management.
 
+### Native MCP server (stdio)
+Connect any Model Context Protocol (MCP) client directly to `autoweb mcp` with no external wrapper or Node.js process:
+
+```json
+{
+  "mcpServers": {
+    "autoweb": {
+      "command": "autoweb",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+`autoweb mcp` speaks newline-delimited JSON-RPC 2.0 over stdin/stdout, exposes Autoweb's browser commands as structured `autoweb_*` tools (`autoweb_open`, `autoweb_snapshot`, `autoweb_click`, `autoweb_screenshot`, `autoweb_net_list`, etc.), and returns screenshots (`autoweb_screenshot`, `autoweb_dashboard -o`) inline as MCP `image` content blocks alongside text output.
+
 ### Remote Linux VMs over Tailscale
 Drive your Mac's Chromium browser from headless Linux devboxes or CI VMs over Tailscale:
 
@@ -98,7 +114,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | **Files & state** | `upload`, `download`, `cookie`, `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
 | **Debugging & CDP** | `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
 | **Emulation & media** | `viewport get\|resize\|emulate`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |
-| **App & remote** | `ws list\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `serve`, `install`, `update` |
+| **App & remote** | `ws list\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `mcp`, `serve`, `install`, `update` |
 
 ---
 
@@ -123,7 +139,7 @@ When you interact with the Autoweb window directly:
 
 ## Architecture
 
-- **`AutowebCore` (pure Swift)** — CLI parser, IPC protocol, target selector parsing, snapshot formatting, secret redaction, network mock rules, adblock filter lists, Tailscale HTTP bridge, and update verification. Compiles and passes unit tests without a CEF checkout.
+- **`AutowebCore` (pure Swift)** — CLI parser, IPC protocol, native stdio MCP server, target selector parsing, snapshot formatting, secret redaction, network mock rules, adblock filter lists, Tailscale HTTP bridge, and update verification. Compiles and passes unit tests without a CEF checkout.
 - **`CEFBridge` & `CEFHelper` (Objective-C++ / C++20)** — Thin wrapper around Chromium Embedded Framework, loaded dynamically at runtime via `CefScopedLibraryLoader`.
 - **`AutowebApp` (Swift / AppKit / SwiftUI)** — Single-window native macOS app hosting CEF browser views, the live Dashboard, inline Ask/Find bars, 1Password autofill, `CDPProxy`, and per-workspace command queues.
 - **`autoweb` CLI & `autoweb-remote.py`** — Thin native CLI talking to the running app over a local socket, plus a stdlib-only Python 3 remote CLI served over Tailscale.

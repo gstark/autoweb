@@ -187,6 +187,7 @@ public enum CommandRegistry {
         CommandSpec("quit", "quit Autoweb"),
         CommandSpec("version", "print the CLI's and the running app's versions"),
         CommandSpec("help", "[command]", "show help", args: 0...3),
+        CommandSpec("mcp", "run a stdio Model Context Protocol (MCP) server for agent harnesses"),
 
         CommandSpec("mouse move", "<x> <y>", "move the pointer to viewport coordinates", args: 2...2),
         CommandSpec("mouse down", "[button]", "press a mouse button (left, right, middle)", args: 0...1),

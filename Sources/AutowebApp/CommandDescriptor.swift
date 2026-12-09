@@ -196,5 +196,6 @@ enum CommandDescriptors {
         "serve install": immediate,
         "serve uninstall": immediate,
         "serve status": immediate,
+        "mcp": immediate,
     ]
 }

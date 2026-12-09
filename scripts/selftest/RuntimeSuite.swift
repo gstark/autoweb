@@ -242,6 +242,10 @@ func runRuntimeSuite(_ args: SuiteArgs) {
     }())
     ctx.sample("after-queue")
 
+    // MARK: Native stdio MCP server exposes tools and returns inline screenshot image blocks.
+    check("mcp-stdio-e2e", runMCPStdioCheck(cli: cli, url: at("/?b=mcp1")))
+    ctx.sample("after-mcp")
+
     // MARK: quit answers, closes every browser and shuts CEF down.
     ctx.quitClean(cli: cli, prefix: "")
     ctx.finish()
@@ -250,6 +254,194 @@ func runRuntimeSuite(_ args: SuiteArgs) {
 /// The tab id from a reply's Page section.
 private func tabID(_ text: String) -> Int? {
     text.split(separator: "\n").first { $0.hasPrefix("- Tab: ") }.flatMap { Int($0.dropFirst("- Tab: ".count)) }
+}
+
+private func runMCPStdioCheck(cli: SelftestCLI, url: String) -> String? {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: cli.path)
+    proc.arguments = ["mcp"]
+    proc.environment = cli.env
+    let inPipe = Pipe()
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    proc.standardInput = inPipe
+    proc.standardOutput = outPipe
+    proc.standardError = errPipe
+
+    do {
+        try proc.run()
+    } catch {
+        return "failed to spawn autoweb mcp: \(error)"
+    }
+
+    let errLock = NSLock()
+    var errData = Data()
+    let errGroup = DispatchGroup()
+    errGroup.enter()
+    DispatchQueue.global().async {
+        let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+        errLock.withLock { errData = data }
+        errGroup.leave()
+    }
+
+    defer {
+        try? inPipe.fileHandleForWriting.close()
+        if proc.isRunning {
+            proc.terminate()
+            _ = waitUntil(timeout: 3, pollInterval: 0.05) { !proc.isRunning }
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        }
+        errGroup.wait()
+    }
+
+    var readBuf = Data()
+    let outFD = outPipe.fileHandleForReading.fileDescriptor
+
+    func send(_ message: [String: Any]) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: message, options: [.withoutEscapingSlashes]) else {
+            return "failed to encode MCP request"
+        }
+        var line = data
+        line.append(10)
+        do {
+            try inPipe.fileHandleForWriting.write(contentsOf: line)
+            return nil
+        } catch {
+            return "failed to write MCP request: \(error)"
+        }
+    }
+
+    func readResponse(timeout: TimeInterval = 20) -> (dict: [String: Any]?, error: String?) {
+        let deadline = Date().addingTimeInterval(timeout)
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        while true {
+            if let nl = readBuf.firstIndex(of: 10) {
+                let lineData = readBuf[..<nl]
+                readBuf.removeSubrange(...nl)
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                    return (nil, "invalid JSON-RPC line: \(String(decoding: lineData, as: UTF8.self))")
+                }
+                return (obj, nil)
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return (nil, "timed out waiting for MCP response") }
+            var pfd = pollfd(fd: outFD, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, Int32(max(1, min(Int(remaining * 1000), 1000))))
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return (nil, "poll error: \(String(cString: strerror(errno)))")
+            }
+            if ready == 0 { continue }
+            let n = Darwin.read(outFD, &chunk, chunk.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return (nil, "read error: \(String(cString: strerror(errno)))")
+            }
+            if n == 0 { return (nil, "unexpected EOF from autoweb mcp") }
+            readBuf.append(contentsOf: chunk[..<n])
+        }
+    }
+
+    func call(_ id: Int, method: String, params: [String: Any]? = nil) -> ([String: Any]?, String?) {
+        var msg: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method]
+        if let params { msg["params"] = params }
+        if let err = send(msg) { return (nil, err) }
+        let (resp, err) = readResponse()
+        if let err { return (nil, "\(method): \(err)") }
+        guard let resp, resp["id"] as? Int == id else {
+            return (nil, "\(method): unexpected id in \(resp ?? [:])")
+        }
+        return (resp, nil)
+    }
+
+    // 1. initialize
+    let (initResp, initErr) = call(1, method: "initialize", params: ["protocolVersion": "2024-11-05"])
+    if let initErr { return initErr }
+    guard let initResult = initResp?["result"] as? [String: Any],
+          initResult["protocolVersion"] as? String == "2024-11-05",
+          (initResult["serverInfo"] as? [String: Any])?["name"] as? String == "autoweb" else {
+        return "unexpected initialize response: \(initResp ?? [:])"
+    }
+
+    // 2. notifications/initialized (no reply)
+    if let err = send(["jsonrpc": "2.0", "method": "notifications/initialized"]) { return err }
+
+    // 3. tools/list
+    let (listResp, listErr) = call(2, method: "tools/list")
+    if let listErr { return listErr }
+    guard let tools = (listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]] else {
+        return "unexpected tools/list response: \(listResp ?? [:])"
+    }
+    let names = Set(tools.compactMap { $0["name"] as? String })
+    for expected in ["autoweb_open", "autoweb_snapshot", "autoweb_screenshot"] where !names.contains(expected) {
+        return "tools/list missing \(expected)"
+    }
+    if names.contains("autoweb_mcp") || names.contains("autoweb_quit") {
+        return "tools/list exposed excluded meta tool"
+    }
+
+    // 4. autoweb_open
+    let (openResp, openErr) = call(3, method: "tools/call", params: [
+        "name": "autoweb_open",
+        "arguments": ["workspace": "mcp-e2e", "url": url],
+    ])
+    if let openErr { return openErr }
+    guard let openResult = openResp?["result"] as? [String: Any],
+          openResult["isError"] as? Bool == false,
+          let openContent = openResult["content"] as? [[String: Any]],
+          (openContent.first?["text"] as? String)?.contains("origin mcp1") == true else {
+        return "unexpected autoweb_open response: \(openResp ?? [:])"
+    }
+
+    // 5. autoweb_snapshot
+    let (snapResp, snapErr) = call(4, method: "tools/call", params: [
+        "name": "autoweb_snapshot",
+        "arguments": ["workspace": "mcp-e2e"],
+    ])
+    if let snapErr { return snapErr }
+    guard let snapResult = snapResp?["result"] as? [String: Any],
+          snapResult["isError"] as? Bool == false,
+          let snapContent = snapResult["content"] as? [[String: Any]],
+          (snapContent.first?["text"] as? String)?.contains("origin mcp1") == true else {
+        return "unexpected autoweb_snapshot response: \(snapResp ?? [:])"
+    }
+
+    // 6. autoweb_screenshot (must include inline PNG image content block)
+    let (shotResp, shotErr) = call(5, method: "tools/call", params: [
+        "name": "autoweb_screenshot",
+        "arguments": ["workspace": "mcp-e2e"],
+    ])
+    if let shotErr { return shotErr }
+    guard let shotResult = shotResp?["result"] as? [String: Any],
+          shotResult["isError"] as? Bool == false,
+          let shotContent = shotResult["content"] as? [[String: Any]] else {
+        return "unexpected autoweb_screenshot response: \(shotResp ?? [:])"
+    }
+    guard let imageBlock = shotContent.first(where: { ($0["type"] as? String) == "image" }),
+          imageBlock["mimeType"] as? String == "image/png",
+          let b64 = imageBlock["data"] as? String,
+          let decoded = Data(base64Encoded: b64),
+          decoded.prefix(8).elementsEqual([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) else {
+        return "autoweb_screenshot missing valid inline PNG image block: \(shotContent.map { $0["type"] ?? "unknown" })"
+    }
+
+    // 7. Close workspace and shut down MCP server cleanly on stdin EOF.
+    let (_, closeErr) = call(6, method: "tools/call", params: [
+        "name": "autoweb_close",
+        "arguments": ["workspace": "mcp-e2e"],
+    ])
+    if let closeErr { return closeErr }
+
+    try? inPipe.fileHandleForWriting.close()
+    guard waitUntil(timeout: 5, pollInterval: 0.05, { !proc.isRunning }) else {
+        return "autoweb mcp did not exit after stdin EOF"
+    }
+    errGroup.wait()
+    let stderrText = errLock.withLock { String(decoding: errData, as: UTF8.self) }
+    guard proc.terminationStatus == 0 else {
+        return "autoweb mcp exited \(proc.terminationStatus): \(stderrText)"
+    }
+    return stderrText.isEmpty ? nil : "autoweb mcp wrote unexpected stderr: \(stderrText)"
 }
 
 extension TestHTTPServer {

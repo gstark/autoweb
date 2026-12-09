@@ -54,6 +54,22 @@ public enum CLIRunner {
         defer { files.cleanUp() }
         let mode = invocation.outputMode
 
+        if invocation.command == "mcp" {
+            guard let localFiles = files as? LocalFileBridge else {
+                return .failure("'mcp' is only available locally over stdio")
+            }
+            MCPServer.runStdio(
+                defaultWorkspace: invocation.workspace ?? defaultWorkspace,
+                defaultProfile: invocation.profile,
+                defaultInstant: invocation.instant,
+                defaultTimeout: invocation.timeout,
+                host: host,
+                cwd: localFiles.cwd,
+                paths: localFiles.paths
+            )
+            return Output.Rendered()
+        }
+
         if invocation.command == "version" {
             var sections = [Section("CLI", "autoweb \(Autoweb.version)\(files.versionSuffix)")]
             // Only an app that already runs is asked; `version` never launches one.
@@ -163,6 +179,7 @@ public enum CLIRunner {
 /// `media set` copies the file into the root's staging folder for the app.
 public final class LocalFileBridge: CLIFileBridge {
     let cwd: URL
+    let paths: Autoweb.Paths
     let stagingFolder: URL
     public let appLocation: String
     public let versionSuffix = ""
@@ -171,6 +188,7 @@ public final class LocalFileBridge: CLIFileBridge {
 
     public init(cwd: URL, paths: Autoweb.Paths) {
         self.cwd = cwd
+        self.paths = paths
         self.stagingFolder = paths.stagingFolder
         self.appLocation = "on \(paths.socket)"
     }
