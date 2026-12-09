@@ -90,8 +90,8 @@ final class TabSession {
         self.tab = tab
         cdp.view = view
         cdp.fetch.pageURL = { [weak tab] in tab?.url }
-        cdp.fetch.onAdBlocked = { [weak self] _ in self?.blockedAdCount += 1 }
-        cdp.fetch.proxyPolicy = { [weak tab] in
+        cdp.fetch.onAdBlocked = { [weak self] (_: String) in self?.blockedAdCount += 1 }
+        cdp.fetch.proxyPolicy = { [weak tab] () -> FetchProxyPolicy? in
             guard let tab else { return nil }
             return tab.host?.fetchProxyPolicy(for: tab)
         }
