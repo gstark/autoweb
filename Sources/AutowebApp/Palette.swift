@@ -231,9 +231,6 @@ extension MainWindow: NSTextFieldDelegate {
     /// The person's keys and clicks in this window, before the field or a page sees them: ⌃⇥ anywhere, and the
     /// palette's own keys while it shows. Returns true when the event is used up here.
     func handleKey(_ event: NSEvent) -> Bool {
-        // An agent's key the page left alone, handed back by Chrome: used up here, so it never beeps or reaches the
-        // window's own keys.
-        if [.keyDown, .flagsChanged].contains(event.type), AgentKeys.owns { return true }
         guard event.window === window else { return false }
         if [.keyDown, .leftMouseDown].contains(event.type) { model.lastHumanInputAt = Date() }
         let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])

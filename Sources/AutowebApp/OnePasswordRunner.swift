@@ -346,10 +346,9 @@ enum OnePasswordAutofill {
         try await cdp.evaluate(Scripts.settle(field, index: index, value: value), in: frame, timeout: .seconds(3)) == "true"
     }
 
-    /// Return in the focused field, as a key the person pressed: the window ignores Chrome's echo of it.
+    /// Return in the focused field, as a key the person pressed. CEFBridge drops the key if the page leaves it alone,
+    /// so it never reaches the window or the menu bar.
     private static func pressReturn(cdp: CDP) async throws {
-        AgentKeys.begin()
-        defer { AgentKeys.end() }
         let base: JSONObject = ["key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13]
         _ = try await cdp.send("Input.dispatchKeyEvent", base.merging(["type": "keyDown", "text": "\r", "unmodifiedText": "\r"]) { $1 })
         _ = try await cdp.send("Input.dispatchKeyEvent", base.merging(["type": "keyUp"]) { $1 })

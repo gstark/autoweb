@@ -1,10 +1,12 @@
 #import "AWBridgePrivate.h"
 
+#include <atomic>
 #include <cstdio>
 #include <optional>
 #include <string>
 
 #include "include/cef_request_context_handler.h"
+#include "include/cef_resource_request_handler.h"
 #include "include/cef_values.h"
 
 namespace {
@@ -34,30 +36,62 @@ bool ApplyProxy(CefRefPtr<CefRequestContext> context, const ProxyServer& server,
   return true;
 }
 
+class CancelRequests : public CefResourceRequestHandler {
+ public:
+  ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser,
+                                   CefRefPtr<CefFrame> frame,
+                                   CefRefPtr<CefRequest> request,
+                                   CefRefPtr<CefCallback> callback) override {
+    return RV_CANCEL;
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(CancelRequests);
+};
+
 // CEF initializes every new context (on disk or in memory) after CreateContext returns, and SetPreference fails
 // until then. A proxy set before then waits here and is applied before the context loads anything.
 class ProfileHandler : public CefRequestContextHandler {
  public:
   void OnRequestContextInitialized(CefRefPtr<CefRequestContext> context) override {
     initialized = true;
-    if (pending) {
-      std::string error;
-      if (!ApplyProxy(context, *pending, error)) {
-        std::fprintf(stderr, "autoweb: proxy-error %s\n", error.c_str());
-      }
-      pending.reset();
+    if (!pending) {
+      return;
     }
+    std::string error;
+    if (!ApplyProxy(context, *pending, error)) {
+      std::fprintf(stderr, "autoweb: proxy-error %s\n", error.c_str());
+      // setProxyServer already returned YES, so nobody else hears of this failure. Going direct would send the
+      // profile's traffic around the proxy that was asked for; it loads nothing until a proxy is set again.
+      if (*pending) {
+        std::fprintf(stderr, "autoweb: the profile blocks every request until its proxy is set again\n");
+        blocked = true;
+      }
+    }
+    pending.reset();
+  }
+
+  // CEF calls this on its IO thread.
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(CefRefPtr<CefBrowser> browser,
+                                                                 CefRefPtr<CefFrame> frame,
+                                                                 CefRefPtr<CefRequest> request,
+                                                                 bool is_navigation,
+                                                                 bool is_download,
+                                                                 const CefString& request_initiator,
+                                                                 bool& disable_default_handling) override {
+    return blocked ? new CancelRequests() : nullptr;
   }
 
   bool initialized = false;
   std::optional<ProxyServer> pending;
+  std::atomic<bool> blocked = false;
 
  private:
   IMPLEMENT_REFCOUNTING(ProfileHandler);
 };
 
-// Returns the server in the form Chrome's proxy rules take (scheme://host:port), or nullopt with an error.
-ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
+// Returns the server in the form Chrome's proxy rules take (scheme://host:port), or nullopt with a message.
+ProxyServer NormalizedProxyServer(NSString* server, std::string& error) {
   NSURLComponents* url = [NSURLComponents componentsWithString:server];
   NSString* scheme = url.scheme.lowercaseString;
   // Chrome's socks5:// already resolves hostnames through the proxy, so normalize socks5h:// to socks5://.
@@ -66,13 +100,13 @@ ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
   }
   NSSet* schemes = [NSSet setWithArray:@[ @"http", @"https", @"socks4", @"socks5" ]];
   if (!url || ![schemes containsObject:scheme ?: @""] || url.host.length == 0 || !url.port) {
-    *error = @"the proxy must look like http://host:port, https://host:port, socks4://host:port, socks5://host:port "
-             @"or socks5h://host:port";
+    error = "the proxy must look like http://host:port, https://host:port, socks4://host:port, socks5://host:port or "
+            "socks5h://host:port";
     return std::nullopt;
   }
   if (url.user || url.password || !(url.path.length == 0 || [url.path isEqualToString:@"/"]) || url.query ||
       url.fragment) {
-    *error = @"a proxy is only scheme://host:port, with no credentials, path or query";
+    error = "a proxy is only scheme://host:port, with no credentials, path or query";
     return std::nullopt;
   }
   NSString* host = [url.host containsString:@":"] ? [NSString stringWithFormat:@"[%@]", url.host] : url.host;
@@ -84,17 +118,14 @@ ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
 @implementation AWProfile {
   CefRefPtr<CefRequestContext> _context;
   CefRefPtr<ProfileHandler> _handler;
-  NSString* _cachePath;
-  NSString* _currentProxyServer;
 }
 
 - (instancetype)initWithCachePath:(NSString*)cachePath {
   self = [super init];
   if (self) {
-    _cachePath = [cachePath copy];
     CefRequestContextSettings settings;
-    if (_cachePath) {
-      CefString(&settings.cache_path) = _cachePath.UTF8String;
+    if (cachePath) {
+      CefString(&settings.cache_path) = cachePath.UTF8String;
     }
     _handler = new ProfileHandler();
     _context = CefRequestContext::CreateContext(settings, _handler);
@@ -110,44 +141,30 @@ ProxyServer NormalizedProxyServer(NSString* server, NSString** error) {
   return [[self alloc] initWithCachePath:nil];
 }
 
-- (BOOL)isPersistent {
-  return _cachePath != nil;
-}
-
-- (NSString*)cachePath {
-  return _cachePath;
-}
-
-- (NSString*)currentProxyServer {
-  return _currentProxyServer;
-}
-
 - (CefRefPtr<CefRequestContext>)context {
   return _context;
 }
 
 - (BOOL)setProxyServer:(NSString*)server error:(NSString**)error {
-  NSString* message = nil;
+  std::string message;
   ProxyServer normalized;
   if (server) {
-    normalized = NormalizedProxyServer(server, &message);
+    normalized = NormalizedProxyServer(server, message);
     if (!normalized) {
-      if (error) *error = message;
+      if (error) *error = @(message.c_str());
       return NO;
     }
   }
   if (!_handler->initialized) {
     std::fprintf(stderr, "autoweb: proxy waits for the request context to initialize\n");
     _handler->pending = normalized;
-    _currentProxyServer = normalized ? @(normalized->c_str()) : nil;
     return YES;
   }
-  std::string applyError;
-  if (!ApplyProxy(_context, normalized, applyError)) {
-    if (error) *error = @(applyError.c_str());
+  if (!ApplyProxy(_context, normalized, message)) {
+    if (error) *error = @(message.c_str());
     return NO;
   }
-  _currentProxyServer = normalized ? @(normalized->c_str()) : nil;
+  _handler->blocked = false;
   return YES;
 }
 

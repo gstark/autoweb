@@ -4,6 +4,8 @@
 
 #include <string>
 
+#include "AWClient.h"
+
 #include "include/cef_app.h"
 #include "include/wrapper/cef_library_loader.h"
 
@@ -60,6 +62,8 @@ class AWApp : public CefApp {
          unpackedExtensionPath:(NSString *)extensionPath {
   libraryLoader = new CefScopedLibraryLoader();
   if (!libraryLoader->LoadInMain()) {
+    delete libraryLoader;
+    libraryLoader = nullptr;
     return NO;
   }
   // Swift owns main, so the process argv comes from the C runtime.
@@ -74,7 +78,12 @@ class AWApp : public CefApp {
   }
   CefRefPtr<CefApp> app =
       new AWApp(extensionPath ? std::string(extensionPath.UTF8String) : std::string(), port > 0);
-  return CefInitialize(mainArgs, settings, app, nullptr) ? YES : NO;
+  if (!CefInitialize(mainArgs, settings, app, nullptr)) {
+    delete libraryLoader;
+    libraryLoader = nullptr;
+    return NO;
+  }
+  return YES;
 }
 
 + (void)runMessageLoop {
@@ -82,6 +91,8 @@ class AWApp : public CefApp {
 }
 
 + (void)shutdown {
+  // The client's browser and view references must go while CEF is still up.
+  AWClient::Shutdown();
   CefShutdown();
   delete libraryLoader;
   libraryLoader = nullptr;

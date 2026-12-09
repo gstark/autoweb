@@ -49,12 +49,9 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
 
 - (instancetype)init NS_UNAVAILABLE;
 
-@property(nonatomic, readonly) BOOL isPersistent;
-@property(nonatomic, readonly, nullable, copy) NSString *cachePath;
-@property(nonatomic, readonly, nullable, copy) NSString *currentProxyServer;
-
 // server: a proxy URL such as http://127.0.0.1:8080, socks5://127.0.0.1:1080 or socks5h://127.0.0.1:1080; nil means
-// direct. Returns NO with a message when the URL is not a proxy URL or CEF refuses the preference.
+// direct. Returns NO with a message when the URL is not a proxy URL or CEF refuses the preference. A proxy set before
+// the context initializes is applied then; if CEF refuses it there, the profile loads nothing instead of going direct.
 - (BOOL)setProxyServer:(nullable NSString *)server error:(NSString *_Nullable *_Nullable)error;
 
 @end
@@ -84,14 +81,9 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
                 canGoBack:(BOOL)canGoBack
              canGoForward:(BOOL)canGoForward;
 
-// Display & console
+// Display
 - (void)browserView:(AWBrowserView *)view didChangeTitle:(NSString *)title;
 - (void)browserView:(AWBrowserView *)view didChangeURL:(NSString *)url;
-- (void)browserView:(AWBrowserView *)view
-    didLogConsoleMessage:(NSString *)message
-                   level:(NSInteger)level
-                  source:(NSString *)source
-                    line:(NSInteger)line;
 
 // JS dialogs: return YES if the delegate will invoke completion; return NO for safe non-activating auto-dismiss.
 - (BOOL)browserView:(AWBrowserView *)view
@@ -150,6 +142,7 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
 @interface AWBrowserView : NSView
 
 // profile nil means CEF's global context. The view starts inactive: it hides as soon as CEF creates its browser.
+// When CEF cannot start the browser, the delegate gets browserViewWillClose: on the next turn of the main queue.
 - (instancetype)initWithFrame:(NSRect)frame url:(NSString *)url profile:(nullable AWProfile *)profile;
 // Creates an empty host view for CEF's OnBeforePopup to attach a popup browser into without calling CreateBrowser.
 - (instancetype)initForPopupWithFrame:(NSRect)frame;
@@ -163,21 +156,13 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
 // It never changes the key window, the first responder or the active app.
 @property(nonatomic, getter=isActive) BOOL active;
 
-@property(nonatomic, readonly) NSInteger browserIdentifier;
 @property(nonatomic, readonly) BOOL isAttached;
-@property(nonatomic, readonly) BOOL isClosed;
-@property(nonatomic, readonly, copy) NSString *currentURL;
-@property(nonatomic, readonly, copy) NSString *title;
-@property(nonatomic, readonly) BOOL canGoBack;
-@property(nonatomic, readonly) BOOL canGoForward;
-@property(nonatomic, readonly) BOOL isLoading;
 
 // Navigation
 - (void)loadURL:(NSString *)url;
 - (void)goBack;
 - (void)goForward;
 - (void)reloadIgnoringCache:(BOOL)ignoreCache;
-- (void)stopLoad;
 
 // Find in page
 - (void)findText:(NSString *)text forward:(BOOL)forward matchCase:(BOOL)matchCase findNext:(BOOL)findNext;
@@ -187,11 +172,9 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
 @property(nonatomic) double zoomLevel;
 @property(nonatomic, getter=isAudioMuted) BOOL audioMuted;
 
-// Closes only this browser without quitting the message loop.
+// Closes only this browser without quitting the message loop. Before CEF has created the browser, it closes as soon
+// as it is created, and the delegate hears browserViewWillClose: but not browserViewDidAttach:.
 - (void)closeBrowserForce:(BOOL)force;
-
-// Registers the in-process DevTools message observer early so CDP events are delivered before the first method call.
-- (void)ensureDevToolsObserver;
 
 // Sends one DevTools protocol method through CEF's in-process DevTools agent without opening a remote port.
 // completion runs on the UI thread with ok and the compact UTF-8 JSON result (or error object).

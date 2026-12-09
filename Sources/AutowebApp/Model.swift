@@ -268,8 +268,6 @@ final class Tab {
     @ObservationIgnored private var loadFailure: LoadOutcome?
     /// How the load since the last beginLoadWait ended, for a waiter that arrives after it did.
     @ObservationIgnored private var loadOutcome: LoadOutcome?
-    /// Close was asked for before CEF created the browser; it closes on attach instead.
-    @ObservationIgnored private var closeRequested = false
 
     /// Calls Browser back for popups and for closes the page started itself.
     @ObservationIgnored var onPopup: ((Tab, String, Bool) -> AWBrowserView?)?
@@ -315,7 +313,6 @@ final class Tab {
         cdp.view = view
         isUnloaded = false
         isFrozen = false
-        closeRequested = false
     }
 
     /// Closes the browser but keeps the tab: its URL, title, thumbnail and mute stay, and the next display or command
@@ -327,13 +324,9 @@ final class Tab {
         self.view = nil
         cdp.reset("tab \(id) was unloaded")
         cdp.view = nil
-        if view.isAttached { view.closeBrowserForce(true) }
+        // CEFBridge keeps the view until CEF finishes the close, or creates the browser and closes it then.
+        view.closeBrowserForce(true)
         view.removeFromSuperview()
-        // CEF finishes the close a moment later and looks the view up then.
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(5))
-            _ = view
-        }
         isUnloaded = true
         isFrozen = false
         isLoading = false
@@ -442,26 +435,19 @@ final class Tab {
     func close(timeout: Duration) async {
         if isClosed { return }
         guard let view else { return finishClose() }
-        if view.isAttached {
-            view.closeBrowserForce(true)
-        } else {
-            closeRequested = true
-        }
+        // Before CEF creates the browser, CEFBridge closes it on creation and never reports the attach.
+        view.closeBrowserForce(true)
         _ = await closed.wait(timeout: timeout)
     }
 
     // MARK: CEF callbacks, through TabDelegate
 
     fileprivate func didAttach() {
-        if closeRequested {
-            view?.closeBrowserForce(true)
-        } else {
-            // Enable Runtime and Network immediately on attach so early console messages and requests are recorded.
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = try? await self.cdp.start()
-                await self.syncPendingStorageScript()
-            }
+        // Enable Runtime and Network immediately on attach so early console messages and requests are recorded.
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = try? await self.cdp.start()
+            await self.syncPendingStorageScript()
         }
         attached.fire(true)
     }

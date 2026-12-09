@@ -76,21 +76,18 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
                        size_t params_size) override {
     AWBrowserView* view = owner_;
     id<AWBrowserViewDelegate> delegate = view.delegate;
-    if (!view || !delegate ||
-        ![delegate respondsToSelector:@selector(browserView:didReceiveDevToolsEvent:paramsJSON:)]) {
+    if (!view || ![delegate respondsToSelector:@selector(browserView:didReceiveDevToolsEvent:paramsJSON:)]) {
       return;
     }
-    std::string methodUTF8 = method.ToString();
-    NSString* methodStr = methodUTF8.empty() ? @"" : @(methodUTF8.c_str());
     NSString* paramsJSON = UTF8JSONStringOrEmptyObject(params, params_size);
-    [delegate browserView:view didReceiveDevToolsEvent:methodStr paramsJSON:paramsJSON];
+    [delegate browserView:view didReceiveDevToolsEvent:NSStringFromCef(method) paramsJSON:paramsJSON];
   }
 
   void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {
     FailAll(@"{\"error\":\"devtools agent detached\"}");
     AWBrowserView* view = owner_;
     id<AWBrowserViewDelegate> delegate = view.delegate;
-    if (view && delegate && [delegate respondsToSelector:@selector(browserViewDidDetachDevTools:)]) {
+    if (view && [delegate respondsToSelector:@selector(browserViewDidDetachDevTools:)]) {
       [delegate browserViewDidDetachDevTools:view];
     }
   }
@@ -113,20 +110,9 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   CefRefPtr<AWDevToolsObserver> _devToolsObserver;
   CefRefPtr<CefRegistration> _devToolsRegistration;
   BOOL _active;
-  NSInteger _browserIdentifier;
   BOOL _closed;
-  NSString* _currentURL;
-  NSString* _title;
-  BOOL _canGoBack;
-  BOOL _canGoForward;
-  BOOL _isLoading;
+  BOOL _closeOnAttach;
   BOOL _desiredAudioMuted;
-}
-
-- (void)commonInit {
-  self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-  _currentURL = @"";
-  _title = @"";
 }
 
 - (instancetype)initWithFrame:(NSRect)frame url:(NSString*)url profile:(AWProfile*)profile {
@@ -134,7 +120,7 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   if (!self) {
     return nil;
   }
-  [self commonInit];
+  self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   // Chromium ignores every hide until a page has been visible once, so a browser created inside a hidden view
   // would report 'visible' until its first show. This view stays unhidden until attachBrowser:, which runs when
   // CEF creates the browser, and hides it there if it is inactive. Until then the view is empty and draws nothing.
@@ -146,21 +132,34 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   // browser", browser_host_create.cc:249) and falls back to Alloy. Asking for Alloy states that and skips the error.
   windowInfo.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
   CefBrowserSettings browserSettings;
+  CefRefPtr<AWClient> client = AWClient::Shared();
+  client->TrackPendingView(self);
   // CreateBrowser only posts the creation, so the caller can still add this view to its window first.
-  if (!CefBrowserHost::CreateBrowser(windowInfo, AWClient::Shared(), url.UTF8String, browserSettings, nullptr,
+  if (!CefBrowserHost::CreateBrowser(windowInfo, client, url.UTF8String, browserSettings, nullptr,
                                      profile ? profile.context : nullptr)) {
     std::fprintf(stderr, "autoweb: CreateBrowser failed url=%s\n", url.UTF8String);
+    client->UntrackPendingView(self);
+    // The caller sets the delegate after init returns, so it hears about the failure on the next turn.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self handleWillClose];
+    });
   }
   return self;
 }
 
 - (instancetype)initForPopupWithFrame:(NSRect)frame {
   self = [super initWithFrame:frame];
-  if (!self) {
-    return nil;
+  if (self) {
+    self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   }
-  [self commonInit];
   return self;
+}
+
+// A DevTools call still waiting when the view goes would otherwise never complete, and Swift's continuation leaks.
+- (void)dealloc {
+  if (_devToolsObserver) {
+    _devToolsObserver->FailAll(@"{\"error\":\"browser deallocated\"}");
+  }
 }
 
 - (BOOL)isActive {
@@ -174,42 +173,8 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   }
 }
 
-- (NSInteger)browserIdentifier {
-  return _browserIdentifier;
-}
-
 - (BOOL)isAttached {
   return _browser != nullptr;
-}
-
-- (BOOL)isClosed {
-  return _closed;
-}
-
-- (NSString*)currentURL {
-  if (_currentURL.length == 0 && _browser && _browser->GetMainFrame()) {
-    std::string url = _browser->GetMainFrame()->GetURL().ToString();
-    if (!url.empty()) {
-      return @(url.c_str());
-    }
-  }
-  return _currentURL;
-}
-
-- (NSString*)title {
-  return _title;
-}
-
-- (BOOL)canGoBack {
-  return _canGoBack;
-}
-
-- (BOOL)canGoForward {
-  return _canGoForward;
-}
-
-- (BOOL)isLoading {
-  return _isLoading;
 }
 
 - (void)loadURL:(NSString*)url {
@@ -245,14 +210,8 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   }
 }
 
-- (void)stopLoad {
-  if (_browser) {
-    _browser->StopLoad();
-  }
-}
-
 - (void)findText:(NSString*)text forward:(BOOL)forward matchCase:(BOOL)matchCase findNext:(BOOL)findNext {
-  if (!_browser || !_browser->GetHost() || !text) {
+  if (!_browser || !text) {
     return;
   }
   _browser->GetHost()->Find(text.UTF8String, forward ? true : false, matchCase ? true : false,
@@ -260,26 +219,23 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
 }
 
 - (void)stopFindingClearSelection:(BOOL)clearSelection {
-  if (_browser && _browser->GetHost()) {
+  if (_browser) {
     _browser->GetHost()->StopFinding(clearSelection ? true : false);
   }
 }
 
 - (double)zoomLevel {
-  if (_browser && _browser->GetHost()) {
-    return _browser->GetHost()->GetZoomLevel();
-  }
-  return 0.0;
+  return _browser ? _browser->GetHost()->GetZoomLevel() : 0.0;
 }
 
 - (void)setZoomLevel:(double)zoomLevel {
-  if (_browser && _browser->GetHost()) {
+  if (_browser) {
     _browser->GetHost()->SetZoomLevel(zoomLevel);
   }
 }
 
 - (BOOL)isAudioMuted {
-  if (_browser && _browser->GetHost()) {
+  if (_browser) {
     return _browser->GetHost()->IsAudioMuted() ? YES : NO;
   }
   return _desiredAudioMuted;
@@ -287,27 +243,37 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
 
 - (void)setAudioMuted:(BOOL)audioMuted {
   _desiredAudioMuted = audioMuted;
-  if (_browser && _browser->GetHost()) {
+  if (_browser) {
     _browser->GetHost()->SetAudioMuted(audioMuted ? true : false);
   }
 }
 
 - (void)closeBrowserForce:(BOOL)force {
-  if (_browser && _browser->GetHost()) {
+  if (_browser) {
     _browser->GetHost()->CloseBrowser(force ? true : false);
+  } else if (!_closed) {
+    // CEF has not created the browser yet. AWClient keeps this view until then, even if Swift drops it now.
+    _closeOnAttach = YES;
   }
 }
 
 - (void)attachBrowser:(CefRefPtr<CefBrowser>)browser {
   _browser = browser;
-  _browserIdentifier = static_cast<NSInteger>(browser->GetIdentifier());
   // CEF sizes the child view once from the bounds in CefWindowInfo. Without this mask it keeps that size when the
   // window resizes.
   NSView* view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
   view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   self.hidden = !_active;
+  if (_closeOnAttach) {
+    browser->GetHost()->CloseBrowser(true);
+    return;
+  }
   if (_desiredAudioMuted) {
     browser->GetHost()->SetAudioMuted(true);
+  }
+  id<AWBrowserViewDelegate> delegate = self.delegate;
+  if ([delegate respondsToSelector:@selector(browserViewDidAttach:)]) {
+    [delegate browserViewDidAttach:self];
   }
 }
 
@@ -327,31 +293,9 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   [self detachBrowser];
   _closed = YES;
   id<AWBrowserViewDelegate> delegate = self.delegate;
-  if (delegate && [delegate respondsToSelector:@selector(browserViewWillClose:)]) {
+  if ([delegate respondsToSelector:@selector(browserViewWillClose:)]) {
     [delegate browserViewWillClose:self];
   }
-}
-
-- (void)updateTitle:(NSString*)title {
-  _title = [title copy] ?: @"";
-}
-
-- (void)updateURL:(NSString*)url {
-  _currentURL = [url copy] ?: @"";
-}
-
-- (void)updateLoadingState:(BOOL)isLoading canGoBack:(BOOL)canGoBack canGoForward:(BOOL)canGoForward {
-  _isLoading = isLoading;
-  _canGoBack = canGoBack;
-  _canGoForward = canGoForward;
-}
-
-- (void)ensureDevToolsObserver {
-  if (!_browser || _devToolsObserver) {
-    return;
-  }
-  _devToolsObserver = new AWDevToolsObserver(self);
-  _devToolsRegistration = _browser->GetHost()->AddDevToolsMessageObserver(_devToolsObserver);
 }
 
 - (void)executeDevToolsMethod:(NSString*)method
@@ -373,7 +317,11 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
     params = parsed->GetDictionary();
   }
 
-  [self ensureDevToolsObserver];
+  // The observer goes in before the first method so CDP events sent in reply to it are not missed.
+  if (!_devToolsObserver) {
+    _devToolsObserver = new AWDevToolsObserver(self);
+    _devToolsRegistration = _browser->GetHost()->AddDevToolsMessageObserver(_devToolsObserver);
+  }
 
   // Register the pending callback before calling ExecuteDevToolsMethod: CEF delivers synchronous replies
   // (e.g. Page.getNavigationHistory, Fetch.enable) before ExecuteDevToolsMethod returns.
@@ -383,7 +331,6 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   if (sentID == 0) {
     _devToolsObserver->RemovePending(messageID);
     completion(NO, @"{\"error\":\"ExecuteDevToolsMethod failed\"}");
-    return;
   }
 }
 

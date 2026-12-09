@@ -552,8 +552,6 @@ extension Browser {
     }
 
     private func keyEvent(_ tab: Tab, _ key: Keys.Key, down: Bool, extra: Int, commands: [String] = []) async throws {
-        AgentKeys.begin()
-        defer { AgentKeys.end() }
         let modifiers = extra | tab.heldModifiers
         // A held Shift makes a letter its capital, as on a keyboard.
         let name = modifiers & Keys.shift != 0 && key.code.hasPrefix("Key") ? key.key.uppercased() : key.key
@@ -582,26 +580,6 @@ extension Browser {
     static func number(_ value: Double) -> String {
         value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
     }
-}
-
-/// A key the page leaves alone, Chrome hands back to the app as if it were typed in the window: an agent's Meta+w
-/// would close the person's tab, Meta+q quit, and Escape beep. The menu bar and the window drop such keys. A person
-/// types only into the active app, so while Autoweb is in the background every key that arrives is an agent's; while
-/// it is active, only the moment around an agent's key counts.
-@MainActor
-enum AgentKeys {
-    private static var sending = 0
-    private static var until = Date.distantPast
-
-    static func begin() { sending += 1 }
-
-    static func end() {
-        sending -= 1
-        // Chrome hands the key back after the page answers, a little after the DevTools call returns.
-        until = Date().addingTimeInterval(0.5)
-    }
-
-    static var owns: Bool { !NSApp.isActive || sending > 0 || Date() < until }
 }
 
 /// Key names as Playwright writes them, mapped to what CDP's Input.dispatchKeyEvent needs: the DOM `key` and `code`,

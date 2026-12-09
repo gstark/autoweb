@@ -11,22 +11,7 @@
 
 namespace {
 
-struct PendingFileDialog {
-  std::mutex mu;
-  CefRefPtr<CefFileDialogCallback> callback;
-  bool resolved = false;
-};
-
-struct PendingAuth {
-  std::mutex mu;
-  CefRefPtr<CefAuthCallback> callback;
-  bool resolved = false;
-};
-
-NSString* NSStringFromCef(const CefString& value) {
-  std::string utf8 = value.ToString();
-  return utf8.empty() ? @"" : @(utf8.c_str());
-}
+CefRefPtr<AWClient> shared_client;
 
 // The browser's own view is a direct subview of the AWBrowserView that created it.
 AWBrowserView* OwnerView(NSView* browserView) {
@@ -37,72 +22,48 @@ AWBrowserView* OwnerView(NSView* browserView) {
 }  // namespace
 
 CefRefPtr<AWClient> AWClient::Shared() {
-  static CefRefPtr<AWClient> client = new AWClient();
-  return client;
+  if (!shared_client) {
+    shared_client = new AWClient();
+  }
+  return shared_client;
 }
 
-void AWClient::RegisterView(int browser_id, AWBrowserView* view) {
-  std::lock_guard<std::mutex> lock(views_mu_);
-  views_[browser_id] = WeakViewBox{view};
+void AWClient::Shutdown() {
+  if (!shared_client) {
+    return;
+  }
+  CefRefPtr<AWClient> client = shared_client;
+  shared_client = nullptr;
+  client->browsers_.clear();
+  client->views_.clear();
+  client->pending_views_.clear();
+  client->pending_popups_.clear();
+  client->pending_js_dialogs_.clear();
 }
 
-void AWClient::UnregisterView(int browser_id) {
-  std::lock_guard<std::mutex> lock(views_mu_);
-  views_.erase(browser_id);
+void AWClient::TrackPendingView(AWBrowserView* view) {
+  pending_views_.push_back(view);
+}
+
+void AWClient::UntrackPendingView(AWBrowserView* view) {
+  pending_views_.erase(std::remove(pending_views_.begin(), pending_views_.end(), view), pending_views_.end());
 }
 
 AWBrowserView* AWClient::LookupView(int browser_id) {
-  std::lock_guard<std::mutex> lock(views_mu_);
   auto it = views_.find(browser_id);
-  if (it == views_.end()) {
-    return nil;
-  }
-  return it->second.view;
+  return it == views_.end() ? nil : it->second;
 }
 
-void AWClient::TrackPendingJSDialog(int browser_id, const std::shared_ptr<PendingJSDialog>& dialog) {
-  std::lock_guard<std::mutex> lock(dialogs_mu_);
-  pending_js_dialogs_[browser_id].push_back(dialog);
-}
-
-void AWClient::UntrackPendingJSDialog(int browser_id, const std::shared_ptr<PendingJSDialog>& dialog) {
-  std::lock_guard<std::mutex> lock(dialogs_mu_);
+void AWClient::CancelPendingJSDialogs(int browser_id) {
   auto it = pending_js_dialogs_.find(browser_id);
   if (it == pending_js_dialogs_.end()) {
     return;
   }
-  auto& vec = it->second;
-  vec.erase(std::remove(vec.begin(), vec.end(), dialog), vec.end());
-  if (vec.empty()) {
-    pending_js_dialogs_.erase(it);
-  }
-}
-
-void AWClient::CancelPendingJSDialogs(int browser_id) {
-  std::vector<std::shared_ptr<PendingJSDialog>> pending;
-  {
-    std::lock_guard<std::mutex> lock(dialogs_mu_);
-    auto it = pending_js_dialogs_.find(browser_id);
-    if (it == pending_js_dialogs_.end()) {
-      return;
-    }
-    pending = std::move(it->second);
-    pending_js_dialogs_.erase(it);
-  }
-  for (const auto& entry : pending) {
-    CefRefPtr<CefJSDialogCallback> cb;
-    bool accept = false;
-    {
-      std::lock_guard<std::mutex> lock(entry->mu);
-      if (entry->resolved) {
-        continue;
-      }
-      entry->resolved = true;
-      cb = std::move(entry->callback);
-      accept = entry->cancel_accept;
-    }
-    if (cb) {
-      cb->Continue(accept, CefString());
+  auto pending = std::move(it->second);
+  pending_js_dialogs_.erase(it);
+  for (const auto& dialog : pending) {
+    if (auto callback = dialog->callback.Take()) {
+      callback->Continue(dialog->cancel_accept, CefString());
     }
   }
 }
@@ -136,60 +97,37 @@ bool AWClient::OnFileDialog(CefRefPtr<CefBrowser> browser,
 
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
-      [delegate respondsToSelector:@selector(browserView:handleFileDialogMode:title:acceptFilters:completion:)]) {
+  if (owner && [delegate respondsToSelector:@selector(browserView:handleFileDialogMode:title:acceptFilters:completion:)]) {
     NSMutableArray<NSString*>* filters = [NSMutableArray arrayWithCapacity:accept_filters.size()];
     for (const auto& filter : accept_filters) {
       [filters addObject:NSStringFromCef(filter)];
     }
-
-    auto state = std::make_shared<PendingFileDialog>();
-    state->callback = callback;
-
+    auto pending = std::make_shared<OneShotCallback<CefFileDialogCallback>>(callback);
     AWFileDialogCompletion completion = ^(NSArray<NSString*>* _Nullable filePaths) {
-      CefRefPtr<CefFileDialogCallback> cb;
-      {
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (state->resolved) {
-          return;
-        }
-        state->resolved = true;
-        cb = std::move(state->callback);
-      }
+      CefRefPtr<CefFileDialogCallback> cb = pending->Take();
       if (!cb) {
         return;
       }
-      if (filePaths.count > 0) {
-        std::vector<CefString> paths;
-        paths.reserve(filePaths.count);
-        for (NSString* path in filePaths) {
-          paths.emplace_back(path.UTF8String);
-        }
-        cb->Continue(paths);
-      } else {
+      if (filePaths.count == 0) {
         cb->Cancel();
+        return;
       }
+      std::vector<CefString> paths;
+      paths.reserve(filePaths.count);
+      for (NSString* path in filePaths) {
+        paths.emplace_back(path.UTF8String);
+      }
+      cb->Continue(paths);
     };
-
-    BOOL handled = [delegate browserView:owner
-                    handleFileDialogMode:static_cast<NSInteger>(mode)
-                                   title:NSStringFromCef(title)
-                           acceptFilters:filters
-                              completion:completion];
-    if (handled) {
+    if ([delegate browserView:owner
+            handleFileDialogMode:static_cast<NSInteger>(mode)
+                           title:NSStringFromCef(title)
+                   acceptFilters:filters
+                      completion:completion]) {
       return true;
     }
-
-    // Fall back to canceling if the delegate declined without invoking completion.
-    CefRefPtr<CefFileDialogCallback> cb;
-    {
-      std::lock_guard<std::mutex> lock(state->mu);
-      if (!state->resolved) {
-        state->resolved = true;
-        cb = std::move(state->callback);
-      }
-    }
-    if (cb) {
+    // The delegate declined; cancel unless it already answered.
+    if (auto cb = pending->Take()) {
       cb->Cancel();
     }
     return true;
@@ -204,41 +142,19 @@ void AWClient::OnAddressChange(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame
   if (!frame || !frame->IsMain()) {
     return;
   }
-  NSString* urlString = NSStringFromCef(url);
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
-  [owner updateURL:urlString];
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate && [delegate respondsToSelector:@selector(browserView:didChangeURL:)]) {
-    [delegate browserView:owner didChangeURL:urlString];
+  if (owner && [delegate respondsToSelector:@selector(browserView:didChangeURL:)]) {
+    [delegate browserView:owner didChangeURL:NSStringFromCef(url)];
   }
 }
 
 void AWClient::OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) {
-  NSString* titleString = NSStringFromCef(title);
-  AWBrowserView* owner = LookupView(browser->GetIdentifier());
-  [owner updateTitle:titleString];
-  id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate && [delegate respondsToSelector:@selector(browserView:didChangeTitle:)]) {
-    [delegate browserView:owner didChangeTitle:titleString];
-  }
-}
-
-bool AWClient::OnConsoleMessage(CefRefPtr<CefBrowser> browser,
-                                cef_log_severity_t level,
-                                const CefString& message,
-                                const CefString& source,
-                                int line) {
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
-      [delegate respondsToSelector:@selector(browserView:didLogConsoleMessage:level:source:line:)]) {
-    [delegate browserView:owner
-        didLogConsoleMessage:NSStringFromCef(message)
-                       level:static_cast<NSInteger>(level)
-                      source:NSStringFromCef(source)
-                        line:static_cast<NSInteger>(line)];
+  if (owner && [delegate respondsToSelector:@selector(browserView:didChangeTitle:)]) {
+    [delegate browserView:owner didChangeTitle:NSStringFromCef(title)];
   }
-  return false;
 }
 
 bool AWClient::OnBeforeDownload(CefRefPtr<CefBrowser> browser,
@@ -247,7 +163,7 @@ bool AWClient::OnBeforeDownload(CefRefPtr<CefBrowser> browser,
                                 CefRefPtr<CefBeforeDownloadCallback> callback) {
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
+  if (owner &&
       [delegate respondsToSelector:@selector(browserView:
                                        destinationPathForDownloadID:url:suggestedName:mimeType:totalBytes:)]) {
     NSString* destination = [delegate browserView:owner
@@ -272,7 +188,7 @@ void AWClient::OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
                                  CefRefPtr<CefDownloadItemCallback> callback) {
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
+  if (owner &&
       [delegate respondsToSelector:@selector(browserView:
                                        downloadDidUpdate:fullPath:receivedBytes:totalBytes:isComplete:isCanceled:)]) {
     [delegate browserView:owner
@@ -293,8 +209,7 @@ void AWClient::OnFindResult(CefRefPtr<CefBrowser> browser,
                             bool finalUpdate) {
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
-      [delegate respondsToSelector:@selector(browserView:didUpdateFindCount:activeMatchOrdinal:finalUpdate:)]) {
+  if (owner && [delegate respondsToSelector:@selector(browserView:didUpdateFindCount:activeMatchOrdinal:finalUpdate:)]) {
     [delegate browserView:owner
         didUpdateFindCount:static_cast<NSInteger>(count)
         activeMatchOrdinal:static_cast<NSInteger>(activeMatchOrdinal)
@@ -308,6 +223,57 @@ bool AWClient::OnSetFocus(CefRefPtr<CefBrowser> browser, FocusSource source) {
   return source == FOCUS_SOURCE_NAVIGATION;
 }
 
+bool AWClient::OnKeyboardEvent(CefRefPtr<CefBrowser> browser,
+                               const CefKeyboardInputEvent& event,
+                               const CefInputEventContext& context) {
+  // A key the page leaves alone goes on to the menu bar and the window, as if typed there: an agent's Meta+w would
+  // close the person's tab, Meta+q quit, and Escape beep. Only a person's key may go on. CDP's Input.dispatchKeyEvent
+  // arrives with a synthetic NSEvent that has no window and a zero timestamp (measured on CEF 158), and a person
+  // types only into the active app's visible tab.
+  AWBrowserView* owner = LookupView(browser->GetIdentifier());
+  NSEvent* osEvent = (__bridge NSEvent*)context.os_event;
+  bool fromPerson = osEvent && osEvent.timestamp > 0 && osEvent.window && osEvent.window == owner.window &&
+                    NSApp.isActive && owner.isActive;
+  return !fromPerson;
+}
+
+bool AWClient::DispatchJSDialog(CefRefPtr<CefBrowser> browser,
+                                AWJSDialogType type,
+                                NSString* origin_url,
+                                NSString* message,
+                                NSString* default_prompt,
+                                CefRefPtr<CefJSDialogCallback> callback,
+                                bool cancel_accept) {
+  int browserID = browser->GetIdentifier();
+  AWBrowserView* owner = LookupView(browserID);
+  id<AWBrowserViewDelegate> delegate = owner.delegate;
+  if (!owner ||
+      ![delegate respondsToSelector:@selector(browserView:
+                                        handleJSDialogOfType:originURL:message:defaultPrompt:completion:)]) {
+    return false;
+  }
+  auto pending = std::make_shared<PendingJSDialog>(callback, cancel_accept);
+  AWJSDialogCompletion completion = ^(BOOL accept, NSString* _Nullable promptInput) {
+    if (auto cb = pending->callback.Take()) {
+      cb->Continue(accept ? true : false, promptInput ? CefString(promptInput.UTF8String) : CefString());
+    }
+  };
+  if (![delegate browserView:owner
+          handleJSDialogOfType:type
+                     originURL:origin_url
+                       message:message
+                 defaultPrompt:default_prompt
+                    completion:completion]) {
+    // Declined: the caller answers with its safe default, unless the delegate already answered.
+    return !pending->callback.Take();
+  }
+  // Answered dialogs leave the list here instead of in the completion, which may run off the UI thread.
+  auto& dialogs = pending_js_dialogs_[browserID];
+  std::erase_if(dialogs, [](const auto& dialog) { return dialog->callback.Answered(); });
+  dialogs.push_back(pending);
+  return true;
+}
+
 bool AWClient::OnJSDialog(CefRefPtr<CefBrowser> browser,
                           const CefString& origin_url,
                           JSDialogType dialog_type,
@@ -315,77 +281,20 @@ bool AWClient::OnJSDialog(CefRefPtr<CefBrowser> browser,
                           const CefString& default_prompt_text,
                           CefRefPtr<CefJSDialogCallback> callback,
                           bool& suppress_message) {
-  const char* typeName = "unknown";
-  AWJSDialogType awType = AWJSDialogTypeAlert;
-  switch (dialog_type) {
-    case JSDIALOGTYPE_ALERT:
-      typeName = "alert";
-      awType = AWJSDialogTypeAlert;
-      break;
-    case JSDIALOGTYPE_CONFIRM:
-      typeName = "confirm";
-      awType = AWJSDialogTypeConfirm;
-      break;
-    case JSDIALOGTYPE_PROMPT:
-      typeName = "prompt";
-      awType = AWJSDialogTypePrompt;
-      break;
-    default:
-      break;
+  AWJSDialogType type = AWJSDialogTypeAlert;
+  const char* typeName = "alert";
+  if (dialog_type == JSDIALOGTYPE_CONFIRM) {
+    type = AWJSDialogTypeConfirm;
+    typeName = "confirm";
+  } else if (dialog_type == JSDIALOGTYPE_PROMPT) {
+    type = AWJSDialogTypePrompt;
+    typeName = "prompt";
   }
   std::fprintf(stderr, "autoweb: js-dialog type=%s message=%s\n", typeName, message_text.ToString().c_str());
-
-  int browserID = browser->GetIdentifier();
-  AWBrowserView* owner = LookupView(browserID);
-  id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
-      [delegate respondsToSelector:@selector(browserView:
-                                       handleJSDialogOfType:originURL:message:defaultPrompt:completion:)]) {
-    auto state = std::make_shared<PendingJSDialog>();
-    state->callback = callback;
-    state->cancel_accept = false;
-    TrackPendingJSDialog(browserID, state);
-
-    CefRefPtr<AWClient> selfClient(this);
-    AWJSDialogCompletion completion = ^(BOOL accept, NSString* _Nullable promptInput) {
-      CefRefPtr<CefJSDialogCallback> cb;
-      {
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (state->resolved) {
-          return;
-        }
-        state->resolved = true;
-        cb = std::move(state->callback);
-      }
-      selfClient->UntrackPendingJSDialog(browserID, state);
-      if (cb) {
-        cb->Continue(accept ? true : false, promptInput ? CefString(promptInput.UTF8String) : CefString());
-      }
-    };
-
-    BOOL handled = [delegate browserView:owner
-                    handleJSDialogOfType:awType
-                               originURL:NSStringFromCef(origin_url)
-                                 message:NSStringFromCef(message_text)
-                           defaultPrompt:NSStringFromCef(default_prompt_text)
-                              completion:completion];
-    if (handled) {
-      return true;
-    }
-
-    UntrackPendingJSDialog(browserID, state);
-    bool alreadyResolved = false;
-    {
-      std::lock_guard<std::mutex> lock(state->mu);
-      alreadyResolved = state->resolved;
-      state->resolved = true;
-      state->callback = nullptr;
-    }
-    if (alreadyResolved) {
-      return true;
-    }
+  if (DispatchJSDialog(browser, type, NSStringFromCef(origin_url), NSStringFromCef(message_text),
+                       NSStringFromCef(default_prompt_text), callback, false)) {
+    return true;
   }
-
   // Never show a native modal dialog; auto-dismiss safely when unhandled.
   if (dialog_type == JSDIALOGTYPE_ALERT) {
     suppress_message = true;
@@ -400,59 +309,12 @@ bool AWClient::OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser,
                                     bool is_reload,
                                     CefRefPtr<CefJSDialogCallback> callback) {
   std::fprintf(stderr, "autoweb: js-dialog type=beforeunload\n");
-
-  int browserID = browser->GetIdentifier();
-  AWBrowserView* owner = LookupView(browserID);
-  id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
-      [delegate respondsToSelector:@selector(browserView:
-                                       handleJSDialogOfType:originURL:message:defaultPrompt:completion:)]) {
-    auto state = std::make_shared<PendingJSDialog>();
-    state->callback = callback;
-    state->cancel_accept = true;
-    TrackPendingJSDialog(browserID, state);
-
-    CefRefPtr<AWClient> selfClient(this);
-    AWJSDialogCompletion completion = ^(BOOL accept, NSString* _Nullable promptInput) {
-      CefRefPtr<CefJSDialogCallback> cb;
-      {
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (state->resolved) {
-          return;
-        }
-        state->resolved = true;
-        cb = std::move(state->callback);
-      }
-      selfClient->UntrackPendingJSDialog(browserID, state);
-      if (cb) {
-        cb->Continue(accept ? true : false, promptInput ? CefString(promptInput.UTF8String) : CefString());
-      }
-    };
-
-    NSString* originURL = owner.currentURL ?: @"";
-    BOOL handled = [delegate browserView:owner
-                    handleJSDialogOfType:AWJSDialogTypeBeforeUnload
-                               originURL:originURL
-                                 message:NSStringFromCef(message_text)
-                           defaultPrompt:@""
-                              completion:completion];
-    if (handled) {
-      return true;
-    }
-
-    UntrackPendingJSDialog(browserID, state);
-    bool alreadyResolved = false;
-    {
-      std::lock_guard<std::mutex> lock(state->mu);
-      alreadyResolved = state->resolved;
-      state->resolved = true;
-      state->callback = nullptr;
-    }
-    if (alreadyResolved) {
-      return true;
-    }
+  CefRefPtr<CefFrame> mainFrame = browser->GetMainFrame();
+  NSString* originURL = mainFrame ? NSStringFromCef(mainFrame->GetURL()) : @"";
+  if (DispatchJSDialog(browser, AWJSDialogTypeBeforeUnload, originURL, NSStringFromCef(message_text), @"", callback,
+                       true)) {
+    return true;
   }
-
   // Allow navigation/close to proceed without blocking on a native confirmation sheet.
   callback->Continue(true, CefString());
   return true;
@@ -477,8 +339,7 @@ bool AWClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
                              bool* no_javascript_access) {
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (!owner || !delegate ||
-      ![delegate respondsToSelector:@selector(browserView:createPopupViewForURL:userGesture:)]) {
+  if (!owner || ![delegate respondsToSelector:@selector(browserView:createPopupViewForURL:userGesture:)]) {
     // Cancel unmanaged popups so background/ad popups never spawn OS windows or steal focus.
     return true;
   }
@@ -489,6 +350,7 @@ bool AWClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
   if (!popupView) {
     return true;
   }
+  pending_popups_[{browser->GetIdentifier(), popup_id}] = popupView;
 
   NSRect bounds = popupView.bounds;
   int width = bounds.size.width > 0 ? static_cast<int>(bounds.size.width) : 800;
@@ -500,18 +362,30 @@ bool AWClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
   return false;
 }
 
+void AWClient::OnBeforePopupAborted(CefRefPtr<CefBrowser> browser, int popup_id) {
+  auto it = pending_popups_.find({browser->GetIdentifier(), popup_id});
+  if (it == pending_popups_.end()) {
+    return;
+  }
+  AWBrowserView* popupView = it->second;
+  pending_popups_.erase(it);
+  std::fprintf(stderr, "autoweb: popup-aborted opener=%d popup=%d\n", browser->GetIdentifier(), popup_id);
+  // The delegate already made a tab for the popup; closing the view lets that tab finish closing.
+  [popupView removeFromSuperview];
+  [popupView handleWillClose];
+}
+
 void AWClient::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
   browsers_.push_back(browser);
   NSView* view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
   AWBrowserView* owner = OwnerView(view);
-  if (owner) {
-    RegisterView(browser->GetIdentifier(), owner);
-    [owner attachBrowser:browser];
-    id<AWBrowserViewDelegate> delegate = owner.delegate;
-    if (delegate && [delegate respondsToSelector:@selector(browserViewDidAttach:)]) {
-      [delegate browserViewDidAttach:owner];
-    }
+  if (!owner) {
+    return;
   }
+  UntrackPendingView(owner);
+  std::erase_if(pending_popups_, [owner](const auto& entry) { return entry.second == owner; });
+  views_[browser->GetIdentifier()] = owner;
+  [owner attachBrowser:browser];
 }
 
 bool AWClient::DoClose(CefRefPtr<CefBrowser> browser) {
@@ -532,9 +406,9 @@ void AWClient::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
   int browserID = browser->GetIdentifier();
   CancelPendingJSDialogs(browserID);
   AWBrowserView* owner = LookupView(browserID);
-  UnregisterView(browserID);
   browsers_.remove_if([&](const CefRefPtr<CefBrowser>& b) { return b->IsSame(browser); });
   [owner handleWillClose];
+  views_.erase(browserID);
   // Only quit the message loop during application shutdown, not when closing an individual tab.
   if (closing_ && browsers_.empty()) {
     CefQuitMessageLoop();
@@ -546,14 +420,12 @@ void AWClient::OnLoadingStateChange(CefRefPtr<CefBrowser> browser,
                                     bool canGoBack,
                                     bool canGoForward) {
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
-  BOOL loading = isLoading ? YES : NO;
-  BOOL back = canGoBack ? YES : NO;
-  BOOL forward = canGoForward ? YES : NO;
-  [owner updateLoadingState:loading canGoBack:back canGoForward:forward];
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
-      [delegate respondsToSelector:@selector(browserView:loadingStateDidChange:canGoBack:canGoForward:)]) {
-    [delegate browserView:owner loadingStateDidChange:loading canGoBack:back canGoForward:forward];
+  if (owner && [delegate respondsToSelector:@selector(browserView:loadingStateDidChange:canGoBack:canGoForward:)]) {
+    [delegate browserView:owner
+        loadingStateDidChange:(isLoading ? YES : NO)
+                    canGoBack:(canGoBack ? YES : NO)
+                 canGoForward:(canGoForward ? YES : NO)];
   }
 }
 
@@ -563,12 +435,10 @@ void AWClient::OnLoadStart(CefRefPtr<CefBrowser> browser,
   if (!frame || !frame->IsMain()) {
     return;
   }
-  NSString* urlString = NSStringFromCef(frame->GetURL());
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
-  [owner updateURL:urlString];
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate && [delegate respondsToSelector:@selector(browserView:didStartLoadingURL:)]) {
-    [delegate browserView:owner didStartLoadingURL:urlString];
+  if (owner && [delegate respondsToSelector:@selector(browserView:didStartLoadingURL:)]) {
+    [delegate browserView:owner didStartLoadingURL:NSStringFromCef(frame->GetURL())];
   }
 }
 
@@ -578,12 +448,10 @@ void AWClient::OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> fram
   }
   std::fprintf(stderr, "autoweb: load-end browser=%d status=%d url=%s\n", browser->GetIdentifier(), httpStatusCode,
                frame->GetURL().ToString().c_str());
-  NSString* urlString = NSStringFromCef(frame->GetURL());
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
-  [owner updateURL:urlString];
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate && [delegate respondsToSelector:@selector(browserView:didFinishLoadingURL:httpStatusCode:)]) {
-    [delegate browserView:owner didFinishLoadingURL:urlString httpStatusCode:httpStatusCode];
+  if (owner && [delegate respondsToSelector:@selector(browserView:didFinishLoadingURL:httpStatusCode:)]) {
+    [delegate browserView:owner didFinishLoadingURL:NSStringFromCef(frame->GetURL()) httpStatusCode:httpStatusCode];
   }
 }
 
@@ -599,8 +467,7 @@ void AWClient::OnLoadError(CefRefPtr<CefBrowser> browser,
   }
   AWBrowserView* owner = LookupView(browser->GetIdentifier());
   id<AWBrowserViewDelegate> delegate = owner.delegate;
-  if (owner && delegate &&
-      [delegate respondsToSelector:@selector(browserView:didFailLoadingURL:errorCode:errorText:)]) {
+  if (owner && [delegate respondsToSelector:@selector(browserView:didFailLoadingURL:errorCode:errorText:)]) {
     [delegate browserView:owner
         didFailLoadingURL:NSStringFromCef(failedUrl)
                 errorCode:static_cast<NSInteger>(errorCode)
@@ -616,72 +483,44 @@ bool AWClient::GetAuthCredentials(CefRefPtr<CefBrowser> browser,
                                   const CefString& realm,
                                   const CefString& scheme,
                                   CefRefPtr<CefAuthCallback> callback) {
-  // GetAuthCredentials runs on CEF's IO thread; look up the view under lock and dispatch delegate calls to main.
-  AWBrowserView* owner = LookupView(browser->GetIdentifier());
-  if (!owner) {
-    callback->Cancel();
-    return true;
-  }
-
-  NSString* hostStr = NSStringFromCef(host);
-  NSInteger portVal = static_cast<NSInteger>(port);
-  NSString* realmStr = NSStringFromCef(realm);
-  NSString* schemeStr = NSStringFromCef(scheme);
-  BOOL isProxyVal = isProxy ? YES : NO;
-
+  // CEF calls this on its IO thread, and views_ belongs to the UI thread: look the view up there.
+  int browserID = browser->GetIdentifier();
+  NSString* hostString = NSStringFromCef(host);
+  NSString* realmString = NSStringFromCef(realm);
+  NSString* schemeString = NSStringFromCef(scheme);
+  CefRefPtr<AWClient> client(this);
   dispatch_async(dispatch_get_main_queue(), ^{
+    AWBrowserView* owner = client->LookupView(browserID);
     id<AWBrowserViewDelegate> delegate = owner.delegate;
-    if (!delegate ||
+    if (!owner ||
         ![delegate respondsToSelector:@selector(browserView:handleAuthForHost:port:realm:scheme:isProxy:completion:)]) {
       callback->Cancel();
       return;
     }
-
-    auto state = std::make_shared<PendingAuth>();
-    state->callback = callback;
-
+    auto pending = std::make_shared<OneShotCallback<CefAuthCallback>>(callback);
     AWAuthCompletion completion = ^(NSString* _Nullable username, NSString* _Nullable password) {
-      CefRefPtr<CefAuthCallback> cb;
-      {
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (state->resolved) {
-          return;
-        }
-        state->resolved = true;
-        cb = std::move(state->callback);
-      }
+      CefRefPtr<CefAuthCallback> cb = pending->Take();
       if (!cb) {
         return;
       }
-      if (username != nil) {
+      if (username) {
         cb->Continue(username.UTF8String, password ? password.UTF8String : "");
       } else {
         cb->Cancel();
       }
     };
-
-    BOOL handled = [delegate browserView:owner
-                       handleAuthForHost:hostStr
-                                    port:portVal
-                                   realm:realmStr
-                                  scheme:schemeStr
-                                 isProxy:isProxyVal
-                              completion:completion];
-    if (!handled) {
-      CefRefPtr<CefAuthCallback> cb;
-      {
-        std::lock_guard<std::mutex> lock(state->mu);
-        if (!state->resolved) {
-          state->resolved = true;
-          cb = std::move(state->callback);
-        }
-      }
-      if (cb) {
+    if (![delegate browserView:owner
+             handleAuthForHost:hostString
+                          port:port
+                         realm:realmString
+                        scheme:schemeString
+                       isProxy:(isProxy ? YES : NO)
+                    completion:completion]) {
+      if (auto cb = pending->Take()) {
         cb->Cancel();
       }
     }
   });
-
   // Always return true so Chromium never pops a native authentication sheet.
   return true;
 }

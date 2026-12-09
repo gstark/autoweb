@@ -1,38 +1,72 @@
 #pragma once
 
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#import "CEFBridge.h"
 
 #include "include/cef_client.h"
 
-@class AWBrowserView;
+// CEF needs exactly one answer per dialog or auth callback, and a delegate may answer late, twice, or never.
+template <typename Callback>
+class OneShotCallback {
+ public:
+  explicit OneShotCallback(CefRefPtr<Callback> callback) : callback_(std::move(callback)) {}
+
+  // The callback the first time, then nullptr. Completions may run off the UI thread, so this locks.
+  CefRefPtr<Callback> Take() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return std::move(callback_);
+  }
+
+  bool Answered() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return !callback_;
+  }
+
+ private:
+  std::mutex mu_;
+  CefRefPtr<Callback> callback_;
+};
 
 // One client serves every browser. It keeps the open browsers so that terminate: can close them and the message
-// loop can quit after the last one is gone.
+// loop can quit after the last one is gone. Every member is touched only on the UI thread, which is the main thread.
 class AWClient : public CefClient,
                  public CefDialogHandler,
                  public CefDisplayHandler,
                  public CefDownloadHandler,
                  public CefFindHandler,
                  public CefFocusHandler,
+                 public CefInputHandler,
                  public CefJSDialogHandler,
                  public CefLifeSpanHandler,
                  public CefLoadHandler,
                  public CefRequestHandler {
  public:
   static CefRefPtr<AWClient> Shared();
+  // Drops every browser and view reference and the shared client. Call it right before CefShutdown, so no CEF
+  // reference is released after CEF is gone.
+  static void Shutdown();
 
   // Asks every browser to close. The message loop quits in OnBeforeClose of the last one.
   void CloseAllBrowsers();
+
+  // Holds a view whose browser CreateBrowser has posted, until OnAfterCreated. Swift may drop the view first (an
+  // unload right after a load); CEF still needs it to host the browser and close it.
+  void TrackPendingView(AWBrowserView* view);
+  void UntrackPendingView(AWBrowserView* view);
 
   CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
+  CefRefPtr<CefInputHandler> GetInputHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
@@ -51,11 +85,6 @@ class AWClient : public CefClient,
   // CefDisplayHandler
   void OnAddressChange(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, const CefString& url) override;
   void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) override;
-  bool OnConsoleMessage(CefRefPtr<CefBrowser> browser,
-                        cef_log_severity_t level,
-                        const CefString& message,
-                        const CefString& source,
-                        int line) override;
 
   // CefDownloadHandler
   bool OnBeforeDownload(CefRefPtr<CefBrowser> browser,
@@ -76,6 +105,11 @@ class AWClient : public CefClient,
 
   // CefFocusHandler
   bool OnSetFocus(CefRefPtr<CefBrowser> browser, FocusSource source) override;
+
+  // CefInputHandler
+  bool OnKeyboardEvent(CefRefPtr<CefBrowser> browser,
+                       const CefKeyboardInputEvent& event,
+                       const CefInputEventContext& context) override;
 
   // CefJSDialogHandler
   bool OnJSDialog(CefRefPtr<CefBrowser> browser,
@@ -105,6 +139,7 @@ class AWClient : public CefClient,
                      CefBrowserSettings& settings,
                      CefRefPtr<CefDictionaryValue>& extra_info,
                      bool* no_javascript_access) override;
+  void OnBeforePopupAborted(CefRefPtr<CefBrowser> browser, int popup_id) override;
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override;
   bool DoClose(CefRefPtr<CefBrowser> browser) override;
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override;
@@ -133,33 +168,33 @@ class AWClient : public CefClient,
                           CefRefPtr<CefAuthCallback> callback) override;
 
  private:
-  struct WeakViewBox {
-    __weak AWBrowserView* view = nil;
-  };
-
   struct PendingJSDialog {
-    std::mutex mu;
-    CefRefPtr<CefJSDialogCallback> callback;
-    bool resolved = false;
-    bool cancel_accept = false;
+    PendingJSDialog(CefRefPtr<CefJSDialogCallback> callback, bool cancel_accept)
+        : callback(std::move(callback)), cancel_accept(cancel_accept) {}
+    OneShotCallback<CefJSDialogCallback> callback;
+    // What a dialog cancelled by a reset or a close answers: true lets a beforeunload close proceed.
+    const bool cancel_accept;
   };
 
-  void RegisterView(int browser_id, AWBrowserView* view);
-  void UnregisterView(int browser_id);
   AWBrowserView* LookupView(int browser_id);
-
-  void TrackPendingJSDialog(int browser_id, const std::shared_ptr<PendingJSDialog>& dialog);
-  void UntrackPendingJSDialog(int browser_id, const std::shared_ptr<PendingJSDialog>& dialog);
+  bool DispatchJSDialog(CefRefPtr<CefBrowser> browser,
+                        AWJSDialogType type,
+                        NSString* origin_url,
+                        NSString* message,
+                        NSString* default_prompt,
+                        CefRefPtr<CefJSDialogCallback> callback,
+                        bool cancel_accept);
   void CancelPendingJSDialogs(int browser_id);
 
   std::list<CefRefPtr<CefBrowser>> browsers_;
   bool closing_ = false;
 
-  // Guarded because GetAuthCredentials reads this map on CEF's IO thread while UI lifecycle callbacks mutate it.
-  std::mutex views_mu_;
-  std::unordered_map<int, WeakViewBox> views_;
+  // Strong: a view lives until CEF's OnBeforeClose for its browser, whatever Swift drops before then.
+  std::unordered_map<int, AWBrowserView*> views_;
+  std::vector<AWBrowserView*> pending_views_;
+  // Popup host views by (opener browser id, popup id), until OnAfterCreated or OnBeforePopupAborted.
+  std::map<std::pair<int, int>, AWBrowserView*> pending_popups_;
 
-  std::mutex dialogs_mu_;
   std::unordered_map<int, std::vector<std::shared_ptr<PendingJSDialog>>> pending_js_dialogs_;
 
   IMPLEMENT_REFCOUNTING(AWClient);
