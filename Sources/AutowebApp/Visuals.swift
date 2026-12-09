@@ -8,12 +8,15 @@ struct ViewportEmulation {
     var height: Int?
     var device: String?
     var colorScheme: String?
+    var reducedMotion: String?
+    var timezone: String?
+    var locale: String?
+    var userAgent: String?
 }
 
-/// `screenshot`, `pdf`, and `viewport` (`get`, `resize`/`set`, `emulate`). All run through CDP so they never
-/// activate Autoweb or raise its window.
+/// `screenshot`, `pdf`, `viewport` (`get`, `resize`/`set`, `emulate`), and `permissions` (`grant`, `reset`).
+/// All run through CDP so they never activate Autoweb or raise its window.
 extension Browser {
-    private static let iphoneUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     func screenshot(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
@@ -176,6 +179,18 @@ extension Browser {
             if let device = session.emulation.device {
                 lines.append("- Device: \(device)")
             }
+            if let reducedMotion = session.emulation.reducedMotion {
+                lines.append("- Reduced motion: \(reducedMotion)")
+            }
+            if let timezone = session.emulation.timezone {
+                lines.append("- Timezone: \(timezone)")
+            }
+            if let locale = session.emulation.locale {
+                lines.append("- Locale: \(locale)")
+            }
+            if let userAgent = session.emulation.userAgent {
+                lines.append("- User agent: \(userAgent)")
+            }
             return Response(ok: true, sections: [Section("Viewport", lines.joined(separator: "\n"), format: .fields)] + (await context(tab, in: workspace)))
 
         case "viewport resize":
@@ -195,59 +210,136 @@ extension Browser {
             return Response(ok: true, sections: [.result("resized viewport to \(width)x\(height)")] + (await context(tab, in: workspace)))
 
         case "viewport emulate":
-            guard request.options["color-scheme"] != nil || request.options["device"] != nil else {
-                throw Failure("use: autoweb viewport emulate [--color-scheme dark|light|auto] [--device iphone|off]")
+            let hasAny = request.options["color-scheme"] != nil
+                || request.options["device"] != nil
+                || request.options["timezone"] != nil
+                || request.options["locale"] != nil
+                || request.options["reduced-motion"] != nil
+                || request.options["user-agent"] != nil
+            guard hasAny else {
+                throw Failure("use: autoweb viewport emulate [--device iphone|ipad|pixel|desktop|off] [--color-scheme dark|light|auto] [--reduced-motion reduce|no-preference|auto] [--timezone <iana|auto>] [--locale <bcp47|auto>] [--user-agent <ua|auto>]")
             }
-            // Both options are checked before any change, so a bad one leaves the tab as it was.
-            let device = try request.options["device"].map { raw -> String in
-                let value = raw.lowercased()
-                guard ["iphone", "off"].contains(value) else { throw Failure("--device must be iphone or off") }
-                return value
-            }
-            let colorScheme = try request.options["color-scheme"].map { raw -> String in
-                let value = raw.lowercased()
-                guard ["dark", "light", "auto"].contains(value) else { throw Failure("--color-scheme must be dark, light, or auto") }
-                return value
-            }
+            // All options are checked before any change, so a bad one leaves the tab as it was.
+            let device = try request.options["device"].map(EmulationPresets.device)
+            let colorScheme = try request.options["color-scheme"].map(EmulationPresets.colorScheme)
+            let reducedMotion = try request.options["reduced-motion"].map(EmulationPresets.reducedMotion)
+            let timezone: String?? = try request.options["timezone"].map(EmulationPresets.timezone)
+            let locale: String?? = try request.options["locale"].map(EmulationPresets.locale)
+            let userAgent: String?? = try request.options["user-agent"].map(EmulationPresets.userAgent)
+
             var actions: [String] = []
-            if device == "iphone" {
+            if case .preset(let preset) = device {
                 _ = try await session.cdp.send("Emulation.setDeviceMetricsOverride", [
-                    "width": 390,
-                    "height": 844,
-                    "deviceScaleFactor": 3,
-                    "mobile": true,
+                    "width": preset.width,
+                    "height": preset.height,
+                    "deviceScaleFactor": preset.deviceScaleFactor,
+                    "mobile": preset.mobile,
                 ])
-                _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", [
-                    "enabled": true,
-                    "maxTouchPoints": 5,
-                ])
-                _ = try await session.cdp.send("Emulation.setUserAgentOverride", [
-                    "userAgent": Self.iphoneUserAgent,
-                    "platform": "iPhone",
-                ])
-                session.emulation.device = "iphone"
-                session.emulation.width = 390
-                session.emulation.height = 844
-                actions.append("device=iphone (390x844 @3x)")
-            } else if device == "off" {
+                if preset.touch {
+                    _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", [
+                        "enabled": true,
+                        "maxTouchPoints": preset.maxTouchPoints,
+                    ])
+                } else {
+                    _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", ["enabled": false])
+                }
+                if userAgent == nil {
+                    var uaParams: JSONObject = ["userAgent": preset.userAgent]
+                    if let platform = preset.platform {
+                        uaParams["platform"] = platform
+                    }
+                    _ = try await session.cdp.send("Emulation.setUserAgentOverride", uaParams)
+                    session.emulation.userAgent = nil
+                }
+                session.emulation.device = preset.name
+                session.emulation.width = preset.width
+                session.emulation.height = preset.height
+                actions.append("device=\(preset.name) (\(preset.width)x\(preset.height) @\(Self.number(preset.deviceScaleFactor))x)")
+            } else if case .off = device {
                 _ = try await session.cdp.send("Emulation.clearDeviceMetricsOverride")
                 _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", ["enabled": false])
-                _ = try await session.cdp.send("Emulation.setUserAgentOverride", ["userAgent": ""])
+                if userAgent == nil {
+                    _ = try await session.cdp.send("Emulation.setUserAgentOverride", ["userAgent": ""])
+                    session.emulation.userAgent = nil
+                }
                 session.emulation.device = nil
                 session.emulation.width = nil
                 session.emulation.height = nil
                 actions.append("device=off")
             }
-            if let colorScheme {
-                let features: [JSONObject] = colorScheme == "auto" ? [] : [["name": "prefers-color-scheme", "value": colorScheme]]
+            if colorScheme != nil || reducedMotion != nil {
+                let nextColorScheme = colorScheme != nil ? colorScheme?.cdpValue : session.emulation.colorScheme
+                let nextReducedMotion = reducedMotion != nil ? reducedMotion?.cdpValue : session.emulation.reducedMotion
+                let features: [JSONObject] = EmulationPresets.emulatedMediaFeatures(
+                    colorScheme: nextColorScheme,
+                    reducedMotion: nextReducedMotion
+                ).map { $0 as JSONObject }
                 _ = try await session.cdp.send("Emulation.setEmulatedMedia", ["features": features])
-                session.emulation.colorScheme = colorScheme == "auto" ? nil : colorScheme
-                actions.append("color-scheme=\(colorScheme)")
+                session.emulation.colorScheme = nextColorScheme
+                session.emulation.reducedMotion = nextReducedMotion
+                if let colorScheme { actions.append("color-scheme=\(colorScheme.rawValue)") }
+                if let reducedMotion { actions.append("reduced-motion=\(reducedMotion.rawValue)") }
+            }
+            if let tzOverride = timezone {
+                _ = try await session.cdp.send("Emulation.setTimezoneOverride", ["timezoneId": tzOverride ?? ""])
+                session.emulation.timezone = tzOverride
+                actions.append("timezone=\(tzOverride ?? "auto")")
+            }
+            if let locOverride = locale {
+                _ = try await session.cdp.send("Emulation.setLocaleOverride", ["locale": locOverride ?? ""])
+                session.emulation.locale = locOverride
+                actions.append("locale=\(locOverride ?? "auto")")
+            }
+            if let uaOverride = userAgent {
+                _ = try await session.cdp.send("Emulation.setUserAgentOverride", ["userAgent": uaOverride ?? ""])
+                session.emulation.userAgent = uaOverride
+                actions.append("user-agent=\(uaOverride ?? "auto")")
             }
             return Response(ok: true, sections: [.result("emulating " + actions.joined(separator: ", "))] + (await context(tab, in: workspace)))
 
         default:
             throw Failure("unknown viewport command '\(request.command)'")
+        }
+    }
+
+    func permissions(_ request: Request) async throws -> Response {
+        let (workspace, tab) = try currentTab(request)
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
+
+        switch request.command {
+        case "permissions grant":
+            let cdpPermissions = try EmulationPresets.cdpPermissions(request.args)
+            let origin: String
+            if let rawOrigin = request.options["origin"] {
+                origin = try EmulationPresets.origin(from: rawOrigin)
+            } else {
+                do {
+                    origin = try EmulationPresets.origin(from: tab.url)
+                } catch {
+                    throw Failure("no page origin to grant permissions to; pass --origin <url> or open a page first")
+                }
+            }
+            _ = try await session.cdp.send("Browser.grantPermissions", [
+                "permissions": cdpPermissions,
+                "origin": origin,
+            ])
+            var seen: Set<String> = []
+            let granted = request.args.compactMap { raw -> String? in
+                let normalized = raw
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .replacingOccurrences(of: "_", with: "-")
+                return seen.insert(normalized).inserted ? normalized : nil
+            }
+            return Response(ok: true, sections: [.result("granted \(granted.joined(separator: ", ")) for \(origin)")] + (await context(tab, in: workspace)))
+
+        case "permissions reset":
+            _ = try await session.cdp.send("Browser.resetPermissions")
+            return Response(ok: true, sections: [.result("reset permissions for profile \(workspace.profileLabel)")] + (await context(tab, in: workspace)))
+
+        default:
+            throw Failure("unknown permissions command '\(request.command)'")
         }
     }
 

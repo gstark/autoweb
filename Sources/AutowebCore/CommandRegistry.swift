@@ -22,6 +22,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
     case reqHeaders = "req-headers", reqBody = "req-body", resHeaders = "res-headers", resBody = "res-body"
     case status, body, contentType = "content-type", removeHeader = "remove-header"
     case twoX = "2x", format, singlePage = "single-page", colorScheme = "color-scheme", device, hide, global
+    case timezone, locale, reducedMotion = "reduced-motion", userAgent = "user-agent", origin
     case accuracy, kind, rp, dest
     case port, service, token, allowUser = "allow-user"
     case baseline, diffOut = "diff-out"
@@ -74,7 +75,12 @@ public enum OptionKey: String, CaseIterable, Sendable {
         case .format: OptionSpec(self, value: "format", "output format (screenshot: png|jpeg; pdf: A4|Letter|Legal)")
         case .singlePage: OptionSpec(self, "fit the page onto a single PDF page")
         case .colorScheme: OptionSpec(self, value: "mode", "emulate prefers-color-scheme: dark, light, or auto")
-        case .device: OptionSpec(self, value: "preset", "emulate a device preset: iphone or off")
+        case .device: OptionSpec(self, value: "preset", "emulate a device preset: iphone, ipad, pixel, desktop, or off")
+        case .timezone: OptionSpec(self, value: "iana|auto", "emulate an IANA timezone (e.g. America/New_York), or auto to reset")
+        case .locale: OptionSpec(self, value: "bcp47|auto", "emulate a BCP 47 locale (e.g. fr-FR), or auto to reset")
+        case .reducedMotion: OptionSpec(self, value: "mode", "emulate prefers-reduced-motion: reduce, no-preference, or auto")
+        case .userAgent: OptionSpec(self, value: "ua|auto", "override the User-Agent string, or auto to reset")
+        case .origin: OptionSpec(self, value: "url", "origin URL to grant permissions to (default: current tab's origin)")
         case .hide: OptionSpec(self, "close the Dashboard")
         case .global: OptionSpec(self, "act on the global settings instead of the workspace's or profile's")
         case .accuracy: OptionSpec(self, value: "meters", "how far the reported position may be off (default 10)")
@@ -255,7 +261,11 @@ public enum CommandRegistry {
         CommandSpec("dialog status", "describe the open dialog, if any"),
         CommandSpec("viewport get", "the tab's viewport size and emulation"),
         CommandSpec("viewport resize", "<width> <height>", "resize the tab's viewport (alias: viewport set)", args: 2...2),
-        CommandSpec("viewport emulate", "emulate a color scheme or device", options: [.colorScheme, .device]),
+        CommandSpec("viewport emulate", "emulate a device, color scheme, reduced motion, timezone, locale, or user agent",
+                    options: [.colorScheme, .device, .timezone, .locale, .reducedMotion, .userAgent]),
+        CommandSpec("permissions grant", "<permission>...", "grant browser permissions for an origin (geolocation, notifications, clipboard-read, camera, microphone, ...)",
+                    atLeast: 1, options: [.origin]),
+        CommandSpec("permissions reset", "reset all granted browser permissions for the profile"),
         CommandSpec("config get", "<key>", "a setting's value and where it comes from (workspace, profile, global or default)",
                     args: 1...1),
         CommandSpec("config set", "<key> <value>", "set a setting for the workspace (-w), a profile (-p) or --global",
@@ -311,6 +321,7 @@ public enum CommandRegistry {
         "state": "Playwright storage state",
         "dialog": "JavaScript dialogs",
         "viewport": "the tab's viewport",
+        "permissions": "grant or reset browser permissions for the profile",
         "config": "settings: workspace > profile > global > default",
         "clipboard": "the workspace's own clipboard, apart from the Mac's",
         "adblock": "per-workspace ad and tracker blocking (config set adblock on)",

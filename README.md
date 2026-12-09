@@ -70,8 +70,8 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 
 ### Debugging, mocking, media, and recording
 - **Inspect & mock**: `console list`, `net list`, `net show`, `net export` (HAR 1.2), and glob-based `net mock` for stubbing API responses.
-- **Visuals & exports**: Element or full-page `screenshot` (`--2x`), built-in visual diffs (`screenshot --baseline old.png --diff-out diff.png` reports the changed pixel count and percentage and marks the changed pixels), `pdf`, real Chromium device & color-scheme `viewport emulate`, and 30 fps H.264 demo recordings (`video start`) with animated cursor, click rings, and idle trimming.
-- **Privacy & emulation**: Per-workspace EasyList/uBO `adblock`, fake `geo` location, fake camera/microphone `media` (test pattern or `.mp4`), Playwright `state save|load`, cookie management, and CDP WebAuthn `passkey` management.
+- **Visuals & exports**: Element or full-page `screenshot` (`--2x`), built-in visual diffs (`screenshot --baseline old.png --diff-out diff.png` reports the changed pixel count and percentage and marks the changed pixels), `pdf`, and 30 fps H.264 demo recordings (`video start`) with animated cursor, click rings, and idle trimming.
+- **Privacy & emulation**: Real Chromium `viewport emulate` with device presets (`iphone`, `ipad`, `pixel`, `desktop`, `off`) and `--color-scheme`, `--reduced-motion`, `--timezone`, `--locale`, and `--user-agent` overrides; browser `permissions grant|reset` (`geolocation`, `notifications`, `clipboard-read`, `camera`, `microphone`, and more); per-workspace EasyList/uBO `adblock`, fake `geo` location, fake camera/microphone `media` (test pattern or `.mp4`), Playwright `state save|load`, cookie management, and CDP WebAuthn `passkey` management.
 
 ### Native MCP server (stdio)
 Connect any Model Context Protocol (MCP) client directly to `autoweb mcp` with no external wrapper or Node.js process:
@@ -113,7 +113,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`), `ask`, `dialog accept\|dismiss\|status` |
 | **Files & state** | `upload`, `download`, `cookie`, `storage list\|get\|set\|delete\|clear` (`--scope local\|session`), `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
 | **Debugging & CDP** | `log`, `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
-| **Emulation & media** | `viewport get\|resize\|emulate`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |
+| **Emulation & media** | `viewport get\|resize\|emulate`, `permissions grant\|reset`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |
 | **App & remote** | `ws list\|status\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `mcp`, `serve`, `install`, `update` |
 
 ---

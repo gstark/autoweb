@@ -4,7 +4,7 @@ import Foundation
 // End-to-end verification of CDP-backed commands through the real autoweb CLI:
 // console, net (list/show/export/clear/mock/mocks/unmock), cookie, state (save/load across workspaces), storage, tab clone,
 // screenshot (viewport, element, full-page, 2x, --baseline diff), pdf (A4, single-page), viewport (resize, emulate),
-// and ask (non-activating AskBar resolved by page condition).
+// permissions (grant, reset), and ask (non-activating AskBar resolved by page condition).
 func runCDPSuite(_ args: SuiteArgs) {
     let ctx = SelftestContext(name: "cdp", appPath: args.appPath, appID: args.appID)
     defer { ctx.cleanup() }
@@ -499,7 +499,7 @@ func runCDPSuite(_ args: SuiteArgs) {
     }())
     sample("after-pdf")
 
-    // 8. Viewport: resize 800x600, emulate iphone + dark, then reset off + auto.
+    // 8. Viewport: resize 800x600, emulate device presets (iphone, ipad, pixel, desktop), media & environment overrides, then reset.
     check("cdp-viewport", {
         let resized = cli.run("viewport", "resize", "800", "600")
         guard resized.status == 0 else { return "viewport resize: \(resized.stderr)" }
@@ -518,15 +518,100 @@ func runCDPSuite(_ args: SuiteArgs) {
             return "iphone/dark check failed: dark=\(dark) touch=\(touch) width=\(width)"
         }
 
-        let reset = cli.run("viewport", "emulate", "--device", "off", "--color-scheme", "auto")
-        guard reset.status == 0 else { return "viewport emulate off/auto: \(reset.stderr)" }
+        // Switch to ipad and add reduced-motion without clobbering dark color-scheme.
+        let emuIpad = cli.run("viewport", "emulate", "--device", "ipad", "--reduced-motion", "reduce")
+        guard emuIpad.status == 0 else { return "viewport emulate ipad: \(emuIpad.stderr)" }
+        let ipadWidth = Int(evalRaw("String(innerWidth)")) ?? 0
+        let ipadUA = evalRaw("navigator.userAgent")
+        let darkStill = evalRaw("String(matchMedia('(prefers-color-scheme: dark)').matches)")
+        let reduced = evalRaw("String(matchMedia('(prefers-reduced-motion: reduce)').matches)")
+        guard ipadWidth == 820, ipadUA.contains("iPad"), darkStill == "true", reduced == "true" else {
+            return "ipad/reduced-motion check failed: width=\(ipadWidth) ua=\(ipadUA) dark=\(darkStill) reduced=\(reduced)"
+        }
+
+        // Switch to pixel and set timezone, locale, and custom user-agent.
+        let emuPixel = cli.run("viewport", "emulate", "--device", "pixel",
+                               "--timezone", "Asia/Tokyo", "--locale", "fr-FR",
+                               "--user-agent", "AutowebSelftest/1.0")
+        guard emuPixel.status == 0 else { return "viewport emulate pixel/env: \(emuPixel.stderr)" }
+        let pixelWidth = Int(evalRaw("String(innerWidth)")) ?? 0
+        let tz = evalRaw("Intl.DateTimeFormat().resolvedOptions().timeZone")
+        let loc = evalRaw("Intl.DateTimeFormat().resolvedOptions().locale")
+        let customUA = evalRaw("navigator.userAgent")
+        guard pixelWidth == 412, tz == "Asia/Tokyo", loc.hasPrefix("fr"), customUA == "AutowebSelftest/1.0" else {
+            return "pixel/env check failed: width=\(pixelWidth) tz=\(tz) loc=\(loc) ua=\(customUA)"
+        }
+
+        // Verify viewport get reports all active overrides.
+        let gotEmu = cli.run("--raw", "viewport", "get")
+        guard gotEmu.status == 0,
+              gotEmu.stdout.contains("- Device: pixel"),
+              gotEmu.stdout.contains("- Color scheme: dark"),
+              gotEmu.stdout.contains("- Reduced motion: reduce"),
+              gotEmu.stdout.contains("- Timezone: Asia/Tokyo"),
+              gotEmu.stdout.contains("- Locale: fr-FR"),
+              gotEmu.stdout.contains("- User agent: AutowebSelftest/1.0") else {
+            return "viewport get missing active overrides: \(gotEmu.stdout) \(gotEmu.stderr)"
+        }
+
+        // Desktop preset restores desktop viewport and non-touch state.
+        let emuDesktop = cli.run("viewport", "emulate", "--device", "desktop")
+        guard emuDesktop.status == 0 else { return "viewport emulate desktop: \(emuDesktop.stderr)" }
+        let desktopDims = evalRaw("innerWidth + 'x' + innerHeight")
+        let desktopTouch = Int(evalRaw("String(navigator.maxTouchPoints)")) ?? -1
+        guard desktopDims == "1440x900", desktopTouch == 0 else {
+            return "desktop check failed: dims=\(desktopDims) touch=\(desktopTouch)"
+        }
+
+        // Reset all overrides.
+        let reset = cli.run("viewport", "emulate", "--device", "off", "--color-scheme", "auto",
+                            "--reduced-motion", "auto", "--timezone", "auto", "--locale", "auto", "--user-agent", "auto")
+        guard reset.status == 0 else { return "viewport emulate reset: \(reset.stderr)" }
         let widthAfter = Int(evalRaw("String(innerWidth)")) ?? 0
-        guard widthAfter != 390 else {
-            return "viewport width stayed 390 after --device off"
+        let uaAfter = evalRaw("navigator.userAgent")
+        let gotReset = cli.run("--raw", "viewport", "get")
+        guard widthAfter != 1440,
+              uaAfter != "AutowebSelftest/1.0",
+              !gotReset.stdout.contains("- Device:"),
+              !gotReset.stdout.contains("- Timezone:"),
+              !gotReset.stdout.contains("- Locale:"),
+              !gotReset.stdout.contains("- Reduced motion:"),
+              !gotReset.stdout.contains("- User agent:") else {
+            return "viewport reset incomplete: width=\(widthAfter) ua=\(uaAfter) get=\(gotReset.stdout)"
         }
         return nil
     }())
     sample("after-viewport")
+
+    // 8b. Permissions: grant on current tab origin and explicit --origin, reject unknown names, and reset via CDP.
+    // Note: CEF's CDP Browser.grantPermissions targets CEF's global BrowserContext rather than AWProfile's custom
+    // CefRequestContext, so this verifies the CDP round-trip and CLI behavior without asserting navigator.permissions.query.
+    check("cdp-permissions", {
+        let origin = "http://127.0.0.1:\(server.port)"
+        let granted = cli.run("permissions", "grant", "geolocation", "notifications")
+        guard granted.status == 0,
+              granted.stdout.contains("granted geolocation, notifications for \(origin)") else {
+            return "permissions grant (default origin): status=\(granted.status) out=\(granted.stdout) err=\(granted.stderr)"
+        }
+
+        let explicit = cli.run("permissions", "grant", "clipboard-read", "camera", "--origin", "https://example.com/app")
+        guard explicit.status == 0,
+              explicit.stdout.contains("granted clipboard-read, camera for https://example.com") else {
+            return "permissions grant (--origin): status=\(explicit.status) out=\(explicit.stdout) err=\(explicit.stderr)"
+        }
+
+        let bad = cli.run("permissions", "grant", "not-a-real-permission")
+        guard bad.status != 0, bad.stderr.contains("geolocation") else {
+            return "expected unknown permission to fail listing valid names: status=\(bad.status) stderr=\(bad.stderr)"
+        }
+
+        let reset = cli.run("permissions", "reset")
+        guard reset.status == 0, reset.stdout.contains("reset permissions") else {
+            return "permissions reset: status=\(reset.status) out=\(reset.stdout) err=\(reset.stderr)"
+        }
+        return nil
+    }())
+    sample("after-permissions")
 
     // 9. Ask: non-activating AskBar resolves automatically when page appends DONE_MARKER.
     check("cdp-ask", {

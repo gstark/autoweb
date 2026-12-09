@@ -273,6 +273,8 @@ final class Browser {
         case "pdf": return try await pdf(request)
         case "viewport get", "viewport resize", "viewport emulate":
             return try await viewport(request)
+        case "permissions grant", "permissions reset":
+            return try await permissions(request)
         case "ask": return try await ask(request)
         case "tab new": return try await newTab(request)
         case "tab clone": return try await cloneTab(request)

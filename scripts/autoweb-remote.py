@@ -26,6 +26,7 @@ VALUE_FLAGS = {
     "--color-scheme", "--device", "--accuracy", "--kind", "--rp", "--dest",
     "--port", "--service", "--token", "--allow-user",
     "--baseline", "--diff-out", "--scope",
+    "--timezone", "--locale", "--reduced-motion", "--user-agent", "--origin",
 }
 # LinkInstall.skillFiles
 SKILL_PATHS = {

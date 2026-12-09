@@ -119,8 +119,11 @@ autoweb -w t net unmock
 autoweb -w t screenshot -o bug.png                                  # or screenshot e5, --full-page, --2x
 autoweb -w t screenshot -o now.png --baseline before.png --diff-out diff.png  # visual diff
 autoweb -w t pdf page.pdf --format A4 --single-page
-autoweb -w t viewport emulate --device iphone --color-scheme dark   # real Chromium mobile + touch emulation
-autoweb -w t viewport emulate --device off --color-scheme auto
+autoweb -w t viewport emulate --device iphone --color-scheme dark   # presets: iphone, ipad, pixel, desktop, off
+autoweb -w t viewport emulate --timezone America/New_York --locale fr-FR --reduced-motion reduce --user-agent "MyBot/1.0"
+autoweb -w t viewport emulate --device off --color-scheme auto --reduced-motion auto --timezone auto --locale auto --user-agent auto
+autoweb -w t permissions grant geolocation notifications            # defaults to current tab's origin (or --origin <url>)
+autoweb -w t permissions reset                                      # reset granted permissions for the profile
 autoweb -w t cookie list --domain example.com
 autoweb -w t storage list                                           # this origin's localStorage; --scope session for sessionStorage
 autoweb -w t storage set token --secret-cmd 'pass show api' --scope session   # also get <key>, delete <key>, clear

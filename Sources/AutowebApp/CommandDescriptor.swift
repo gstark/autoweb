@@ -117,6 +117,8 @@ enum CommandDescriptors {
         "viewport get": page(),
         "viewport resize": page(),
         "viewport emulate": page(),
+        "permissions grant": page(),
+        "permissions reset": page(),
         "net list": page(),
         "net show": page(),
         "net export": page(),
