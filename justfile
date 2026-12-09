@@ -10,6 +10,37 @@ debug:
 release:
     scripts/build.sh
 
+# Builds and installs Autoweb.app (release or debug) to /Applications and links the CLI.
+install config="release":
+    #!/bin/sh
+    set -eu
+    case "{{config}}" in
+        release) src="build/Autoweb.app" ;;
+        debug)   src="build/debug/Autoweb.app" ;;
+        *) echo "install: config must be release or debug, not '{{config}}'" >&2; exit 2 ;;
+    esac
+    CONFIG="{{config}}" scripts/build.sh
+    dest="/Applications/Autoweb.app"
+    if /usr/bin/pgrep -f "$dest/Contents/MacOS/Autoweb" >/dev/null 2>&1; then
+        if [ -x "$dest/Contents/Helpers/autoweb" ]; then
+            "$dest/Contents/Helpers/autoweb" quit >/dev/null 2>&1 || true
+        fi
+        /usr/bin/pkill -TERM -f "$dest/Contents/MacOS/Autoweb" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            /usr/bin/pgrep -f "$dest/Contents/MacOS/Autoweb" >/dev/null 2>&1 || break
+            /bin/sleep 0.3
+        done
+    fi
+    /bin/rm -rf "$dest"
+    /usr/bin/ditto "$src" "$dest"
+    if [ -w /usr/local/bin ]; then
+        cli_dest="/usr/local/bin/autoweb"
+    else
+        cli_dest="$HOME/.local/bin/autoweb"
+    fi
+    "$dest/Contents/Helpers/autoweb" install cli --dest "$cli_dest"
+    echo "Installed {{config}} build to $dest (CLI linked at $cli_dest)"
+
 # Builds the signed release DMG. Arguments go to scripts/release.sh, e.g. `just dmg --dry-run`.
 dmg *args:
     scripts/release.sh {{args}}
