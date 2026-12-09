@@ -209,8 +209,13 @@ final class Tab {
     private(set) var askMessage: String?
     /// A site's HTTP login waiting for the person (the login bar).
     private(set) var loginChallenge: LoginChallenge?
-    /// Whether the page asks for a sign-in, from the last probe after a page command; cleared when a load starts.
-    @ObservationIgnored var loginVerdict = LoginVerdict.none
+    /// Whether the page asks for a sign-in, from the last probe after a load, an in-page move or a page command;
+    /// cleared when a load starts. The sidebar's 1Password button shows it.
+    var loginVerdict = LoginVerdict.none
+    /// The pending probe after a load or an in-page move; a newer one replaces it.
+    @ObservationIgnored var loginProbe: Task<Void, Never>?
+    /// Called when a load finishes or the URL changes without a load, so the page can be probed for a sign-in.
+    @ObservationIgnored var onPageSettled: ((Tab) -> Void)?
     /// The main frame's HTTP status from its last finished load; nil before one or after a load starts.
     @ObservationIgnored var httpStatus: Int?
 
@@ -506,6 +511,7 @@ final class Tab {
             loadFailure = nil
             loadOutcome = outcome
             loaded.fire(outcome)
+            onPageSettled?(self)
         }
     }
 
@@ -522,6 +528,8 @@ final class Tab {
     fileprivate func urlChanged(_ url: String) {
         self.url = url
         onChange?()
+        // A sign-in flow such as Google's moves from the email step to the password step without a load.
+        if !isLoading { onPageSettled?(self) }
     }
     fileprivate func didFinishLoadingURL(_ url: String, status: Int) {
         self.url = url

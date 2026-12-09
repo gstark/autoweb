@@ -10,8 +10,11 @@ struct SidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             controls
-            AddressPill(model: model) { window.openAddressPalette(newTab: false) }
-                .padding(.horizontal, 10).padding(.bottom, 8)
+            HStack(spacing: 4) {
+                AddressPill(model: model) { window.openAddressPalette(newTab: false) }
+                OnePasswordButton(tab: model.displayedTab) { window.autofillWithOnePassword(nil) }
+            }
+            .padding(.horizontal, 10).padding(.bottom, 8)
             if let problem = model.workspacesProblem {
                 WorkspacesWarning(text: problem) { model.workspacesProblem = nil }
                     .padding(.horizontal, 10).padding(.bottom, 8)
@@ -134,6 +137,30 @@ private struct AddressPill: View {
         guard let components = URLComponents(string: url), let host = components.host, !host.isEmpty else { return url }
         let path = components.path == "/" ? "" : components.path
         return host + path
+    }
+}
+
+/// Opens the 1Password picker for the displayed tab, as ⌘\ does. It turns orange when the page asks for a sign-in,
+/// so the person finds it when an agent did not hand the sign-in over with `autoweb ask`.
+private struct OnePasswordButton: View {
+    let tab: Tab?
+    let open: () -> Void
+
+    var body: some View {
+        let signIn = tab?.loginVerdict.isRequired == true
+        Button(action: open) {
+            Image(systemName: "key.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(signIn ? Color.white : Color.secondary)
+                .frame(width: 28, height: 28)
+                .background(signIn ? Color.orange : Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(tab == nil)
+        .help(signIn ? "This page asks for a sign-in. Fill a login from 1Password (⌘\\)"
+                     : "Fill a login from 1Password (⌘\\)")
+        .accessibilityLabel("1Password")
     }
 }
 

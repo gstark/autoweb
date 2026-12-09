@@ -22,6 +22,10 @@ public struct LoginVerdict: Codable, Sendable, Equatable {
 
     public var isRequired: Bool { kind != .none }
 
+    /// The start of `pageLine` and of `noteLine`, to find them in a Page section.
+    public static let pagePrefix = "- Login: "
+    public static let notePrefix = "- Note: this page appears to require "
+
     /// Line formatted for the `### Page` context section, or `nil` when no login is required.
     public var pageLine: String? {
         let detail = reason.isEmpty ? "" : " (\(reason))"
@@ -29,27 +33,36 @@ public struct LoginVerdict: Codable, Sendable, Equatable {
         case .none:
             return nil
         case .login:
-            return "- Login: required\(detail)"
+            return "\(Self.pagePrefix)required\(detail)"
         case .mfa:
-            return "- Login: mfa\(detail)"
+            return "\(Self.pagePrefix)mfa\(detail)"
         case .sso:
-            return "- Login: sso\(detail)"
+            return "\(Self.pagePrefix)sso\(detail)"
         }
     }
 
     /// Actionable `- Note:` line for agents (also surfaced by `Output.rawNotes`), or `nil` when no login is required.
+    /// The ask bar is where the person finds the 1Password button, so the note sends the agent there and away from
+    /// waiting by polling.
     public var noteLine: String? {
         let detail = reason.isEmpty ? "" : " (\(reason))"
+        let what: String
+        let ask: String
         switch kind {
         case .none:
             return nil
         case .login:
-            return "- Note: this page appears to require sign-in\(detail); use `autoweb ask \"Sign in to ...\"` to hand off to the person"
+            what = "sign-in"
+            ask = "Sign in to <site> with any method, then click Done"
         case .mfa:
-            return "- Note: this page appears to require multi-factor authentication\(detail); use `autoweb ask \"Complete MFA for ...\"` to hand off to the person"
+            what = "multi-factor authentication"
+            ask = "Complete the verification for <site>, then click Done"
         case .sso:
-            return "- Note: this page appears to require SSO sign-in\(detail); use `autoweb ask \"Sign in to ...\"` to hand off to the person"
+            what = "SSO sign-in"
+            ask = "Sign in to <site> with any method, then click Done"
         }
+        return "\(Self.notePrefix)\(what)\(detail); hand it to the person with `autoweb ask \"\(ask)\"`"
+            + " (add --url <after-login path>), not by polling with eval or wait"
     }
 }
 

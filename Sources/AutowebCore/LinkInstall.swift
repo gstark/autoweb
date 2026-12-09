@@ -214,7 +214,7 @@ public enum SkillContent {
 
     ### Login detection, profiles, and human handoff
 
-    When a page requires sign-in, `### Page` includes `- Login: required (<reason>)` (or `mfa` / `sso`) and a `- Note:` suggesting `autoweb ask` (`--json` exposes `page.login`; `--raw` prints the login note on stderr).
+    When a page requires sign-in, `### Page` includes `- Login: required (<reason>)` (or `mfa` / `sso`) and a `- Note:` that tells you to run `autoweb ask` (`--json` exposes `page.login`; `--raw` prints the login note on stderr).
 
     ```sh
     autoweb profile list                                                # existing named profiles and proxies
@@ -224,10 +224,10 @@ public enum SkillContent {
     autoweb -w task click 'role=button[name="Sign in"]' && autoweb -w task wait --url /dashboard --timeout 60
     ```
 
-    When you have no credentials, or hit MFA, CAPTCHA, or SSO, hand off to the person with `ask`—they can autofill from the built-in **1Password** button (`⌘\\`) right in the bar, and the password stays redacted from your replies:
+    When you have no credentials, or you hit MFA, CAPTCHA or SSO, hand the sign-in to the person with `ask`. Do not wait for them by polling with `eval`, `wait` or `sleep`, and do not ask them in chat. Only the ask bar shows the person that you wait, and it has the **1Password** button (`⌘\\`) that fills the login. Let the person choose the sign-in method, such as Google. The password stays redacted from your replies.
 
     ```sh
-    autoweb -w task ask "Please sign in to app.example.com, then click Done" --url /dashboard
+    autoweb -w task ask "Please sign in to app.example.com with any method, then click Done" --url /dashboard
     ```
 
     - `--secret-cmd` / `--secret-file` reads the first line (4 KB cap) and redacts the secret to `<hidden>` in replies, snapshots, evals and logs.

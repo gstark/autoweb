@@ -544,6 +544,7 @@ final class Browser {
         tab.onChange = { [weak self] in self?.scheduleSave() }
         tab.onClipboardCall = { [weak self] tab, params in self?.clipboardCall(from: tab, params) }
         tab.onClose = { [weak self] tab in self?.forget(tab) }
+        tab.onPageSettled = { [weak self] tab in self?.probeLoginSoon(tab) }
         tab.cdp.pageURL = { [weak tab] in tab?.url }
         tab.cdp.onAdBlocked = { [weak tab] _ in tab?.blockedAdCount += 1 }
         tab.cdp.onStarted = { [weak self, weak tab, weak workspace] in

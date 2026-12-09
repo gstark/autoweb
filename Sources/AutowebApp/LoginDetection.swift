@@ -31,16 +31,33 @@ extension Browser {
         } else {
             requested = before?.tab === tab ? before?.url : nil
         }
-        let old = Self.loginLines(tab.loginVerdict)
+        // This probe knows the requested URL, so it replaces a pending probe after a load.
+        tab.loginProbe?.cancel()
         let dom = await loginSignals(tab)
         tab.loginVerdict = LoginDetector.evaluate(requestedURL: requested, finalURL: tab.url, httpStatus: tab.httpStatus, dom: dom)
 
+        // Match by prefix: a probe after a load can change the verdict between the Page section and now.
         var response = response
         var lines = response.sections[index].text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        lines.removeAll { old.contains($0) }
+        lines.removeAll { $0.hasPrefix(LoginVerdict.pagePrefix) || $0.hasPrefix(LoginVerdict.notePrefix) }
         lines += Self.loginLines(tab.loginVerdict)
         response.sections[index].text = lines.joined(separator: "\n")
         return response
+    }
+
+    /// Probes `tab` a moment after a load finishes or the URL changes without a load, so the 1Password button and the
+    /// next reply know of a sign-in page that no agent command looked at. A newer load or move drops this probe.
+    func probeLoginSoon(_ tab: Tab) {
+        tab.loginProbe?.cancel()
+        tab.loginProbe = Task { [weak self, weak tab] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, let tab, !Task.isCancelled, !tab.isClosed, tab.isAttached, !tab.isFrozen, tab.dialog == nil,
+                  !tab.isLoading else { return }
+            let url = tab.url
+            let dom = await self.loginSignals(tab)
+            guard !Task.isCancelled, !tab.isLoading, tab.url == url else { return }
+            tab.loginVerdict = LoginDetector.evaluate(requestedURL: nil, finalURL: url, httpStatus: tab.httpStatus, dom: dom)
+        }
     }
 
     /// The probe's signals from the main frame, joined with those of each frame big enough to hold a login form
