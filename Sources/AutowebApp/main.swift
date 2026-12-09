@@ -161,6 +161,9 @@ MainActor.assumeIsolated {
     } else {
         thumbnails.pruneOrphans(keeping: [])
     }
+    // A crash during an earlier `ext load` or `ext remove` can leave hidden transient folders in the store; the sweep
+    // runs off the main actor because a large extension takes long enough to delete to drop frames.
+    extensions.pruneOrphans()
     app.beforeQuit = { await browser.gracefulQuit() }
     appDelegate.terminateAfterLastWindowClosed = isSpike
     if let mainWindow {

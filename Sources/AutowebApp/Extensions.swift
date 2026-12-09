@@ -20,6 +20,9 @@ final class ExtensionStore {
     let folder: URL
     /// The ids this process passed to Chrome at startup.
     private(set) var activeIDs: Set<String> = []
+    /// The startup sweep of transient directories. A load waits for it, so the sweep never deletes that load's own
+    /// `.staging-` or `.backup-` directory.
+    private var pruneTask: Task<Void, Never>?
 
     init(config: ConfigStore, folder: URL) {
         self.config = config
@@ -27,6 +30,14 @@ final class ExtensionStore {
     }
 
     var records: [Record] { config.config.extensions }
+
+    /// Deletes the transient directories a crash during an earlier load or remove left behind. A recursive delete
+    /// of a large extension can take long enough to drop frames, so it runs off the main actor.
+    func pruneOrphans() {
+        guard pruneTask == nil else { return }
+        let folder = folder
+        pruneTask = Task.detached(priority: .utility) { _ = ExtensionStager.pruneOrphans(in: folder) }
+    }
 
     /// The staged directories to pass to `--load-extension`, and the ids they belong to. A record whose copy is gone
     /// is left out: Chrome would log an error and load nothing for it. So is a path with a comma, which Chrome would
@@ -44,6 +55,7 @@ final class ExtensionStore {
     func load(_ source: String, profile: String?) async throws -> Record {
         let sourceURL = URL(fileURLWithPath: ExtensionManifest.canonicalPath(source))
         let folder = folder
+        await pruneTask?.value
         let (manifest, temporary) = try await Task.detached(priority: .utility) {
             try ExtensionStager.stage(source: sourceURL, into: folder)
         }.value
@@ -79,7 +91,7 @@ final class ExtensionStore {
         // Only a directory this store made: the id and path come from a file someone could edit.
         guard ExtensionManifest.isManagedStagedPath(record.stagedPath, id: record.id, in: folder) else { return record }
         let staged = folder.appending(path: record.id)
-        let removing = folder.appending(path: ".removing-\(UUID().uuidString)")
+        let removing = folder.appending(path: "\(ExtensionStager.removingPrefix)\(UUID().uuidString)")
         if (try? FileManager.default.moveItem(at: staged, to: removing)) != nil {
             Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: removing) }
         }

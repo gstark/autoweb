@@ -102,12 +102,18 @@ public struct ExtensionManifest: Sendable, Equatable {
 /// Copies an unpacked extension into the store and swaps it into place. Chrome writes `_metadata/` into an unpacked
 /// extension's directory, so Chrome loads a copy and the person's own directory stays as it was.
 public enum ExtensionStager {
+    public static let stagingPrefix = ".staging-"
+    public static let backupPrefix = ".backup-"
+    public static let removingPrefix = ".removing-"
+    /// The hidden siblings a load or remove makes in the store folder. A crash can leave any of them behind.
+    public static let transientPrefixes = [stagingPrefix, backupPrefix, removingPrefix]
+
     /// Checks the manifest and copies `source` into a hidden `.staging-<uuid>` directory in `folder`, without the
     /// `_metadata` of an earlier install. Nothing is left behind when it throws.
     public static func stage(source: URL, into folder: URL) throws -> (manifest: ExtensionManifest, temporary: URL) {
         let manifest = try ExtensionManifest.read(at: source)
         try PrivateFile.createDirectory(folder)
-        let temporary = folder.appendingPathComponent(".staging-\(UUID().uuidString)")
+        let temporary = folder.appendingPathComponent("\(stagingPrefix)\(UUID().uuidString)")
         do {
             try FileManager.default.copyItem(at: source, to: temporary)
             // A copy of a directory Chrome already used carries Chrome's state for another install.
@@ -137,7 +143,7 @@ public enum ExtensionStager {
         var placed = false
         do {
             if fileManager.fileExists(atPath: staged.path) {
-                let url = folder.appendingPathComponent(".backup-\(UUID().uuidString)")
+                let url = folder.appendingPathComponent("\(backupPrefix)\(UUID().uuidString)")
                 try fileManager.moveItem(at: staged, to: url)
                 backup = url
             }
@@ -151,5 +157,21 @@ public enum ExtensionStager {
             if let backup { try? fileManager.moveItem(at: backup, to: staged) }
             throw error
         }
+    }
+
+    /// Deletes the transient directories an interrupted load or remove left in `folder` and returns how many went.
+    /// Only real directories go: a symlink with a transient name could point at the person's own files. A missing
+    /// folder stays missing.
+    @discardableResult
+    public static func pruneOrphans(in folder: URL) -> Int {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return 0 }
+        var removed = 0
+        for name in names where transientPrefixes.contains(where: name.hasPrefix) {
+            let entry = folder.appendingPathComponent(name)
+            var info = stat()
+            guard lstat(entry.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { continue }
+            if (try? FileManager.default.removeItem(at: entry)) != nil { removed += 1 }
+        }
+        return removed
     }
 }

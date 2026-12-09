@@ -198,3 +198,50 @@ private func failureText(_ body: () throws -> Void) -> String? {
     #expect(!saved)
     #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
 }
+
+// MARK: Orphan sweep
+
+@Test func pruneOrphansRemovesEveryTransientDirectory() throws {
+    let dir = TempDir("ext-prune")
+    defer { dir.cleanup() }
+    let names = [".staging-a", ".backup-b", ".removing-c"]
+    for name in names {
+        try writeExtension(dir.file(name), manifest: mv3, extra: ["nested/deep.js": "x"])
+    }
+    #expect(ExtensionStager.pruneOrphans(in: dir.url) == 3)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+}
+
+@Test func pruneOrphansKeepsExtensionsFilesAndSymlinks() throws {
+    let dir = TempDir("ext-prune-keep")
+    defer { dir.cleanup() }
+    let target = TempDir("ext-prune-target")
+    defer { target.cleanup() }
+    try writeExtension(target.url, manifest: mv3)
+    for name in ["my-ext", "staging-ext", "backup-ext", ".other-dir"] {
+        try writeExtension(dir.file(name), manifest: mv3)
+    }
+    try Data().write(to: dir.file(".DS_Store"))
+    try Data("x".utf8).write(to: dir.file(".staging-file"))
+    try FileManager.default.createSymbolicLink(at: dir.file(".staging-link"), withDestinationURL: target.url)
+    try writeExtension(dir.file(".backup-orphan"), manifest: mv3)
+
+    #expect(ExtensionStager.pruneOrphans(in: dir.url) == 1)
+    let left = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
+    #expect(left == ["my-ext", "staging-ext", "backup-ext", ".other-dir", ".DS_Store", ".staging-file", ".staging-link"])
+    #expect(FileManager.default.fileExists(atPath: target.file("manifest.json").path))
+}
+
+@Test func pruneOrphansLeavesAMissingFolderMissing() {
+    let dir = TempDir("ext-prune-missing")
+    defer { dir.cleanup() }
+    let folder = dir.file("extensions")
+    #expect(ExtensionStager.pruneOrphans(in: folder) == 0)
+    #expect(!FileManager.default.fileExists(atPath: folder.path))
+}
+
+@Test func pruneOrphansOnAnEmptyFolderRemovesNothing() {
+    let dir = TempDir("ext-prune-empty")
+    defer { dir.cleanup() }
+    #expect(ExtensionStager.pruneOrphans(in: dir.url) == 0)
+}
