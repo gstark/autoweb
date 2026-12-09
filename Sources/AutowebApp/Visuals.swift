@@ -26,6 +26,14 @@ extension Browser {
             throw Failure("use either a target or --full-page, not both")
         }
 
+        // The baseline is read and the diff target checked before the capture, so a bad path costs no screenshot.
+        let diffOut = options["diff-out"]
+        if diffOut != nil && options["baseline"] == nil {
+            throw Failure("--diff-out needs --baseline")
+        }
+        let baseline = try options["baseline"].map { try PrivateFile.read($0, maxBytes: Self.maxBaselineBytes, followLinks: true) }
+        if let diffOut { _ = try PrivateFile.validateTarget(diffOut) }
+
         let format = try Self.screenshotFormat(option: options["format"], out: options["out"])
         let ext = format == "jpeg" ? "jpg" : "png"
         let outPath: String
@@ -82,8 +90,30 @@ extension Browser {
         try PrivateFile.write(data, toPath: outPath)
 
         let dims = Self.imageDimensions(data).map { "\($0.width)x\($0.height), " } ?? ""
-        return Response(ok: true, sections: [.result("saved \(outPath) (\(dims)\(data.count) bytes)")] + (await context(tab, in: workspace)),
-                        artifactPath: outPath)
+        var sections: [Section] = [.result("saved \(outPath) (\(dims)\(data.count) bytes)")]
+        if let baseline {
+            sections.append(try Self.diffSection(baseline: baseline, current: data, diffOut: diffOut))
+        }
+        return Response(ok: true, sections: sections + (await context(tab, in: workspace)), artifactPath: outPath)
+    }
+
+    /// A baseline larger than this is not a screenshot.
+    private static let maxBaselineBytes = 64 << 20
+
+    /// The `Diff` section of `screenshot --baseline`, after writing the diff image when `diffOut` names one.
+    private static func diffSection(baseline: Data, current: Data, diffOut: String?) throws -> Section {
+        let diff = try ImageDiff.compare(baseline: baseline, current: current, renderDiff: diffOut != nil)
+        var lines = [
+            "- Changed: \(diff.changedPixels)/\(diff.totalPixels) pixels (\(String(format: "%.2f", diff.changedPercent))%)",
+            "- Baseline: \(diff.baselineSize)",
+            "- Current: \(diff.currentSize)",
+        ]
+        if diff.sizeMismatch { lines.append("- Size mismatch: pixels outside the smaller image count as changed") }
+        if let diffOut, let png = diff.diffPNG {
+            try PrivateFile.write(png, toPath: diffOut)
+            lines.append("- Diff image: \(diffOut)")
+        }
+        return Section("Diff", lines.joined(separator: "\n"), format: .fields)
     }
 
     func pdf(_ request: Request) async throws -> Response {

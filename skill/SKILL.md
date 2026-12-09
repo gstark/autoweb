@@ -113,12 +113,15 @@ autoweb -w t net export trace.har --filter api --type fetch         # HAR 1.2 (0
 autoweb -w t net mock "**/api/users" --status 500 --body '{"error":"boom"}' --content-type application/json
 autoweb -w t net unmock
 autoweb -w t screenshot -o bug.png                                  # or screenshot e5, --full-page, --2x
+autoweb -w t screenshot -o now.png --baseline before.png --diff-out diff.png  # visual diff
 autoweb -w t pdf page.pdf --format A4 --single-page
 autoweb -w t viewport emulate --device iphone --color-scheme dark   # real Chromium mobile + touch emulation
 autoweb -w t viewport emulate --device off --color-scheme auto
 autoweb -w t cookie list --domain example.com
 autoweb -w t state save state.json && autoweb -w other state load state.json
 ```
+
+`screenshot --baseline <png|jpeg>` adds a `Diff` section: `- Changed: N/total pixels (X.XX%)`, `- Baseline: WxH`, `- Current: WxH`. A channel difference of 4/255 or less does not count, so anti-aliasing and JPEG noise stay at 0%. When the sizes differ, the pixels outside the smaller image count as changed. `--diff-out <path>` writes a PNG of the current screenshot, dimmed, with the changed pixels in #ff2d55. Capture the baseline with the same target, viewport and `--2x` setting.
 
 ### Chrome DevTools Protocol (Playwright) & MV3 extensions
 

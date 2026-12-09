@@ -24,6 +24,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
     case twoX = "2x", format, singlePage = "single-page", colorScheme = "color-scheme", device, hide, global
     case accuracy, kind, rp, dest
     case port, service, token, allowUser = "allow-user"
+    case baseline, diffOut = "diff-out"
 
     /// The switch has no default, so a new key without help text does not compile.
     public var spec: OptionSpec {
@@ -83,6 +84,8 @@ public enum OptionKey: String, CaseIterable, Sendable {
         case .service: OptionSpec(self, value: "name", "Tailscale service name to advertise (default \(RemoteBridge.defaultService))")
         case .token: OptionSpec(self, value: "token", "optional bearer token required for remote execution")
         case .allowUser: OptionSpec(self, value: "logins", "comma-separated Tailscale-User-Login values allowed to execute commands")
+        case .baseline: OptionSpec(self, value: "path", "compare the screenshot against this baseline PNG/JPEG and report pixel diff")
+        case .diffOut: OptionSpec(self, value: "path", "write a highlighted diff PNG when --baseline is given")
         }
     }
 }
@@ -175,7 +178,7 @@ public enum CommandRegistry {
         CommandSpec("upload", "<target> <file>...", "set files on a file input", atLeast: 2),
         CommandSpec("download", "<target>", "click a link and save what it downloads (-o names the file)", args: 1...1),
         CommandSpec("screenshot", "[target]", "save a PNG or JPEG of the page or one element (-o names the file)", args: 0...1,
-                    options: [.fullPage, .twoX, .format]),
+                    options: [.fullPage, .twoX, .format, .baseline, .diffOut]),
         CommandSpec("pdf", "[file]", "save the page as PDF (-o or file names the file)", args: 0...1,
                     options: [.format, .singlePage]),
         CommandSpec("ask", "<question> [target]", "ask the person at the browser and wait for Done or a condition", args: 1...2,

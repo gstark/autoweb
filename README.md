@@ -70,7 +70,7 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 
 ### Debugging, mocking, media, and recording
 - **Inspect & mock**: `console list`, `net list`, `net show`, `net export` (HAR 1.2), and glob-based `net mock` for stubbing API responses.
-- **Visuals & exports**: Element or full-page `screenshot` (`--2x`), `pdf`, real Chromium device & color-scheme `viewport emulate`, and 30 fps H.264 demo recordings (`video start`) with animated cursor, click rings, and idle trimming.
+- **Visuals & exports**: Element or full-page `screenshot` (`--2x`), built-in visual diffs (`screenshot --baseline old.png --diff-out diff.png` reports the changed pixel count and percentage and marks the changed pixels), `pdf`, real Chromium device & color-scheme `viewport emulate`, and 30 fps H.264 demo recordings (`video start`) with animated cursor, click rings, and idle trimming.
 - **Privacy & emulation**: Per-workspace EasyList/uBO `adblock`, fake `geo` location, fake camera/microphone `media` (test pattern or `.mp4`), Playwright `state save|load`, cookie management, and CDP WebAuthn `passkey` management.
 
 ### Native MCP server (stdio)
@@ -108,7 +108,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | Category | Commands |
 | --- | --- |
 | **Navigation** | `open`, `goto`, `back`, `forward`, `reload`, `history`, `tab list\|new\|select\|close` |
-| **Reading** | `snapshot`, `find`, `markdown`, `forms`, `tables`, `links`, `eval` (`js`), `screenshot`, `pdf` |
+| **Reading** | `snapshot`, `find`, `markdown`, `forms`, `tables`, `links`, `eval` (`js`), `screenshot` (`--baseline`, `--diff-out`), `pdf` |
 | **Interaction** | `click`, `check`, `uncheck`, `hover`, `drag`, `fill`, `select`, `type`, `press`, `scroll`, `highlight`, `mouse`, `key` |
 | **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`), `ask`, `dialog accept\|dismiss\|status` |
 | **Files & state** | `upload`, `download`, `cookie`, `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |

@@ -165,6 +165,9 @@ public enum CLIParser {
                 case .secretFile: invocation.secretFile = value
                 case .header: invocation.options["headers"] = encodeStringList(try values.map(validateHeader))
                 case .removeHeader: invocation.options["remove-headers"] = encodeStringList(try values.map(validateRemoveHeader))
+                // The app runs in another directory, so a file path must be absolute before it leaves the CLI.
+                case .baseline, .diffOut:
+                    invocation.options[key.rawValue] = PrivateFile.resolve(value, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
                 default: invocation.options[key.rawValue] = value
                 }
             }

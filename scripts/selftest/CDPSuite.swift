@@ -3,7 +3,7 @@ import Foundation
 
 // End-to-end verification of CDP-backed commands through the real autoweb CLI:
 // console, net (list/show/export/clear/mock/mocks/unmock), cookie, state (save/load across workspaces),
-// screenshot (viewport, element, full-page, 2x), pdf (A4, single-page), viewport (resize, emulate),
+// screenshot (viewport, element, full-page, 2x, --baseline diff), pdf (A4, single-page), viewport (resize, emulate),
 // and ask (non-activating AskBar resolved by page condition).
 func runCDPSuite(_ args: SuiteArgs) {
     let ctx = SelftestContext(name: "cdp", appPath: args.appPath, appID: args.appID)
@@ -343,6 +343,52 @@ func runCDPSuite(_ args: SuiteArgs) {
         return nil
     }())
     sample("after-screenshot")
+
+    // 6b. Screenshot --baseline: the same element diffs at 0%, a changed background diffs above 0% and writes a 0600
+    // diff PNG, and --diff-out alone is refused.
+    check("cdp-screenshot-diff", {
+        let base = "\(tempBase)/card-base.png"
+        let again = "\(tempBase)/card-again.png"
+        let changed = "\(tempBase)/card-changed.png"
+        let diffPNG = "\(tempBase)/card-diff.png"
+        defer { _ = evalRaw("() => { document.getElementById('card').style.background = ''; return 'ok'; }") }
+
+        let rBase = cli.run("screenshot", "#card", "-o", base)
+        guard rBase.status == 0 else { return "baseline screenshot: \(rBase.stderr)" }
+        let same = cli.run("screenshot", "#card", "-o", again, "--baseline", base)
+        guard same.status == 0, same.stdout.contains("### Diff"), same.stdout.contains("- Changed: 0/"),
+              same.stdout.contains("(0.00%)") else {
+            return "self diff not 0%: \(same.stdout) \(same.stderr)"
+        }
+
+        let repaint = evalRaw("() => { document.getElementById('card').style.background = '#ff8800'; return 'ok'; }")
+        guard repaint == "ok" else { return "repaint card: '\(repaint)'" }
+        let diff = cli.run("--json", "screenshot", "#card", "-o", changed, "--baseline", base, "--diff-out", diffPNG)
+        guard diff.status == 0,
+              let object = try? JSONSerialization.jsonObject(with: Data(diff.stdout.utf8)) as? [String: Any],
+              let fields = object["diff"] as? [String: Any],
+              let changedText = fields["changed"] as? String else {
+            return "diff --json: \(diff.stdout) \(diff.stderr)"
+        }
+        guard !changedText.hasPrefix("0/"), !changedText.contains("(0.00%)") else {
+            return "repainted card reported no change: \(changedText)"
+        }
+        guard fileMode(diffPNG) == 0o600, let dDiff = pngDimensions(diffPNG), let dBase = pngDimensions(base),
+              dDiff.width == dBase.width, dDiff.height == dBase.height else {
+            return "diff PNG missing, not 0600, or wrong size at \(diffPNG)"
+        }
+
+        let orphan = cli.run("screenshot", "#card", "-o", again, "--diff-out", diffPNG)
+        guard orphan.status != 0, orphan.stderr.contains("--diff-out needs --baseline") else {
+            return "--diff-out without --baseline: \(orphan.status) \(orphan.stderr)"
+        }
+        let missing = cli.run("screenshot", "#card", "-o", again, "--baseline", "\(tempBase)/no-such.png")
+        guard missing.status != 0, missing.stderr.contains("no-such.png") else {
+            return "missing baseline: \(missing.status) \(missing.stderr)"
+        }
+        return nil
+    }())
+    sample("after-screenshot-diff")
 
     // 7. PDF: A4 and --single-page produce valid %PDF- files at 0600.
     check("cdp-pdf", {
