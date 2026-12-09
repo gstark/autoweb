@@ -27,8 +27,20 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
  public:
   explicit AWDevToolsObserver(AWBrowserView* owner) : owner_(owner) {}
 
+  int NextMessageID() {
+    int id = next_message_id_++;
+    if (next_message_id_ <= 0) {
+      next_message_id_ = 1;
+    }
+    return id;
+  }
+
   void AddPending(int message_id, DevToolsCompletion completion) {
     pending_[message_id] = [completion copy];
+  }
+
+  void RemovePending(int message_id) {
+    pending_.erase(message_id);
   }
 
   void FailAll(NSString* error_json) {
@@ -85,6 +97,7 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
 
  private:
   __weak AWBrowserView* owner_;
+  int next_message_id_ = 1;
   std::unordered_map<int, DevToolsCompletion> pending_;
 
   IMPLEMENT_REFCOUNTING(AWDevToolsObserver);
@@ -317,12 +330,16 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
 
   [self ensureDevToolsObserver];
 
-  int messageID = _browser->GetHost()->ExecuteDevToolsMethod(0, method.UTF8String, params);
-  if (messageID == 0) {
+  // Register the pending callback before calling ExecuteDevToolsMethod: CEF delivers synchronous replies
+  // (e.g. Page.getNavigationHistory, Fetch.enable) before ExecuteDevToolsMethod returns.
+  int messageID = _devToolsObserver->NextMessageID();
+  _devToolsObserver->AddPending(messageID, completion);
+  int sentID = _browser->GetHost()->ExecuteDevToolsMethod(messageID, method.UTF8String, params);
+  if (sentID == 0) {
+    _devToolsObserver->RemovePending(messageID);
     completion(NO, @"{\"error\":\"ExecuteDevToolsMethod failed\"}");
     return;
   }
-  _devToolsObserver->AddPending(messageID, completion);
 }
 
 @end
