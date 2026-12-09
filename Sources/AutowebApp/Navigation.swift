@@ -38,15 +38,8 @@ extension Browser {
         if let current = workspace.currentTab {
             tab = current
             noteMove(tab)
-        } else if headers.isEmpty && login == nil {
-            tab = makeTab(in: workspace, url: url)
-            workspace.currentTabID = tab.id
-            display(tab)
-            let outcome = await tab.waitForLoad(timeout: .seconds(loadSeconds(request)))
-            noteRedirect(tab, asked: url, outcome)
-            return loadResponse(outcome, tab, in: workspace, request)
         } else {
-            // Headers and logins go in through DevTools, which only a created browser has: it starts blank and loads after.
+            // Start blank so DevTools (Runtime, Network, Fetch, and deferred storage seeding) attaches before the first request.
             tab = makeTab(in: workspace, url: "about:blank")
             workspace.currentTabID = tab.id
             guard await tab.waitForLoad(timeout: Self.closeTimeout) != .closed else {
@@ -54,20 +47,20 @@ extension Browser {
             }
         }
         display(tab)
+        try await tab.cdp.start()
+        await tab.syncPendingStorageScript()
         if let login {
             try await tab.cdp.authorize(origin: login.origin, value: login.authorization)
         }
         if !headers.isEmpty {
-            _ = try await tab.cdp.send("Network.enable")
             _ = try await tab.cdp.send("Network.setExtraHTTPHeaders", ["headers": headers])
         }
         tab.load(url)
         let outcome = await tab.waitForLoad(timeout: .seconds(loadSeconds(request)))
         if !headers.isEmpty {
             // Network.setExtraHTTPHeaders covers every later request of the tab, to any site; the headers were for
-            // this load alone.
+            // this load alone. Keep Network enabled so `net` recording continues.
             _ = try? await tab.cdp.send("Network.setExtraHTTPHeaders", ["headers": [String: String]()])
-            _ = try? await tab.cdp.send("Network.disable")
         }
         noteRedirect(tab, asked: url, outcome)
         // Chrome ends a load the site answered with 401 as ERR_INVALID_AUTH_CREDENTIALS.

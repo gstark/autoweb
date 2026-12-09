@@ -230,6 +230,22 @@ final class Browser {
             return try await upload(request)
         case "download":
             return try await download(request)
+        case "console list", "console clear":
+            return try await console(request)
+        case "net list", "net show", "net get", "net clear", "net mock", "net mocks", "net unmock":
+            return try await network(request)
+        case "cookie list", "cookie get", "cookie set", "cookie delete", "cookie clear":
+            return try await cookie(request)
+        case "state save", "state load":
+            return try await state(request)
+        case "screenshot":
+            return try await screenshot(request)
+        case "pdf":
+            return try await pdf(request)
+        case "viewport get", "viewport resize", "viewport set", "viewport emulate":
+            return try await viewport(request)
+        case "ask":
+            return try await ask(request)
         case "tab new":
             return try await newTab(request)
         case "tab list":
@@ -357,10 +373,19 @@ final class Browser {
     private func newTab(_ request: Request) async throws -> Response {
         let url = try request.args.first.map { try Address.url($0).absoluteString }
         let workspace = try existingOrNewWorkspace(request)
-        let tab = makeTab(in: workspace, url: url ?? "about:blank")
+        let tab = makeTab(in: workspace, url: "about:blank")
         workspace.currentTabID = tab.id
         display(tab)
-        return await pageResponse(tab, in: workspace, request, waitForLoad: url != nil)
+        if let url {
+            guard await tab.waitForLoad(timeout: Self.closeTimeout) != .closed else {
+                throw Failure("tab \(tab.id) closed before it opened")
+            }
+            try await tab.cdp.start()
+            await tab.syncPendingStorageScript()
+            tab.load(url)
+            return await pageResponse(tab, in: workspace, request, waitForLoad: true)
+        }
+        return await pageResponse(tab, in: workspace, request, waitForLoad: false)
     }
 
     private func selectTab(_ request: Request) throws -> Response {
@@ -521,6 +546,10 @@ final class Browser {
 
     private func pageSection(_ tab: Tab, note: String? = nil) -> Section {
         var lines = ["- URL: \(tab.url)", "- Title: \(tab.title)", "- Tab: \(tab.id)"]
+        if tab.unreadConsoleErrors > 0 {
+            let n = tab.unreadConsoleErrors
+            lines.append("- Console: \(n) unread error\(n == 1 ? "" : "s")")
+        }
         if let note { lines.append("- Note: \(note)") }
         return Section("Page", lines.joined(separator: "\n"), format: .fields, context: true)
     }

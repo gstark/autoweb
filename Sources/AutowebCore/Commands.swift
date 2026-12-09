@@ -90,6 +90,21 @@ public enum CommandRegistry {
         OptionSpec("http-only", "hide the cookie from page scripts"),
         OptionSpec("secure", "send the cookie over HTTPS only"),
         OptionSpec("same-site", value: "Strict|Lax|None", "the cookie's SameSite policy"),
+        OptionSpec("clear", "clear recorded entries after listing"),
+        OptionSpec("type", value: "type", "only requests of this resource type (e.g. fetch, xhr, document, script)"),
+        OptionSpec("req-headers", "show only request headers"),
+        OptionSpec("req-body", "show only the request body"),
+        OptionSpec("res-headers", "show only response headers"),
+        OptionSpec("res-body", "show only the response body"),
+        OptionSpec("status", value: "code", "HTTP status code for the mocked response"),
+        OptionSpec("body", value: "text", "response body for the mocked response"),
+        OptionSpec("content-type", value: "mime", "Content-Type header for the mocked response"),
+        OptionSpec("remove-header", value: "name", "remove a response header (repeatable)"),
+        OptionSpec("2x", "capture at 2x scale"),
+        OptionSpec("format", value: "format", "output format (screenshot: png|jpeg; pdf: A4|Letter|Legal)"),
+        OptionSpec("single-page", "fit the page onto a single PDF page"),
+        OptionSpec("color-scheme", value: "mode", "emulate prefers-color-scheme: dark, light, or auto"),
+        OptionSpec("device", value: "preset", "emulate a device preset: iphone or off"),
     ]
 
     static let secretOptions = ["secret-cmd", "secret-file"]
@@ -123,9 +138,12 @@ public enum CommandRegistry {
                     options: ["text", "url", "gone", "enabled", "load"]),
         CommandSpec("upload", "<target> <file>...", "set files on a file input", atLeast: 2),
         CommandSpec("download", "<target>", "click a link and save what it downloads (-o names the file)", args: 1...1),
-        CommandSpec("screenshot", "[target]", "save a PNG of the page or one element (-o names the file)", args: 0...1, options: ["full-page"]),
-        CommandSpec("pdf", "save the page as PDF (-o names the file)"),
-        CommandSpec("ask", "<question>", "ask the person at the browser and wait for the answer", args: 1...1),
+        CommandSpec("screenshot", "[target]", "save a PNG or JPEG of the page or one element (-o names the file)", args: 0...1,
+                    options: ["full-page", "2x", "format"]),
+        CommandSpec("pdf", "[file]", "save the page as PDF (-o or file names the file)", args: 0...1,
+                    options: ["format", "single-page"]),
+        CommandSpec("ask", "<question> [target]", "ask the person at the browser and wait for Done or a condition", args: 1...2,
+                    options: ["text", "url"]),
         CommandSpec("show", "show the workspace's window without taking focus"),
         CommandSpec("close", "close the workspace and its tabs"),
         CommandSpec("quit", "quit Autoweb"),
@@ -157,12 +175,21 @@ public enum CommandRegistry {
         CommandSpec("ext list", "the profile's extensions"),
         CommandSpec("ext load", "<path>", "load an unpacked extension into the profile", args: 1...1),
         CommandSpec("ext remove", "<id>", "remove an extension from the profile", args: 1...1),
-        CommandSpec("net list", "the tab's network requests", options: ["filter"]),
-        CommandSpec("net get", "<id>", "one request with headers and body", args: 1...1),
+        CommandSpec("net list", "the tab's network requests", options: ["filter", "type", "clear", "max-results"]),
+        CommandSpec("net show", "<id>", "one request with headers and body", args: 1...1,
+                    options: ["req-headers", "req-body", "res-headers", "res-body"]),
+        CommandSpec("net get", "<id>", "one request with headers and body (alias for net show)", args: 1...1,
+                    options: ["req-headers", "req-body", "res-headers", "res-body"]),
         CommandSpec("net clear", "forget the recorded requests"),
-        CommandSpec("console list", "the tab's console messages"),
+        CommandSpec("net mock", "<pattern>", "intercept and mock matching network requests", args: 1...1,
+                    options: ["status", "body", "content-type", "header", "remove-header"]),
+        CommandSpec("net mocks", "list active network mocks"),
+        CommandSpec("net unmock", "[pattern]", "remove a network mock, or all mocks", args: 0...1),
+        CommandSpec("console list", "[level]", "the tab's console messages (level: log, info, warning, error, debug)", args: 0...1,
+                    options: ["clear", "max-results"]),
         CommandSpec("console clear", "forget the recorded console messages"),
         CommandSpec("cookie list", "the profile's cookies", options: ["domain"]),
+        CommandSpec("cookie get", "<name>", "get one cookie by name", args: 1...1, options: ["domain"]),
         CommandSpec("cookie set", "<name> <value>", "set a cookie", args: 2...2,
                     options: ["domain", "path", "expires", "http-only", "secure", "same-site"]),
         CommandSpec("cookie delete", "<name>", "delete a cookie", args: 1...1, options: ["domain", "path"]),
@@ -172,8 +199,10 @@ public enum CommandRegistry {
         CommandSpec("dialog accept", "[text]", "accept the open dialog, answering a prompt with text", args: 0...1),
         CommandSpec("dialog dismiss", "dismiss the open dialog"),
         CommandSpec("dialog status", "describe the open dialog, if any"),
-        CommandSpec("viewport get", "the tab's viewport size"),
-        CommandSpec("viewport set", "<width> <height>", "resize the tab's viewport", args: 2...2),
+        CommandSpec("viewport get", "the tab's viewport size and emulation"),
+        CommandSpec("viewport resize", "<width> <height>", "resize the tab's viewport", args: 2...2),
+        CommandSpec("viewport set", "<width> <height>", "resize the tab's viewport (alias for viewport resize)", args: 2...2),
+        CommandSpec("viewport emulate", "emulate a color scheme or device", options: ["color-scheme", "device"]),
     ]
 
     static let aliases = ["js": "eval"]
@@ -334,9 +363,18 @@ public enum ParsedInvocation: Equatable, Sendable {
 public enum CLIParser {
     /// Decodes `Request.options["headers"]` (a JSON array of `"Name: Value"` strings).
     public static func decodeHeaders(_ raw: String?) -> [String] {
+        decodeStringList(raw)
+    }
+
+    /// Decodes `Request.options["remove-headers"]` (a JSON array of header names).
+    public static func decodeRemoveHeaders(_ raw: String?) -> [String] {
+        decodeStringList(raw)
+    }
+
+    private static func decodeStringList(_ raw: String?) -> [String] {
         guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8),
-              let headers = try? JSONDecoder().decode([String].self, from: data) else { return [] }
-        return headers
+              let values = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return values
     }
 
     static func validateHeader(_ raw: String) throws -> String {
@@ -354,10 +392,22 @@ public enum CLIParser {
         return raw
     }
 
+    static func validateRemoveHeader(_ raw: String) throws -> String {
+        guard !raw.utf8.contains(UInt8(ascii: "\r")), !raw.utf8.contains(UInt8(ascii: "\n")) else {
+            throw Failure("--remove-header must not contain CR or LF")
+        }
+        let name = raw.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !name.contains(where: \.isWhitespace), !name.contains(":") else {
+            throw Failure("--remove-header must be a header name without spaces or colons")
+        }
+        return name
+    }
+
     public static func parse(_ argv: [String]) throws -> ParsedInvocation {
         var positional: [String] = []
         var given: [String: String] = [:]
         var headers: [String] = []
+        var removeHeaders: [String] = []
         var input = argv[...]
         while let arg = input.popFirst() {
             if arg == "--" {
@@ -390,6 +440,9 @@ public enum CLIParser {
                     if option.name == "header" {
                         headers.append(value)
                         given["header"] = ""
+                    } else if option.name == "remove-header" {
+                        removeHeaders.append(value)
+                        given["remove-header"] = ""
                     } else {
                         given[option.name] = value
                     }
@@ -435,6 +488,13 @@ public enum CLIParser {
                     encoder.outputFormatting = .withoutEscapingSlashes
                     if let data = try? encoder.encode(validated) {
                         invocation.options["headers"] = String(decoding: data, as: UTF8.self)
+                    }
+                case "remove-header":
+                    let validated = try removeHeaders.map(validateRemoveHeader)
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = .withoutEscapingSlashes
+                    if let data = try? encoder.encode(validated) {
+                        invocation.options["remove-headers"] = String(decoding: data, as: UTF8.self)
                     }
                 default: invocation.options[name] = value
                 }

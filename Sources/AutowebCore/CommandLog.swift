@@ -11,7 +11,10 @@ public enum CommandLog {
     /// Commands whose first argument is an address, so a query is cut even without a scheme.
     static let urlCommands: Set<String> = ["open", "goto", "tab new"]
     /// Options logged with their value; any other is logged as present only.
-    static let shownOptions: Set<String> = ["timeout", "text", "url", "max-results", "filter", "domain", "path", "out"]
+    static let shownOptions: Set<String> = [
+        "timeout", "text", "url", "max-results", "filter", "domain", "path", "out",
+        "type", "status", "content-type", "format", "color-scheme", "device",
+    ]
 
     public static func line(_ request: Request, ok: Bool, error: String?, at time: Date, seconds: Double) -> String {
         let kept = textCommands[request.command].map { min($0, request.args.count) } ?? request.args.count

@@ -270,3 +270,73 @@ private func error(_ argv: String...) -> String? {
     invocation.instant = true
     #expect(invocation.request(defaultWorkspace: "w").options["instant"] == "")
 }
+
+@Test func consoleAndNetCommandsParse() throws {
+    let consoleAll = try run("console", "list", "--clear", "--max-results", "50")
+    #expect(consoleAll.command == "console list")
+    #expect(consoleAll.args.isEmpty)
+    #expect(consoleAll.options == ["clear": "", "max-results": "50"])
+
+    let consoleErr = try run("console", "list", "error")
+    #expect(consoleErr.command == "console list")
+    #expect(consoleErr.args == ["error"])
+    #expect(error("console", "list", "error", "extra") == "usage: autoweb console list [level]")
+
+    let netList = try run("net", "list", "--filter", "/api", "--type", "fetch", "--clear", "--max-results=10")
+    #expect(netList.command == "net list")
+    #expect(netList.options == ["clear": "", "filter": "/api", "max-results": "10", "type": "fetch"])
+
+    for verb in ["show", "get"] {
+        let detail = try run("net", verb, "3", "--res-headers", "--res-body")
+        #expect(detail.command == "net \(verb)")
+        #expect(detail.args == ["3"])
+        #expect(detail.options == ["res-body": "", "res-headers": ""])
+    }
+
+    let mock = try run("net", "mock", "*/api/*", "--status", "201", "--body", "{\"ok\":true}", "--content-type", "application/json",
+                       "--header", "X-One: 1", "--header", "X-Two: 2",
+                       "--remove-header", "X-Secret", "--remove-header=X-Other")
+    #expect(mock.command == "net mock")
+    #expect(mock.args == ["*/api/*"])
+    #expect(mock.options["status"] == "201")
+    #expect(mock.options["body"] == "{\"ok\":true}")
+    #expect(mock.options["content-type"] == "application/json")
+    #expect(CLIParser.decodeHeaders(mock.options["headers"]) == ["X-One: 1", "X-Two: 2"])
+    #expect(CLIParser.decodeRemoveHeaders(mock.options["remove-headers"]) == ["X-Secret", "X-Other"])
+
+    #expect(error("net", "mock", "*/api/*", "--remove-header", "Bad: Header") == "--remove-header must be a header name without spaces or colons")
+    #expect(error("net", "mock", "*/api/*", "--remove-header", "X-A\r\nX-B") == "--remove-header must not contain CR or LF")
+    #expect(try run("net", "mocks").command == "net mocks")
+    #expect(try run("net", "unmock").args.isEmpty)
+    #expect(try run("net", "unmock", "*/api/*").args == ["*/api/*"])
+}
+
+@Test func cookieScreenshotPdfViewportAndAskParse() throws {
+    let cookieGet = try run("cookie", "get", "sid", "--domain", "example.com")
+    #expect(cookieGet.command == "cookie get")
+    #expect(cookieGet.args == ["sid"])
+    #expect(cookieGet.options == ["domain": "example.com"])
+
+    let shot = try run("screenshot", "#card", "--full-page", "--2x", "--format", "jpeg")
+    #expect(shot.command == "screenshot")
+    #expect(shot.args == ["#card"])
+    #expect(shot.options == ["2x": "", "format": "jpeg", "full-page": ""])
+
+    let pdf = try run("pdf", "out.pdf", "--format=A4", "--single-page")
+    #expect(pdf.command == "pdf")
+    #expect(pdf.args == ["out.pdf"])
+    #expect(pdf.options == ["format": "A4", "single-page": ""])
+
+    #expect(try run("viewport", "resize", "800", "600").command == "viewport resize")
+    #expect(try run("viewport", "set", "800", "600").command == "viewport set")
+    let emu = try run("viewport", "emulate", "--color-scheme=dark", "--device=iphone")
+    #expect(emu.command == "viewport emulate")
+    #expect(emu.options == ["color-scheme": "dark", "device": "iphone"])
+
+    let ask = try run("ask", "Sign in please", "#dashboard", "--text", "Welcome", "--url", "/home", "--timeout", "120")
+    #expect(ask.command == "ask")
+    #expect(ask.args == ["Sign in please", "#dashboard"])
+    #expect(ask.options == ["text": "Welcome", "url": "/home"])
+    #expect(ask.timeout == 120)
+    #expect(error("ask") == "usage: autoweb ask <question> [target]")
+}

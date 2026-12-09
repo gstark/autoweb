@@ -33,6 +33,9 @@ final class CDP {
     private var pageTarget: String?
     /// `Authorization` values by origin, added to the tab's requests there and nowhere else.
     private var authorizations: [String: String] = [:]
+    /// Active network mocks installed via `net mock`.
+    private(set) var mocks: [NetworkMock] = []
+    private var fetchEnabled = false
     /// Calls to the page's own session that wait for an answer, so a JavaScript dialog can end them.
     private var inflight: [ObjectIdentifier: Once] = [:]
     /// A JavaScript dialog holds the page: the renderer answers nothing until it closes, so calls fail at once.
@@ -41,6 +44,8 @@ final class CDP {
     var inputReady = false
     /// The drag data Chrome handed over instead of starting a drag of its own (Input.setInterceptDrags).
     var interceptedDrag: JSONObject?
+    /// Forwards domain events (console, network) to Tab observers.
+    var onEvent: ((String, JSONObject, String) -> Void)?
 
     private struct Child {
         /// Runtime.enable in the child session; frame lookups wait for it.
@@ -51,12 +56,14 @@ final class CDP {
         self.view = view
     }
 
-    /// Turns on what frame access needs, once per DevTools session.
+    /// Turns on frame access, console capture, and network recording once per DevTools session.
     func start() async throws {
         if let started { return try await started.value }
         let task = Task { @MainActor in
-            _ = try await self.send("Runtime.enable")
-            _ = try await self.send("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": false, "flatten": false])
+            async let runtime = self.send("Runtime.enable")
+            async let network = self.send("Network.enable")
+            async let target = self.send("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": false, "flatten": false])
+            _ = try await (runtime, network, target)
         }
         started = task
         do {
@@ -75,6 +82,8 @@ final class CDP {
         inputReady = false
         interceptedDrag = nil
         authorizations = [:]
+        mocks = []
+        fetchEnabled = false
         for session in Array(children.keys) { dropChild(session, reason: reason) }
     }
 
@@ -210,8 +219,56 @@ final class CDP {
     func authorize(origin: String, value: String) async throws {
         try await start()
         authorizations[origin] = value
-        let patterns = authorizations.keys.sorted().map { ["urlPattern": "\($0)/*", "requestStage": "Request"] }
+        try await syncFetch()
+    }
+
+    func addMock(_ mock: NetworkMock) async throws {
+        try await start()
+        if let index = mocks.firstIndex(where: { $0.pattern == mock.pattern }) {
+            mocks[index] = mock
+        } else {
+            mocks.append(mock)
+        }
+        try await syncFetch()
+    }
+
+    func removeMock(pattern: String?) async throws -> Int {
+        let before = mocks.count
+        if let pattern {
+            mocks.removeAll { $0.pattern == pattern }
+        } else {
+            mocks.removeAll()
+        }
+        let removed = before - mocks.count
+        if removed > 0 {
+            try await syncFetch()
+        }
+        return removed
+    }
+
+    /// Coordinates `Fetch.enable`/`Fetch.disable` across both `--basic-auth` and `net mock` rules on `pageSession`.
+    private func syncFetch() async throws {
+        if authorizations.isEmpty && mocks.isEmpty {
+            if fetchEnabled {
+                fetchEnabled = false
+                _ = try? await sendThroughPageSession("Fetch.disable")
+            }
+            return
+        }
+        var patterns: [JSONObject] = []
+        if !mocks.isEmpty {
+            patterns.append(["urlPattern": "*", "requestStage": "Request"])
+        } else {
+            for origin in authorizations.keys.sorted() {
+                patterns.append(["urlPattern": "\(origin)/*", "requestStage": "Request"])
+            }
+        }
+        if fetchEnabled {
+            _ = try? await sendThroughPageSession("Fetch.disable")
+            fetchEnabled = false
+        }
         _ = try await sendThroughPageSession("Fetch.enable", ["patterns": patterns])
+        fetchEnabled = true
     }
 
     private func authorization(for url: String) -> String? {
@@ -282,17 +339,7 @@ final class CDP {
             guard let child = params["sessionId"] as? String else { return }
             dropChild(child, reason: "the frame is gone")
         case "Fetch.requestPaused":
-            guard let id = params["requestId"] as? String else { return }
-            let request = params["request"] as? JSONObject ?? [:]
-            var reply: JSONObject = ["requestId": id]
-            var headers = (request["headers"] as? JSONObject ?? [:]).compactMapValues { $0 as? String }
-            if let value = authorization(for: request["url"] as? String ?? ""),
-               !headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
-                headers["Authorization"] = value
-                reply["headers"] = headers.map { ["name": $0.key, "value": $0.value] }
-            }
-            // A held request waits until it is continued, so even a failed lookup lets it go.
-            Task { @MainActor in _ = try? await self.send("Fetch.continueRequest", reply, session: session, timeout: .seconds(10)) }
+            handleFetchPaused(params, session: session)
         case "Target.receivedMessageFromTarget" where session.isEmpty:
             guard let child = params["sessionId"] as? String, let text = params["message"] as? String,
                   let message = try? Self.decode(text) else { return }
@@ -307,7 +354,123 @@ final class CDP {
                 handle(inner, message["params"] as? JSONObject ?? [:], session: child)
             }
         default:
-            break
+            if session != pageSession {
+                onEvent?(method, params, session)
+            }
+        }
+    }
+
+    private func handleFetchPaused(_ params: JSONObject, session: String) {
+        guard let id = params["requestId"] as? String else { return }
+        let request = params["request"] as? JSONObject ?? [:]
+        let url = request["url"] as? String ?? ""
+
+        if let mock = mocks.last(where: { $0.matches(url) }) {
+            if mock.isResponseStage {
+                // CEF/Chromium 158 keeps the original response headers on Response-stage Fetch pauses even after
+                // Fetch.continueResponse or Fetch.fulfillRequest, so response-modifying mocks fetch upstream at the
+                // Request stage and fulfill with the modified headers and body.
+                let auth = authorization(for: url)
+                Task { @MainActor in
+                    await self.fulfillModifiedResponse(requestID: id, request: request, mock: mock, auth: auth, session: session)
+                }
+                return
+            }
+            var headers: [JSONObject] = mock.headers.map { ["name": $0.name, "value": $0.value] }
+            if !mock.headers.contains(where: { $0.name.lowercased() == "content-type" }) {
+                headers.append(["name": "Content-Type", "value": mock.contentType ?? "text/plain; charset=utf-8"])
+            }
+            let reply: JSONObject = [
+                "requestId": id,
+                "responseCode": mock.status ?? 200,
+                "responseHeaders": headers,
+                "body": Data((mock.body ?? "").utf8).base64EncodedString(),
+            ]
+            Task { @MainActor in _ = try? await self.send("Fetch.fulfillRequest", reply, session: session, timeout: .seconds(10)) }
+            return
+        }
+
+        var reply: JSONObject = ["requestId": id]
+        var headers = (request["headers"] as? JSONObject ?? [:]).compactMapValues { $0 as? String }
+        if let value = authorization(for: url),
+           !headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
+            headers["Authorization"] = value
+            reply["headers"] = headers.map { ["name": $0.key, "value": $0.value] }
+        }
+        // A held request waits until it is continued, so even a failed lookup lets it go.
+        Task { @MainActor in _ = try? await self.send("Fetch.continueRequest", reply, session: session, timeout: .seconds(10)) }
+    }
+
+    private func fulfillModifiedResponse(requestID: String, request: JSONObject, mock: NetworkMock, auth: String?, session: String) async {
+        guard let urlString = request["url"] as? String, let url = URL(string: urlString) else {
+            _ = try? await send("Fetch.continueRequest", ["requestId": requestID], session: session, timeout: .seconds(10))
+            return
+        }
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = request["method"] as? String ?? "GET"
+        var reqHeaders = (request["headers"] as? JSONObject ?? [:]).compactMapValues { $0 as? String }
+        if let auth, !reqHeaders.keys.contains(where: { $0.lowercased() == "authorization" }) {
+            reqHeaders["Authorization"] = auth
+        }
+        for (name, value) in reqHeaders {
+            urlRequest.setValue(value, forHTTPHeaderField: name)
+        }
+        if let postData = request["postData"] as? String {
+            urlRequest.httpBody = Data(postData.utf8)
+        }
+        do {
+            let (data, response) = try await Self.mockSession.data(for: urlRequest)
+            let http = response as? HTTPURLResponse
+            let removed = Set(mock.removeHeaders.map { $0.lowercased() })
+            var overridden = Set(mock.headers.map { $0.name.lowercased() })
+            if mock.contentType != nil { overridden.insert("content-type") }
+            var finalHeaders: [JSONObject] = []
+            if let fields = http?.allHeaderFields {
+                for (rawKey, rawVal) in fields {
+                    let name = String(describing: rawKey)
+                    let lower = name.lowercased()
+                    if removed.contains(lower) || overridden.contains(lower)
+                        || lower == "content-length" || lower == "content-encoding"
+                        || lower == "transfer-encoding" || lower == "connection" {
+                        continue
+                    }
+                    finalHeaders.append(["name": name, "value": String(describing: rawVal)])
+                }
+            }
+            for header in mock.headers {
+                finalHeaders.append(["name": header.name, "value": header.value])
+            }
+            if let contentType = mock.contentType, !mock.headers.contains(where: { $0.name.lowercased() == "content-type" }) {
+                finalHeaders.append(["name": "Content-Type", "value": contentType])
+            }
+            let bodyData = mock.body.map { Data($0.utf8) } ?? data
+            let reply: JSONObject = [
+                "requestId": requestID,
+                "responseCode": mock.status ?? http?.statusCode ?? 200,
+                "responseHeaders": finalHeaders,
+                "body": bodyData.base64EncodedString(),
+            ]
+            _ = try? await send("Fetch.fulfillRequest", reply, session: session, timeout: .seconds(10))
+        } catch {
+            _ = try? await send("Fetch.failRequest", ["requestId": requestID, "errorReason": "Failed"], session: session, timeout: .seconds(10))
+        }
+    }
+
+    private static let mockSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 20
+        return URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+    }()
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
         }
     }
 

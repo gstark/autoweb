@@ -81,6 +81,8 @@ final class Workspace {
     /// The `download` command waiting for a file. On the workspace, not a tab: a link with target=_blank downloads
     /// in the popup it opens.
     @ObservationIgnored var download: DownloadWait?
+    /// Origins loaded by `state load` whose localStorage is waiting for a tab to navigate there.
+    @ObservationIgnored var pendingStorage: [String: [StorageState.Item]] = [:]
 
     init(name: String, profileName: String?, profile: AWProfile) {
         self.name = name
@@ -184,6 +186,13 @@ final class Tab {
     @ObservationIgnored var dialog: PendingDialog?
     /// Files for the page's next file chooser (`upload` on a button that opens one).
     @ObservationIgnored var uploadFiles: [String]?
+    @ObservationIgnored var consoleMessages: [ConsoleEntry] = []
+    @ObservationIgnored var unreadConsoleErrors = 0
+    @ObservationIgnored var networkRequests: [NetworkEntry] = []
+    @ObservationIgnored var networkByCDPID: [String: Int] = [:]
+    @ObservationIgnored var nextNetworkID = 1
+    @ObservationIgnored var emulation = ViewportEmulation()
+    @ObservationIgnored var pendingStorageScriptID: String?
     /// Set once loading starts, so a waiter is answered by the end of a load and not by an earlier idle state.
     @ObservationIgnored private var sawLoadingStart = false
     @ObservationIgnored private var loadFailure: LoadOutcome?
@@ -206,6 +215,14 @@ final class Tab {
         let adapter = TabDelegate(tab: self)
         self.adapter = adapter
         view.delegate = adapter
+        self.cdp.onEvent = { [weak self] method, params, session in
+            guard let self else { return }
+            if method == "Runtime.consoleAPICalled" || method == "Runtime.exceptionThrown" {
+                self.recordConsole(method, params)
+            } else if session.isEmpty && method.hasPrefix("Network.") {
+                self.recordNetwork(method, params)
+            }
+        }
     }
 
     var isAttached: Bool { view.isAttached }
@@ -213,6 +230,11 @@ final class Tab {
     /// Shows the ask bar over this tab. Only the model changes: the window stays where it is and nothing takes focus.
     func ask(_ message: String) {
         askMessage = message
+    }
+
+    /// Hides the ask bar when the command ends via condition, timeout, or error.
+    func cancelAsk() {
+        askMessage = nil
     }
 
     /// The person pressed Done.
@@ -298,6 +320,13 @@ final class Tab {
     fileprivate func didAttach() {
         if closeRequested {
             view.closeBrowserForce(true)
+        } else {
+            // Enable Runtime and Network immediately on attach so early console messages and requests are recorded.
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = try? await self.cdp.start()
+                await self.syncPendingStorageScript()
+            }
         }
         attached.fire(true)
     }
@@ -355,6 +384,10 @@ final class Tab {
 
     fileprivate func titleChanged(_ title: String) { self.title = title }
     fileprivate func urlChanged(_ url: String) { self.url = url }
+    fileprivate func didFinishLoadingURL(_ url: String) {
+        self.url = url
+        consumePendingStorage(for: url)
+    }
 
     fileprivate func popup(url: String, userGesture: Bool) -> AWBrowserView? {
         onPopup?(self, url, userGesture)
@@ -371,6 +404,7 @@ final class Tab {
     }
 
     fileprivate func devToolsDetached() {
+        pendingStorageScriptID = nil
         cdp.reset()
     }
 }
@@ -424,7 +458,7 @@ private final class TabDelegate: NSObject, AWBrowserViewDelegate {
     }
 
     func browserView(_ view: AWBrowserView, didFinishLoadingURL url: String, httpStatusCode statusCode: Int) {
-        _ = onTab { $0.urlChanged(url) }
+        _ = onTab { $0.didFinishLoadingURL(url) }
     }
 
     func browserView(_ view: AWBrowserView, didReceiveDevToolsEvent method: String, paramsJSON: String) {
