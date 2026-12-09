@@ -1,21 +1,138 @@
 # autoweb
 
-A browser for coding agents on macOS, built on Chromium.
+A real Chromium browser for coding agents on macOS.
 
-autoweb is the Chromium sibling of [agweb](https://github.com/paul-nameless/agweb), which runs on WebKit. The goal is the same: one window that never takes focus, driven by agents from the shell, with a dashboard that shows every agent's tabs live.
+**autoweb** gives your coding agents a shared, visible Chromium window that **never steals focus**, driven from the shell. Every agent works in parallel inside its own isolated workspace while a live Dashboard lets you watch all of them at a glance—and step in with one click whenever a site needs 1Password, MFA, or a human touch.
 
-Chromium adds what WebKit cannot give agweb:
+`autoweb` is the Chromium sibling of [agweb](https://github.com/paul-nameless/agweb) (which runs on WebKit). Building on Chromium Embedded Framework (CEF) adds what WebKit cannot:
 
-- The Chrome DevTools Protocol, so Playwright and other CDP tools can attach.
-- Chrome extensions.
-- Sites that only work in Chrome.
+- **Chrome DevTools Protocol (CDP)** — attach Playwright (`connectOverCDP`) or any CDP client through a focus-safe proxy.
+- **MV3 Chrome extensions** — load unpacked Chrome extensions into persistent profiles.
+- **Full Chromium compatibility** — sites, WebAuthn passkeys, mobile emulation, and web APIs that expect Chrome.
 
-## Build, Install, and Test
+![Autoweb Dashboard showing four parallel agent workspaces](docs/screenshots/dashboard.png)
 
-Requires macOS 15+ (Apple Silicon), Xcode/Swift toolchain, `cmake`, `ninja`, and `just`.
+*Live Dashboard (`⌘D` or `autoweb dashboard -o`) showing four parallel agent workspaces, their profile type (`ephemeral` vs. named), last command, and an active `ask` handoff.*
+
+---
+
+## Quick example
 
 ```sh
-# 1. Fetch prebuilt CEF and build libcef_dll_wrapper (cached across worktrees)
+# Open a site in an isolated workspace (ephemeral profile by default)
+autoweb -w fix-login open https://app.example.com
+
+# Inspect the page as an accessibility tree with stable [ref=eN] handles
+autoweb -w fix-login snapshot
+
+# Click and fill; each reply includes a ### Changes diff of what updated
+autoweb -w fix-login fill 'role=textbox[name="Email"]' "alice@example.com"
+autoweb -w fix-login fill 'role=textbox[name="Password"]' --secret-cmd 'pass show app.example.com'
+autoweb -w fix-login click 'role=button[name="Sign in"]'
+
+# Wait for navigation, check for console errors, and clean up
+autoweb -w fix-login wait --url /dashboard
+autoweb -w fix-login console list error
+autoweb -w fix-login close
+```
+
+---
+
+## Why autoweb?
+
+### Never steals focus
+CLI commands never activate Autoweb, raise its window, or steal keyboard input. File uploads (`upload`) and downloads (`download`) bypass macOS `NSOpenPanel` / `NSSavePanel` dialogs, and the built-in CDP proxy intercepts `Page.bringToFront` and `Target.activateTarget` so even attached Playwright scripts cannot yank focus away from your editor.
+
+### Parallel workspaces & persistent profiles
+- **Workspaces (`-w <name>`)** isolate each agent's tabs and give it a private clipboard (`clipboard get|set`) separate from your Mac's clipboard. Agent tabs are muted by default and idle tabs automatically unload after 30 minutes to save memory.
+- **Ephemeral vs. named profiles (`-p <name>`)**: Without `-p`, a workspace starts in a clean, extension-free in-memory profile that vanishes on `close`. With `-p work`, logins, cookies, `localStorage`, virtual passkeys, per-profile proxies, and MV3 extensions persist across runs and can be shared concurrently across workspaces.
+
+### Token-efficient snapshots & smart targeting
+- `snapshot` emits a compact accessibility tree with persistent `[ref=eN]` handles that work across open shadow roots and cross-origin iframes.
+- Target elements by ref (`e12`), ARIA role (`role=button[name="Save"]`), text (`text="Save"`), or CSS selector, with `>> nth=0` disambiguation.
+- Actions auto-wait for visibility and enabled state, detect occluding overlays, run at human speed by default (or `--instant`), and return a `### Changes` diff so agents rarely need to re-snapshot after every click.
+- Extract clean readable articles with `markdown` (powered by [Defuddle](https://github.com/kepano/defuddle)) or search the full tree with `find`.
+
+### Secrets, 1Password, and human handoff
+- **Zero-leak credentials**: Pass `--secret-cmd` (e.g. `pass`, `op`, `bw`) or `--secret-file` to `fill`, `open --basic-auth`, or `profile proxy set`. The secret is never passed on the command line or stored in the agent transcript, and is redacted to `<hidden>` in replies, snapshots, evals, and logs.
+- **Login detection & `ask` bar**: When a page requires login, MFA, or SSO, autoweb flags it in `### Page`. The agent runs `autoweb ask "Please sign in" --url /dashboard`, which reveals a non-activating inline Ask Bar with a native **1Password** button (`⌘\`) that fills credentials (including two-step forms and TOTP codes) via trusted CDP input—and resumes the agent automatically as soon as the condition is met or you click Done.
+
+| Parallel workspaces in the sidebar | Inline `ask` handoff with 1Password (`⌘\`) |
+| --- | --- |
+| ![Autoweb sidebar with parallel agent workspaces](docs/screenshots/workspace.png) | ![Autoweb inline Ask Bar with 1Password button](docs/screenshots/ask-bar.png) |
+
+### Chrome DevTools Protocol & MV3 extensions
+- `autoweb -w task cdp url` returns a loopback URL for Playwright's `chromium.connectOverCDP(url)`. Playwright coexists with `autoweb` CLI commands, cannot raise the window, and `browser.close()` cleanly disconnects without killing the app.
+- `autoweb ext load ./my-extension` stages unpacked Manifest V3 extensions for persistent profiles.
+
+### Debugging, mocking, media, and recording
+- **Inspect & mock**: `console list`, `net list`, `net show`, and glob-based `net mock` for stubbing API responses.
+- **Visuals & exports**: Element or full-page `screenshot` (`--2x`), `pdf`, real Chromium device & color-scheme `viewport emulate`, and 30 fps H.264 demo recordings (`video start`) with animated cursor, click rings, and idle trimming.
+- **Privacy & emulation**: Per-workspace EasyList/uBO `adblock`, fake `geo` location, fake camera/microphone `media` (test pattern or `.mp4`), Playwright `state save|load`, cookie management, and CDP WebAuthn `passkey` management.
+
+### Remote Linux VMs over Tailscale
+Drive your Mac's Chromium browser from headless Linux devboxes or CI VMs over Tailscale:
+
+```sh
+# On your Mac: install the loopback LaunchAgent and expose it as svc:autoweb
+autoweb serve install
+```
+
+From any Linux VM on your tailnet (x86_64 or arm64), download the zero-dependency Python 3 remote CLI from the Mac host and run the exact same `autoweb` commands. Endpoint discovery is automatic (`svc:autoweb` or macOS peers on port `19415`), each VM defaults to its own hostname workspace, and file arguments (`screenshot -o`, `pdf`, `download`, `upload`, `state`, `media`) transfer transparently over HTTPS. See [skill/SKILL.md](skill/SKILL.md#remote-linux-vms-via-tailscale) for the one-line bootstrap snippet.
+
+---
+
+## Command overview
+
+Run `autoweb help` for all flags or `autoweb help <command>` for detailed options. Every command supports `--raw` (plain output, metadata on stderr), `--json` (structured output), and `-o <path>` (CLI writes the file directly).
+
+| Category | Commands |
+| --- | --- |
+| **Navigation** | `open`, `goto`, `back`, `forward`, `reload`, `history`, `tab list\|new\|select\|close` |
+| **Reading** | `snapshot`, `find`, `markdown`, `eval` (`js`), `screenshot`, `pdf` |
+| **Interaction** | `click`, `check`, `uncheck`, `hover`, `drag`, `fill`, `select`, `type`, `press`, `scroll`, `highlight`, `mouse`, `key` |
+| **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`), `ask`, `dialog accept\|dismiss\|status` |
+| **Files & state** | `upload`, `download`, `cookie`, `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
+| **Debugging & CDP** | `console list\|clear`, `net list\|show\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
+| **Emulation & media** | `viewport get\|resize\|emulate`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |
+| **App & remote** | `ws list\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `serve`, `install`, `update` |
+
+---
+
+## Keyboard shortcuts
+
+When you interact with the Autoweb window directly:
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘D` | Toggle live thumbnail Dashboard |
+| `⌘K` | Fuzzy tab & workspace switcher |
+| `⌃⇥` | Recent tabs switcher |
+| `⌘S` | Toggle sidebar |
+| `⌘\` | Autofill login with 1Password |
+| `⌘L` | Open location |
+| `⌘T` / `⇧⌘N` | New tab / New workspace |
+| `⌘F` / `⌘G` / `⇧⌘G` | Find in page / Next / Previous |
+| `⌘,` | Settings (theme, Chrome UI scale, globals, extensions, passkeys) |
+| `⇧⌘0` | Show browser |
+
+---
+
+## Architecture
+
+- **`AutowebCore` (pure Swift)** — CLI parser, IPC protocol, target selector parsing, snapshot formatting, secret redaction, network mock rules, adblock filter lists, Tailscale HTTP bridge, and update verification. Compiles and passes unit tests without a CEF checkout.
+- **`CEFBridge` & `CEFHelper` (Objective-C++ / C++20)** — Thin wrapper around Chromium Embedded Framework, loaded dynamically at runtime via `CefScopedLibraryLoader`.
+- **`AutowebApp` (Swift / AppKit / SwiftUI)** — Single-window native macOS app hosting CEF browser views, the live Dashboard, inline Ask/Find bars, 1Password autofill, `CDPProxy`, and per-workspace command queues.
+- **`autoweb` CLI & `autoweb-remote.py`** — Thin native CLI talking to the running app over a local socket, plus a stdlib-only Python 3 remote CLI served over Tailscale.
+
+---
+
+## Build, install, and test
+
+Requires **macOS 15+** on **Apple Silicon**, Xcode / Swift toolchain, `cmake`, `ninja`, and `just`.
+
+```sh
+# 1. Fetch prebuilt CEF and build libcef_dll_wrapper (cached in ~/Library/Caches/autoweb/cef)
 scripts/fetch-cef.sh
 
 # 2. Build and install /Applications/Autoweb.app and link the `autoweb` CLI
@@ -23,9 +140,30 @@ just install
 
 # 3. Install the agent skill for Claude Code, Codex, and Antigravity
 autoweb install skill
-
-# Run unit tests (works with or without .cef)
-just test
 ```
 
-See [skill/SKILL.md](skill/SKILL.md) for the full CLI usage guide, agent patterns, and remote Tailscale setup.
+### Testing & packaging
+
+```sh
+# Pure-Swift unit tests (works with or without .cef)
+just test
+
+# Isolated end-to-end selftest suite against a built Autoweb.app
+just selftest
+
+# Build a signed release DMG (pass --dry-run to skip notarization)
+just dmg --dry-run
+```
+
+For the full agent usage guide, patterns, and troubleshooting, see [skill/SKILL.md](skill/SKILL.md).
+
+---
+
+## Credits
+
+- Inspired by [agweb](https://github.com/paul-nameless/agweb) by paul-nameless.
+- Readable article extraction powered by [Defuddle](https://github.com/kepano/defuddle) (MIT, Steph Ango).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
