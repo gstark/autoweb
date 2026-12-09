@@ -4,10 +4,16 @@
 # --test [DIR] builds a throwaway copy in DIR (default /tmp/awtest) with the bundle id com.gstark.autoweb.test,
 # signs it ad hoc, and prints the app path. Run it with AUTOWEB_ROOT set; a test build refuses the default root.
 #   APP=$(scripts/build.sh --test /tmp/aw-x) && open -g -n --env AUTOWEB_ROOT=/tmp/aw-x/root "$APP"
+# CONFIG=debug builds the Swift code without optimization into build/debug/Autoweb.app. The default is release.
 set -eu
 cd "$(dirname "$0")/.."
 export CC=/usr/bin/clang
-app=build/Autoweb.app
+config=${CONFIG:-release}
+case $config in
+    release) app=build/Autoweb.app ;;
+    debug) app=build/debug/Autoweb.app ;;
+    *) echo "build: CONFIG must be debug or release, not $config" >&2; exit 2 ;;
+esac
 test=false
 if [ "${1:-}" = --test ]; then app=${2:-/tmp/awtest}/Autoweb.app test=true; fi
 case $app in /*) ;; *) app=$PWD/$app ;; esac
@@ -25,8 +31,8 @@ fi
 
 # The manifest decides from .cef whether the app targets exist. SwiftPM's shared manifest cache can hold an answer from
 # before .cef was linked (a `swift test` in a fresh worktree), so it is skipped.
-/usr/bin/swift build -c release --manifest-cache none >&2
-bin=$(/usr/bin/swift build -c release --manifest-cache none --show-bin-path)
+/usr/bin/swift build -c "$config" --manifest-cache none >&2
+bin=$(/usr/bin/swift build -c "$config" --manifest-cache none --show-bin-path)
 
 app_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw Resources/Info.plist)
 $test && app_id=$app_id.test
