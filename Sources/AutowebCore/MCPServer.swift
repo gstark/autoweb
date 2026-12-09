@@ -17,7 +17,7 @@ public final class MCPServer: Sendable {
     public static let maxLineBytes = Autoweb.maxRequestBytes
 
     private static let excludedExactCommands: Set<String> = [
-        "mcp", "help", "quit", "ws close-all", "profile delete",
+        "mcp", "help", "quit", "ws close-all", "profile delete", "batch",
     ]
     private static let excludedPrefixes: [String] = [
         "install ", "update ", "serve ",
@@ -140,7 +140,7 @@ public final class MCPServer: Sendable {
                 }
             }
 
-            guard let rawResponse = host.send(invocation.request(defaultWorkspace: workspace), CLIRunner.waitSeconds(invocation)) else {
+            guard let rawResponse = host.send(invocation.request(defaultWorkspace: workspace), CLIRunner.waitSeconds(invocation.request(defaultWorkspace: workspace))) else {
                 return ExecutionOutcome(response: .failure("no response from Autoweb \(files.appLocation)"))
             }
 
