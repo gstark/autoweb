@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute build version
+        id: version
+        run: |
+          base="$(/usr/bin/tr -d ' \t\r\n' < VERSION)"
+          stamp="$(/bin/date -u +%Y%m%d%H%M)"
+          version="${base}-${stamp}"
+          printf '%s\n' "$version" > VERSION
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Release version: $version"
+
+      - name: Cache CEF
+        id: cef-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/autoweb/cef
+          key: cef-macos-arm64-${{ hashFiles('scripts/fetch-cef.sh') }}
+
+      - name: Install build tools (on CEF cache miss)
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            brew install cmake ninja
+          fi
+
+      - name: Fetch CEF
+        run: scripts/fetch-cef.sh
+
+      - name: Run unit tests
+        run: CC=/usr/bin/clang /usr/bin/swift test --manifest-cache none
+
+      - name: Build and package DMG
+        id: package
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          scripts/release.sh --dry-run --version "$version"
+          dmg="build/Autoweb-${version}-arm64.dmg"
+          sha_file="${dmg}.sha256"
+          sha="$(/usr/bin/awk '{ print $1; exit }' "$sha_file")"
+          echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
+          echo "sha_file=$sha_file" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          tag="${{ steps.version.outputs.tag }}"
+          short_sha="$(git rev-parse --short HEAD)"
+          gh release create "$tag" \
+            "${{ steps.package.outputs.dmg }}" \
+            "${{ steps.package.outputs.sha_file }}" \
+            --target "${{ github.sha }}" \
+            --title "Autoweb ${version}" \
+            --notes "Automated arm64 build of ${short_sha}."
+
+      - name: Update Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::Missing HOMEBREW_TAP_TOKEN secret. Add a fine-grained PAT with Contents (Read and write) on gstark/homebrew-tap." >&2
+            exit 1
+          fi
+
+          version="${{ steps.version.outputs.version }}"
+          sha="${{ steps.package.outputs.sha }}"
+          tap_dir="$(mktemp -d)"
+          trap 'rm -rf "$tap_dir"' EXIT
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/gstark/homebrew-tap.git" "$tap_dir"
+          mkdir -p "$tap_dir/Casks"
+
+          cat > "$tap_dir/Casks/autoweb.rb" <<EOF
+          cask "autoweb" do
+            version "${version}"
+            sha256 "${sha}"
+
+            url "https://github.com/gstark/autoweb/releases/download/v#{version}/Autoweb-#{version}-arm64.dmg"
+            name "Autoweb"
+            desc "Chromium browser for coding agents on macOS"
+            homepage "https://github.com/gstark/autoweb"
+
+            depends_on arch: :arm64
+            depends_on macos: :sequoia
+
+            app "Autoweb.app"
+            binary "#{appdir}/Autoweb.app/Contents/Helpers/autoweb"
+
+            # The build is ad-hoc signed and not notarized, so remove the quarantine flag to let it open.
+            postflight_steps do
+              run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Autoweb.app"]
+            end
+
+            uninstall quit: "com.gstark.autoweb"
+          end
+          EOF
+
+          git -C "$tap_dir" config user.name "github-actions[bot]"
+          git -C "$tap_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$tap_dir" add Casks/autoweb.rb
+          if git -C "$tap_dir" diff --cached --quiet; then
+            echo "Homebrew cask already up to date."
+            exit 0
+          fi
+          git -C "$tap_dir" commit -m "Update autoweb to ${version}"
+          git -C "$tap_dir" push origin HEAD:main

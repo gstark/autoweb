@@ -127,9 +127,22 @@ When you interact with the Autoweb window directly:
 
 ---
 
-## Build, install, and test
+## Install
 
-Requires **macOS 15+** on **Apple Silicon**, Xcode / Swift toolchain, `cmake`, `ninja`, and `just`.
+Requires **macOS 15+** on **Apple Silicon**.
+
+### Homebrew
+
+```sh
+brew install gstark/tap/autoweb
+
+# Install the agent skill for Claude Code, Codex, and Antigravity
+autoweb install skill
+```
+
+### Build from source
+
+Requires Xcode / Swift toolchain, `cmake`, `ninja`, and `just`.
 
 ```sh
 # 1. Fetch prebuilt CEF and build libcef_dll_wrapper (cached in ~/Library/Caches/autoweb/cef)
