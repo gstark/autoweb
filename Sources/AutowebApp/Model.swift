@@ -151,7 +151,19 @@ final class Tab {
 
     /// The CEF delegate. AWBrowserView holds its delegate weakly, so the tab keeps it alive.
     @ObservationIgnored private var adapter: TabDelegate?
+    @ObservationIgnored let cdp: CDP
+    /// What happened to the tab since the last reply (a redirect, a move nobody asked for); said once.
+    @ObservationIgnored var events: [String] = []
+    /// The URL the last reply showed, to tell when the tab moved between commands.
+    @ObservationIgnored var lastCommandURL: String?
+    /// The highest ref any frame of this tab handed out. Every frame starts counting above it, so refs never collide.
+    @ObservationIgnored var refSeed = 0
+    /// Refs that live in a frame the page's own scripts cannot reach (a cross-origin iframe), and that frame.
+    @ObservationIgnored var frameRefs: [String: FrameHandle] = [:]
+    /// The last snapshot of each target ("" is the whole page), for `snapshot --diff`.
+    @ObservationIgnored var snapshots: [String: (doc: String, tree: String)] = [:]
     @ObservationIgnored let attached = Signal<Bool>()
+    @ObservationIgnored let loadStarted = Signal<Void>()
     @ObservationIgnored let loaded = Signal<LoadOutcome>()
     @ObservationIgnored let closed = Signal<Void>()
     /// Fires when the person answers the ask bar, or with false when the tab closes first.
@@ -174,6 +186,7 @@ final class Tab {
         self.workspace = workspace
         self.view = view
         self.url = initialURL
+        self.cdp = CDP(view: view)
         let adapter = TabDelegate(tab: self)
         self.adapter = adapter
         view.delegate = adapter
@@ -223,6 +236,20 @@ final class Tab {
         sawLoadingStart = false
         loadFailure = nil
         loadOutcome = nil
+    }
+
+    /// A load began since the last beginLoadWait, or already ended.
+    var loadBegan: Bool { sawLoadingStart || loadOutcome != nil }
+
+    /// Waits for a navigation the tab was just told to make. A same-document one (a fragment, pushState) never loads,
+    /// so a load that has not begun within `startWithin` is taken as none. nil when the load outlasted `timeout`.
+    func waitForNavigation(startWithin: Duration = .milliseconds(500), timeout: Duration) async -> LoadOutcome? {
+        if isClosed { return .closed }
+        if !loadBegan && !isLoading {
+            _ = await loadStarted.wait(timeout: startWithin)
+            if !loadBegan && !isLoading { return .finished }
+        }
+        return await waitForLoad(timeout: timeout)
     }
 
     /// nil when `timeout` ran out first.
@@ -275,8 +302,10 @@ final class Tab {
             askAnswered.fire(false)
         }
         cancelLogin()
+        cdp.reset("tab \(id) closed")
         // Every command waiting on this tab returns now instead of at its timeout.
         attached.fire(false)
+        loadStarted.fire(())
         loaded.fire(.closed)
         closed.fire(())
         onClose?(self)
@@ -288,6 +317,7 @@ final class Tab {
         self.canGoForward = canGoForward
         if isLoading {
             sawLoadingStart = true
+            loadStarted.fire(())
         } else if sawLoadingStart {
             sawLoadingStart = false
             let outcome = loadFailure ?? .finished
@@ -314,6 +344,14 @@ final class Tab {
         // Only the proxy's own challenge gets the stored login; a site asking for one never sees it.
         guard isProxy else { return nil }
         return proxyCredentials?()
+    }
+
+    fileprivate func devToolsEvent(_ method: String, paramsJSON: String) {
+        cdp.handle(method, paramsJSON: paramsJSON)
+    }
+
+    fileprivate func devToolsDetached() {
+        cdp.reset()
     }
 }
 
@@ -367,6 +405,14 @@ private final class TabDelegate: NSObject, AWBrowserViewDelegate {
 
     func browserView(_ view: AWBrowserView, didFinishLoadingURL url: String, httpStatusCode statusCode: Int) {
         _ = onTab { $0.urlChanged(url) }
+    }
+
+    func browserView(_ view: AWBrowserView, didReceiveDevToolsEvent method: String, paramsJSON: String) {
+        _ = onTab { $0.devToolsEvent(method, paramsJSON: paramsJSON) }
+    }
+
+    func browserViewDidDetachDevTools(_ view: AWBrowserView) {
+        _ = onTab { $0.devToolsDetached() }
     }
 
     func browserView(_ view: AWBrowserView, handleAuthForHost host: String, port: Int, realm: String, scheme: String,

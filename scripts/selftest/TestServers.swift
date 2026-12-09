@@ -15,6 +15,8 @@ final class TestHTTPServer: @unchecked Sendable {
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var recorded: [String] = []
     private(set) var port = 0
+    /// Extra header lines for a request's reply, such as a 401's WWW-Authenticate or a 302's Location.
+    var extraHeaders: (_ requestLine: String) -> [String] = { _ in [] }
 
     // respond gets the request line, such as "GET /?b=a1 HTTP/1.1".
     convenience init(name: String, respond: @escaping (String) -> Reply) throws {
@@ -132,10 +134,11 @@ final class TestHTTPServer: @unchecked Sendable {
                 }
                 let reply = self.respond(requestLine, headers)
                 let wait = self.delay(requestLine)
+                let extra = self.extraHeaders(requestLine)
                 if wait > 0 {
-                    self.queue.asyncAfter(deadline: .now() + wait) { self.reply(on: connection, reply) }
+                    self.queue.asyncAfter(deadline: .now() + wait) { self.reply(on: connection, reply, extra: extra) }
                 } else {
-                    self.reply(on: connection, reply)
+                    self.reply(on: connection, reply, extra: extra)
                 }
             } else if isComplete || error != nil {
                 connection.cancel()
@@ -145,9 +148,10 @@ final class TestHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func reply(on connection: NWConnection, _ reply: Reply) {
+    private func reply(on connection: NWConnection, _ reply: Reply, extra: [String]) {
         let body = Data(reply.body.utf8)
         let head = "HTTP/1.1 \(reply.status)\r\n"
+            + extra.map { $0 + "\r\n" }.joined()
             + "Content-Type: \(reply.contentType)\r\n"
             + "Content-Length: \(body.count)\r\n"
             + "Cache-Control: no-store\r\n"

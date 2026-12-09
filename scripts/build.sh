@@ -34,8 +34,10 @@ frameworks=$contents/Frameworks
 framework="$frameworks/Chromium Embedded Framework.framework"
 # A stale helper or framework from an earlier build would keep its old signature and fail verification.
 /bin/rm -rf "$app"
-/bin/mkdir -p "$contents/MacOS" "$contents/Helpers" "$frameworks"
+/bin/mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Resources" "$frameworks"
 /bin/cp -f Resources/Info.plist "$contents/Info.plist"
+# markdown injects Defuddle into pages on demand; the app finds it through Bundle.main.
+/bin/cp -f Resources/defuddle.js Resources/defuddle-LICENSE "$contents/Resources/"
 /usr/bin/plutil -replace CFBundleIdentifier -string "$app_id" "$contents/Info.plist"
 /bin/cp -f "$bin/AutowebApp" "$contents/MacOS/Autoweb"
 # The CLI ships inside the app so it finds the bundle it came with (three levels up from its own path). Not in

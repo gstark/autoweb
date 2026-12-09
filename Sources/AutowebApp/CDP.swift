@@ -1,0 +1,314 @@
+import AutowebCore
+import CEFBridge
+import Foundation
+
+/// A decoded CDP result or event. Only the main actor touches one.
+typealias JSONObject = [String: Any]
+
+/// One frame of a tab: a frame id in the page's own session ("") or in an out-of-process iframe's session.
+struct FrameHandle: Hashable {
+    let session: String
+    let frameID: String
+}
+
+/// The tab's DevTools protocol, through CEF's in-process agent. No remote port opens.
+///
+/// CEF sends every method to the page target and cannot address a child session, so out-of-process iframes go through
+/// non-flattened `Target` sessions: `Target.sendMessageToTarget` carries the inner call and the reply comes back as a
+/// `Target.receivedMessageFromTarget` event. Same-process frames, cross-origin ones included, are reached through the
+/// default execution context `Runtime.enable` reports for each of them.
+@MainActor
+final class CDP {
+    private weak var view: AWBrowserView?
+    /// Each session's default execution contexts by frame id; "" is the page's own session.
+    private var contexts: [String: [String: Int]] = [:]
+    /// Out-of-process iframes attached through the page's session, by session id.
+    private var children: [String: Child] = [:]
+    /// Calls sent into a child session, waiting for their reply event.
+    private var waiting: [String: [Int: Once]] = [:]
+    private var nextMessageID = 1
+    private var started: Task<Void, Error>?
+    /// A session attached to the page itself, for the methods whose replies the page's own channel loses.
+    private var pageSession: String?
+    private var pageTarget: String?
+    /// `Authorization` values by origin, added to the tab's requests there and nowhere else.
+    private var authorizations: [String: String] = [:]
+
+    private struct Child {
+        /// Runtime.enable in the child session; frame lookups wait for it.
+        var ready: Task<Void, Never>?
+    }
+
+    init(view: AWBrowserView) {
+        self.view = view
+    }
+
+    /// Turns on what frame access needs, once per DevTools session.
+    func start() async throws {
+        if let started { return try await started.value }
+        let task = Task { @MainActor in
+            _ = try await self.send("Runtime.enable")
+            _ = try await self.send("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": false, "flatten": false])
+        }
+        started = task
+        do {
+            try await task.value
+        } catch {
+            started = nil
+            throw error
+        }
+    }
+
+    /// The agent went away (the browser closed or crashed): every waiting call fails, and the next start begins again.
+    func reset(_ reason: String = "the page's DevTools session ended") {
+        started = nil
+        contexts = [:]
+        pageSession = nil
+        authorizations = [:]
+        for session in Array(children.keys) { dropChild(session, reason: reason) }
+    }
+
+    // MARK: Calls
+
+    /// Sends one method to the page, or into a child session, and returns its result.
+    func send(_ method: String, _ params: JSONObject = [:], session: String = "", timeout: Duration = .seconds(30)) async throws -> JSONObject {
+        let json = try Self.encode(params)
+        let text: String = try await withCheckedThrowingContinuation { continuation in
+            let once = Once(continuation)
+            once.timer = Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                once.fail(Failure("\(method) did not answer within \(timeout.components.seconds) s"))
+            }
+            if session.isEmpty {
+                guard let view else { return once.fail(Failure("the tab is closed")) }
+                view.executeDevToolsMethod(method, paramsJSON: json) { ok, result in
+                    MainActor.assumeIsolated {
+                        ok ? once.succeed(result) : once.fail(Self.failure(method, result))
+                    }
+                }
+            } else {
+                guard children[session] != nil else { return once.fail(Failure("the frame is gone")) }
+                let id = nextMessageID
+                nextMessageID += 1
+                waiting[session, default: [:]][id] = once
+                let message: String
+                do {
+                    message = try Self.encode(["id": id, "method": method, "params": params])
+                } catch {
+                    waiting[session]?[id] = nil
+                    return once.fail(error)
+                }
+                Task { @MainActor in
+                    do {
+                        _ = try await self.send("Target.sendMessageToTarget", ["sessionId": session, "message": message], timeout: timeout)
+                    } catch {
+                        self.waiting[session]?[id] = nil
+                        once.fail(error)
+                    }
+                }
+            }
+        }
+        return try Self.decode(text)
+    }
+
+    /// Runs `expression` in a frame's main world (nil: the page's main frame) and returns its value, awaiting a
+    /// Promise. Page scripts return JSON text, so the value comes back as a string.
+    func evaluate(_ expression: String, in frame: FrameHandle? = nil, timeout: Duration = .seconds(30)) async throws -> String {
+        var params: JSONObject = ["expression": expression, "returnByValue": true, "awaitPromise": true]
+        var session = ""
+        if let frame {
+            guard let context = contexts[frame.session]?[frame.frameID] else { throw Failure("the frame is gone") }
+            session = frame.session
+            params["contextId"] = context
+        }
+        let reply = try await send("Runtime.evaluate", params, session: session, timeout: timeout)
+        if let details = reply["exceptionDetails"] as? JSONObject {
+            let exception = details["exception"] as? JSONObject
+            let text = (exception?["description"] as? String) ?? (details["text"] as? String) ?? "the script threw"
+            // A thrown Error's description ends with its stack; the first line says what went wrong.
+            throw Failure(text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? text)
+        }
+        let result = reply["result"] as? JSONObject
+        if let value = result?["value"] as? String { return value }
+        // A number or boolean as JavaScript writes it: true, not the 1 an NSNumber prints.
+        if let value = result?["value"], let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]) {
+            return String(decoding: data, as: UTF8.self)
+        }
+        return "undefined"
+    }
+
+    /// Sends a method that Chrome answers inside the very call that sends it, such as Page.getNavigationHistory.
+    /// CEF hands that reply over before the bridge waits for it, so it never arrives. In a session of the page's own,
+    /// the reply comes back as an event instead, which nothing can miss.
+    func sendThroughPageSession(_ method: String, _ params: JSONObject = [:]) async throws -> JSONObject {
+        try await start()
+        if pageSession.map({ children[$0] == nil }) ?? true {
+            pageSession = nil
+            let target = try await mainFrameID()
+            pageTarget = target
+            // Its reply is one of those lost; Target.attachedToTarget says when the session is there.
+            Task { @MainActor in
+                _ = try? await self.send("Target.attachToTarget", ["targetId": target, "flatten": false], timeout: .seconds(3))
+            }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while pageSession == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        guard let session = pageSession else { throw Failure("\(method) failed: DevTools could not attach to the page") }
+        return try await send(method, params, session: session)
+    }
+
+    /// Sends `Authorization: value` with every request the tab makes to `origin` (`scheme://host[:port]`), and with
+    /// no request anywhere else, by holding each request to that origin and adding the header before it goes.
+    func authorize(origin: String, value: String) async throws {
+        try await start()
+        authorizations[origin] = value
+        let patterns = authorizations.keys.sorted().map { ["urlPattern": "\($0)/*", "requestStage": "Request"] }
+        _ = try await sendThroughPageSession("Fetch.enable", ["patterns": patterns])
+    }
+
+    private func authorization(for url: String) -> String? {
+        guard let parts = URLComponents(string: url), let scheme = parts.scheme, let host = parts.host,
+              let origin = Address.webOrigin(scheme: scheme, host: host, port: parts.port) else { return nil }
+        return authorizations[origin]
+    }
+
+    // MARK: Frames
+
+    /// Every frame besides the page's main frame. Waits for child sessions still turning on Runtime.
+    func frames() async throws -> [FrameHandle] {
+        try await start()
+        for child in children.values { await child.ready?.value }
+        let main = try await mainFrameID()
+        var out: [FrameHandle] = []
+        for (session, byFrame) in contexts {
+            for frameID in byFrame.keys where !(session.isEmpty && frameID == main) {
+                out.append(FrameHandle(session: session, frameID: frameID))
+            }
+        }
+        return out.sorted { ($0.session, $0.frameID) < ($1.session, $1.frameID) }
+    }
+
+    private func mainFrameID() async throws -> String {
+        let tree = try await send("Page.getFrameTree")
+        guard let frame = (tree["frameTree"] as? JSONObject)?["frame"] as? JSONObject, let id = frame["id"] as? String else {
+            throw Failure("the page has no main frame")
+        }
+        return id
+    }
+
+    // MARK: Events
+
+    /// Every DevTools event of the tab arrives here, on the main thread.
+    func handle(_ method: String, paramsJSON: String) {
+        guard let params = try? Self.decode(paramsJSON) else { return }
+        handle(method, params, session: "")
+    }
+
+    private func handle(_ method: String, _ params: JSONObject, session: String) {
+        switch method {
+        case "Runtime.executionContextCreated":
+            guard let context = params["context"] as? JSONObject, let id = context["id"] as? Int,
+                  let aux = context["auxData"] as? JSONObject, aux["isDefault"] as? Bool == true,
+                  let frameID = aux["frameId"] as? String else { return }
+            contexts[session, default: [:]][frameID] = id
+        case "Runtime.executionContextDestroyed":
+            guard let id = params["executionContextId"] as? Int else { return }
+            contexts[session] = contexts[session]?.filter { $0.value != id }
+        case "Runtime.executionContextsCleared":
+            contexts[session] = [:]
+        case "Target.attachedToTarget" where session.isEmpty:
+            guard let child = params["sessionId"] as? String, let info = params["targetInfo"] as? JSONObject else { return }
+            if info["type"] as? String == "page", let target = info["targetId"] as? String, target == pageTarget {
+                children[child] = Child()
+                pageSession = child
+                return
+            }
+            guard info["type"] as? String == "iframe" else { return }
+            children[child] = Child()
+            children[child]?.ready = Task { @MainActor in
+                _ = try? await self.send("Runtime.enable", session: child, timeout: .seconds(5))
+            }
+        case "Target.detachedFromTarget" where session.isEmpty:
+            guard let child = params["sessionId"] as? String else { return }
+            dropChild(child, reason: "the frame is gone")
+        case "Fetch.requestPaused":
+            guard let id = params["requestId"] as? String else { return }
+            let request = params["request"] as? JSONObject ?? [:]
+            var reply: JSONObject = ["requestId": id]
+            var headers = (request["headers"] as? JSONObject ?? [:]).compactMapValues { $0 as? String }
+            if let value = authorization(for: request["url"] as? String ?? ""),
+               !headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
+                headers["Authorization"] = value
+                reply["headers"] = headers.map { ["name": $0.key, "value": $0.value] }
+            }
+            // A held request waits until it is continued, so even a failed lookup lets it go.
+            Task { @MainActor in _ = try? await self.send("Fetch.continueRequest", reply, session: session, timeout: .seconds(10)) }
+        case "Target.receivedMessageFromTarget" where session.isEmpty:
+            guard let child = params["sessionId"] as? String, let text = params["message"] as? String,
+                  let message = try? Self.decode(text) else { return }
+            if let id = message["id"] as? Int {
+                guard let once = waiting[child]?.removeValue(forKey: id) else { return }
+                if let error = message["error"] as? JSONObject {
+                    once.fail(Failure("CDP error: \(error["message"] as? String ?? "unknown")"))
+                } else {
+                    once.succeed((try? Self.encode(message["result"] as? JSONObject ?? [:])) ?? "{}")
+                }
+            } else if let inner = message["method"] as? String {
+                handle(inner, message["params"] as? JSONObject ?? [:], session: child)
+            }
+        default:
+            break
+        }
+    }
+
+    private func dropChild(_ session: String, reason: String) {
+        children[session] = nil
+        contexts[session] = nil
+        for once in (waiting.removeValue(forKey: session) ?? [:]).values { once.fail(Failure(reason)) }
+    }
+
+    // MARK: JSON
+
+    private static func encode(_ object: JSONObject) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func decode(_ text: String) throws -> JSONObject {
+        guard let object = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? JSONObject else {
+            throw Failure("CDP sent something that is not a JSON object")
+        }
+        return object
+    }
+
+    private static func failure(_ method: String, _ result: String) -> Failure {
+        let object = try? decode(result)
+        let message = object?["message"] as? String ?? object?["error"] as? String ?? result
+        return Failure("\(method) failed: \(message)")
+    }
+
+    /// Resumes its continuation exactly once: the reply, the timeout and a detach can each come first.
+    private final class Once {
+        private var continuation: CheckedContinuation<String, Error>?
+        var timer: Task<Void, Never>?
+
+        init(_ continuation: CheckedContinuation<String, Error>) {
+            self.continuation = continuation
+        }
+
+        func succeed(_ text: String) {
+            timer?.cancel()
+            continuation?.resume(returning: text)
+            continuation = nil
+        }
+
+        func fail(_ error: Error) {
+            timer?.cancel()
+            continuation?.resume(throwing: error)
+            continuation = nil
+        }
+    }
+}

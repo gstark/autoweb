@@ -187,8 +187,20 @@ final class Browser {
         switch request.command {
         case "version":
             return Response(ok: true, sections: [.bare("Autoweb \(Autoweb.version)")])
-        case "open":
+        case "open", "goto":
             return try await open(request)
+        case "back", "forward", "reload":
+            return try await step(request)
+        case "history":
+            return try await history(request)
+        case "snapshot":
+            return try await snapshot(request)
+        case "find":
+            return try await find(request)
+        case "markdown":
+            return try await markdown(request)
+        case "eval":
+            return try await evaluate(request)
         case "tab new":
             return try await newTab(request)
         case "tab list":
@@ -244,7 +256,7 @@ final class Browser {
         }
     }
 
-    private func existingOrNewWorkspace(_ request: Request) throws -> Workspace {
+    func existingOrNewWorkspace(_ request: Request) throws -> Workspace {
         if let profile = request.profile { try ProfileStore.checkName(profile) }
         if let workspace = try existing(request) { return workspace }
         if let profile = request.profile, deleting.contains(profile) {
@@ -263,7 +275,7 @@ final class Browser {
         return workspace
     }
 
-    private func existingWorkspace(_ request: Request) throws -> Workspace {
+    func existingWorkspace(_ request: Request) throws -> Workspace {
         guard let workspace = try existing(request) else {
             throw Failure("workspace \(request.workspace) is not open; start it with: autoweb -w \(request.workspace) open [url]")
         }
@@ -312,21 +324,6 @@ final class Browser {
 
     // MARK: Tabs
 
-    private func open(_ request: Request) async throws -> Response {
-        let url = try request.args.first.map { try Address.url($0).absoluteString }
-        let workspace = try existingOrNewWorkspace(request)
-        let tab: Tab
-        if let current = workspace.currentTab {
-            tab = current
-            if let url { tab.load(url) }
-        } else {
-            tab = makeTab(in: workspace, url: url ?? "about:blank")
-            workspace.currentTabID = tab.id
-        }
-        display(tab)
-        return await pageResponse(tab, in: workspace, request, waitForLoad: url != nil)
-    }
-
     private func newTab(_ request: Request) async throws -> Response {
         let url = try request.args.first.map { try Address.url($0).absoluteString }
         let workspace = try existingOrNewWorkspace(request)
@@ -341,7 +338,7 @@ final class Browser {
         let tab = try findTab(request.args[0], in: workspace)
         workspace.currentTabID = tab.id
         display(tab)
-        return Response(ok: true, sections: [pageSection(tab), tabsSection(workspace)])
+        return Response(ok: true, sections: context(tab, in: workspace))
     }
 
     private func closeTab(_ request: Request) async throws -> Response {
@@ -358,7 +355,7 @@ final class Browser {
         guard model.workspace(named: workspace.name) === workspace, let current = workspace.currentTab else {
             return Response(ok: true, sections: [.bare("closed tab \(tab.id); workspace \(workspace.name) had no tabs left and closed")])
         }
-        return Response(ok: true, sections: [.bare("closed tab \(tab.id)"), pageSection(current), tabsSection(workspace)])
+        return Response(ok: true, sections: [.bare("closed tab \(tab.id)")] + context(current, in: workspace))
     }
 
     private func findTab(_ text: String, in workspace: Workspace) throws -> Tab {
@@ -369,7 +366,7 @@ final class Browser {
         return tab
     }
 
-    private func makeTab(in workspace: Workspace, url: String) -> Tab {
+    func makeTab(in workspace: Workspace, url: String) -> Tab {
         // A closed workspace gets no new tabs; should one slip through, it must never fall back to CEF's global context.
         let view = AWBrowserView(frame: tabContainer.bounds, url: url, profile: workspace.profile ?? AWProfile.ephemeral())
         // CreateBrowser only posted the creation, so the view is in the window before CEF attaches to it.
@@ -420,7 +417,7 @@ final class Browser {
     }
 
     /// Shows one tab's view and hides the rest. AWBrowserView never changes the key window or the active app.
-    private func display(_ tab: Tab?) {
+    func display(_ tab: Tab?) {
         for other in model.allTabs where other !== tab {
             other.view.isActive = false
         }
@@ -447,24 +444,47 @@ final class Browser {
         return view
     }
 
-    private func pageResponse(_ tab: Tab, in workspace: Workspace, _ request: Request, waitForLoad: Bool) async -> Response {
-        let seconds = request.timeout.map { max(1, $0 - 1) } ?? Self.defaultLoadSeconds
-        var note: String?
+    func pageResponse(_ tab: Tab, in workspace: Workspace, _ request: Request, waitForLoad: Bool,
+                      answer: [Section] = []) async -> Response {
         if waitForLoad {
-            switch await tab.waitForLoad(timeout: .seconds(seconds)) {
-            case .finished?:
-                break
-            case .failed(let code, let text)?:
-                return .failure("could not load \(tab.url): \(text) (\(code))", sections: [pageSection(tab), tabsSection(workspace)])
-            case .closed?:
-                return .failure("tab \(tab.id) closed while it loaded")
-            case nil:
-                note = "the page was still loading after \(seconds) s"
-            }
-        } else if await tab.waitForAttach(timeout: Self.closeTimeout) == false {
+            return loadResponse(await tab.waitForLoad(timeout: .seconds(loadSeconds(request))), tab, in: workspace, request, answer: answer)
+        }
+        if await tab.waitForAttach(timeout: Self.closeTimeout) == false {
             return .failure("tab \(tab.id) closed before it opened")
         }
-        return Response(ok: true, sections: [pageSection(tab, note: note), tabsSection(workspace)])
+        return Response(ok: true, sections: answer + context(tab, in: workspace))
+    }
+
+    /// How a load the command waited for ended, as the reply says it.
+    func loadResponse(_ outcome: LoadOutcome?, _ tab: Tab, in workspace: Workspace, _ request: Request,
+                      answer: [Section] = []) -> Response {
+        switch outcome {
+        case .finished?:
+            return Response(ok: true, sections: answer + context(tab, in: workspace))
+        case .failed(let code, let text)?:
+            return .failure("could not load \(tab.url): \(text) (\(code))", sections: context(tab, in: workspace))
+        case .closed?:
+            return .failure("tab \(tab.id) closed while it loaded")
+        case nil:
+            let note = "the page was still loading after \(loadSeconds(request)) s"
+            return Response(ok: true, sections: answer + context(tab, in: workspace, note: note))
+        }
+    }
+
+    /// How long a load may take: just under the CLI's --timeout, so the reply comes before the CLI gives up.
+    func loadSeconds(_ request: Request) -> Int {
+        request.timeout.map { max(1, $0 - 1) } ?? Self.defaultLoadSeconds
+    }
+
+    /// The Page, Tabs and Events around a reply. The tab counts as seen at its URL now, so a later move shows.
+    func context(_ tab: Tab, in workspace: Workspace, note: String? = nil) -> [Section] {
+        var sections = [pageSection(tab, note: note), tabsSection(workspace)]
+        if !tab.events.isEmpty {
+            sections.append(Section("Events", tab.events.map { "- " + $0 }.joined(separator: "\n"), format: .lines, context: true))
+            tab.events = []
+        }
+        tab.lastCommandURL = tab.url
+        return sections
     }
 
     private func pageSection(_ tab: Tab, note: String? = nil) -> Section {
@@ -494,7 +514,7 @@ final class Browser {
             return Response(ok: true, sections: [.bare("the window is showing; workspace \(request.workspace) is not open")])
         }
         display(tab)
-        return Response(ok: true, sections: [.bare("showing workspace \(workspace.name)"), pageSection(tab), tabsSection(workspace)])
+        return Response(ok: true, sections: [.bare("showing workspace \(workspace.name)")] + context(tab, in: workspace))
     }
 
     // MARK: Person actions
