@@ -6,28 +6,29 @@ import Foundation
 extension Browser {
     func video(_ request: Request) async throws -> Response {
         let workspace = try existingWorkspace(request)
-        let recording = workspace.tabs.first { $0.recorder != nil }
+        let recording = workspace.tabs.first { $0.session?.recorder != nil }
         switch request.command {
         case "video start":
             if let recording {
-                throw Failure("workspace \(workspace.name) already records tab \(recording.id) to \(recording.recordingPath ?? "a file"); "
+                throw Failure("workspace \(workspace.name) already records tab \(recording.id) to \(recording.session?.recordingPath ?? "a file"); "
                     + "run autoweb video stop first")
             }
             guard let tab = workspace.currentTab else { throw Failure("workspace \(workspace.name) has no current tab") }
+            let session = try tab.loadedSession()
             let path = try request.options["out"] ?? defaultVideoPath()
             // The CLI makes the path absolute; the app's own working directory means nothing to the caller.
             guard path.hasPrefix("/") else { throw Failure("video start needs an absolute path, not '\(path)'") }
-            let recorder = VideoRecorder(tab: tab, outputURL: URL(fileURLWithPath: path))
+            let recorder = VideoRecorder(session: session, outputURL: URL(fileURLWithPath: path))
             try recorder.start()
-            tab.recorder = recorder
-            tab.recordingPath = path
-            return Response(ok: true, sections: [.result("recording tab \(tab.id) to \(path)")] + context(tab, in: workspace))
+            session.recorder = recorder
+            session.recordingPath = path
+            return Response(ok: true, sections: [.result("recording tab \(tab.id) to \(path)")] + (await context(tab, in: workspace)))
         case "video stop":
-            guard let tab = recording, let recorder = tab.recorder else {
+            guard let session = recording?.session, let recorder = session.recorder else {
                 throw Failure("workspace \(workspace.name) is not recording; start with autoweb video start")
             }
-            tab.recorder = nil
-            tab.recordingPath = nil
+            session.recorder = nil
+            session.recordingPath = nil
             let result = try await recorder.stop()
             let fields = [
                 "- Duration: \(String(format: "%.1f", result.durationSeconds)) s",
@@ -37,7 +38,7 @@ extension Browser {
             return Response(ok: true, sections: [.result(result.path), Section("Video", fields.joined(separator: "\n"), format: .fields)])
         default:
             guard let tab = recording else { return Response(ok: true, sections: [.result("not recording")]) }
-            return Response(ok: true, sections: [.result("recording tab \(tab.id) to \(tab.recordingPath ?? "a file")")])
+            return Response(ok: true, sections: [.result("recording tab \(tab.id) to \(tab.session?.recordingPath ?? "a file")")])
         }
     }
 

@@ -124,9 +124,10 @@ extension Browser {
     /// Reads each loaded tab's sessionStorage for its origin. A frozen, closed or busy tab keeps what it had.
     func captureSessionStorage() async {
         let tabs = model.workspaces.filter { $0.profileName != nil }.flatMap(\.tabs)
-            .filter { $0.isAttached && !$0.isClosed && !$0.isFrozen && $0.dialog == nil && Tab.webOrigin(of: $0.url) != nil }
+            .filter { $0.liveSession.map { $0.dialog == nil } == true && Tab.webOrigin(of: $0.url) != nil }
         for tab in tabs {
-            guard let json = try? await tab.cdp.evaluate(
+            guard let session = tab.liveSession,
+                  let json = try? await session.cdp.evaluate(
                 "JSON.stringify(Object.fromEntries(Object.entries(window.sessionStorage)))", timeout: .seconds(2)),
                   let items = try? JSONDecoder().decode([String: String].self, from: Data(json.utf8)) else { continue }
             tab.savedSessionStorage = items
@@ -158,19 +159,13 @@ extension Browser {
     /// How often idle tabs are checked.
     static let sweepInterval: TimeInterval = 60
 
-    /// Commands that never act on the workspace's current tab, so they never load it.
-    static let leaveTabUnloaded: Set<String> = [
-        "tab new", "tab list", "tab close", "tab select", "show", "clipboard get", "clipboard set",
-    ]
-
     /// Before a command on the current tab: an unloaded tab loads and a frozen one wakes.
     func prepareCurrentTab(_ request: Request) async throws {
-        guard !Self.leaveTabUnloaded.contains(request.command),
-              let tab = model.workspace(named: request.workspace)?.currentTab else { return }
+        guard let tab = model.workspace(named: request.workspace)?.currentTab else { return }
         try await ensureLoaded(tab)
-        if tab.isFrozen {
-            tab.isFrozen = false
-            _ = try? await tab.cdp.send("Page.setWebLifecycleState", ["state": "active"], timeout: .seconds(5))
+        if let session = tab.session, session.isFrozen {
+            session.isFrozen = false
+            _ = try? await session.cdp.send("Page.setWebLifecycleState", ["state": "active"], timeout: .seconds(5))
         }
         noteUse(tab)
     }
@@ -190,24 +185,21 @@ extension Browser {
             guard await tab.waitForLoad(timeout: Self.closeTimeout) != .closed else {
                 throw Failure("tab \(tab.id) closed before it loaded")
             }
-            try await tab.cdp.start()
+            let session = try tab.loadedSession()
+            try await session.cdp.start()
             await tab.syncPendingStorageScript()
-            var restoreScript: String?
             if let items = tab.savedSessionStorage, !items.isEmpty, let origin = Tab.webOrigin(of: url) {
                 let source = SavedWorkspacesStore.sessionStorageRestoreScript(items, origin: origin)
-                let reply = try? await tab.cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5))
-                restoreScript = reply?["identifier"] as? String
+                let reply = try? await session.cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5))
+                session.sessionRestoreScriptID = reply?["identifier"] as? String
             }
             if tab.zoom != 1 { view.zoomLevel = Self.zoomLevel(for: tab.zoom) }
             if url != "about:blank", !url.isEmpty {
                 tab.load(url)
                 _ = await tab.waitForLoad(timeout: .seconds(Self.defaultLoadSeconds))
             }
-            // The saved sessionStorage is for this first load alone. Left in, the script would run on every later
-            // document of the origin and bring back what a logout or the page itself cleared.
-            if let restoreScript {
-                _ = try? await tab.cdp.send("Page.removeScriptToEvaluateOnNewDocument", ["identifier": restoreScript], timeout: .seconds(5))
-            }
+            // The saved sessionStorage is for this first load alone.
+            await session.removeSessionRestoreScript()
         }
         loadingTabs[tab.id] = task
         try await task.value
@@ -224,9 +216,9 @@ extension Browser {
     }
 
     func thaw(_ tab: Tab) {
-        guard tab.isFrozen else { return }
-        tab.isFrozen = false
-        Task { _ = try? await tab.cdp.send("Page.setWebLifecycleState", ["state": "active"], timeout: .seconds(5)) }
+        guard let session = tab.session, session.isFrozen else { return }
+        session.isFrozen = false
+        Task { _ = try? await session.cdp.send("Page.setWebLifecycleState", ["state": "active"], timeout: .seconds(5)) }
     }
 
     /// Starts the idle sweep and the memory pressure watch.
@@ -255,8 +247,8 @@ extension Browser {
         var closing: [Tab] = []
         for workspace in model.workspaces where !workspace.isWorking {
             let config = effectiveConfig(for: workspace)
-            for tab in workspace.tabs where !tab.isClosed && tab.dialog == nil && tab.askMessage == nil
-                && tab.loginChallenge == nil && loadingTabs[tab.id] == nil && tab.recorder == nil {
+            for tab in workspace.tabs where !tab.isClosed && tab.session?.dialog == nil && tab.askMessage == nil
+                && loadingTabs[tab.id] == nil && tab.session?.recorder == nil {
                 let shown = windowSeen && tab.id == model.displayedTabID
                 if shown { continue }
                 if activeClock.isExpired(lastActiveAt: tab.lastActiveMark, closeUnusedDays: config.closeUnusedDays) {
@@ -268,9 +260,9 @@ extension Browser {
                 if underPressure { unloadAfter = max(60, unloadAfter / 4) }
                 if config.unload, !tab.isUnloaded, tab.id != model.displayedTabID, idle >= unloadAfter {
                     tab.unload()
-                } else if tab.isAttached, !tab.isFrozen, !tab.isLoading, idle >= Self.freezeAfter {
-                    tab.isFrozen = true
-                    Task { _ = try? await tab.cdp.send("Page.setWebLifecycleState", ["state": "frozen"], timeout: .seconds(5)) }
+                } else if let session = tab.liveSession, !tab.isLoading, idle >= Self.freezeAfter {
+                    session.isFrozen = true
+                    Task { _ = try? await session.cdp.send("Page.setWebLifecycleState", ["state": "frozen"], timeout: .seconds(5)) }
                 }
             }
         }
@@ -455,6 +447,7 @@ extension Browser {
             .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
         let replyName = WorkspaceClipboard.json(ClipboardScripts.replyFunctionName())
         let expression = "globalThis[\(replyName)](\(id), \(json))"
-        Task { _ = try? await tab.cdp.send("Runtime.evaluate", ["expression": expression, "contextId": context], timeout: .seconds(5)) }
+        guard let session = tab.session else { return }
+        Task { _ = try? await session.cdp.send("Runtime.evaluate", ["expression": expression, "contextId": context], timeout: .seconds(5)) }
     }
 }

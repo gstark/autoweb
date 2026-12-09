@@ -17,7 +17,8 @@ extension Browser {
 
     func screenshot(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
-        try await tab.cdp.start()
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
         let options = request.options
         let target = request.args.first
         let fullPage = options["full-page"] != nil
@@ -77,19 +78,20 @@ extension Browser {
             ]
         }
 
-        let reply = try await tab.cdp.send("Page.captureScreenshot", params, timeout: .seconds(30))
+        let reply = try await session.cdp.send("Page.captureScreenshot", params, timeout: .seconds(30))
         guard let encoded = reply["data"] as? String, let data = Data(base64Encoded: encoded) else {
             throw Failure("Page.captureScreenshot returned no image data")
         }
         try PrivateFile.write(data, toPath: outPath)
 
         let dims = Self.imageDimensions(data).map { "\($0.width)x\($0.height), " } ?? ""
-        return Response(ok: true, sections: [.result("saved \(outPath) (\(dims)\(data.count) bytes)")] + context(tab, in: workspace))
+        return Response(ok: true, sections: [.result("saved \(outPath) (\(dims)\(data.count) bytes)")] + (await context(tab, in: workspace)))
     }
 
     func pdf(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
-        try await tab.cdp.start()
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
         let options = request.options
 
         let (paperWidth, paperHeight) = try Self.pdfPaperSize(options["format"])
@@ -117,21 +119,22 @@ extension Browser {
             params["marginRight"] = 0.3
         }
 
-        let reply = try await tab.cdp.send("Page.printToPDF", params, timeout: .seconds(60))
+        let reply = try await session.cdp.send("Page.printToPDF", params, timeout: .seconds(60))
         guard let encoded = reply["data"] as? String, let data = Data(base64Encoded: encoded) else {
             throw Failure("Page.printToPDF returned no PDF data")
         }
         try PrivateFile.write(data, toPath: outPath)
-        return Response(ok: true, sections: [.result("saved \(outPath) (\(data.count) bytes)")] + context(tab, in: workspace))
+        return Response(ok: true, sections: [.result("saved \(outPath) (\(data.count) bytes)")] + (await context(tab, in: workspace)))
     }
 
     func viewport(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
-        try await tab.cdp.start()
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
 
         switch request.command {
         case "viewport get":
-            let json = try await tab.cdp.evaluate(
+            let json = try await session.cdp.evaluate(
                 "JSON.stringify({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio, dark: window.matchMedia('(prefers-color-scheme: dark)').matches })"
             )
             let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? JSONObject) ?? [:]
@@ -143,28 +146,28 @@ extension Browser {
                 "- Width: \(width)",
                 "- Height: \(height)",
                 "- Scale: \(Self.number(dpr))",
-                "- Color scheme: \(tab.emulation.colorScheme ?? (isDark ? "dark (auto)" : "light (auto)"))",
+                "- Color scheme: \(session.emulation.colorScheme ?? (isDark ? "dark (auto)" : "light (auto)"))",
             ]
-            if let device = tab.emulation.device {
+            if let device = session.emulation.device {
                 lines.append("- Device: \(device)")
             }
-            return Response(ok: true, sections: [Section("Viewport", lines.joined(separator: "\n"), format: .fields)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [Section("Viewport", lines.joined(separator: "\n"), format: .fields)] + (await context(tab, in: workspace)))
 
         case "viewport resize", "viewport set":
             guard let width = Int(request.args[0]), let height = Int(request.args[1]),
                   (1...10_000).contains(width), (1...10_000).contains(height) else {
                 throw Failure("viewport width and height must be whole numbers between 1 and 10000")
             }
-            _ = try await tab.cdp.send("Emulation.setDeviceMetricsOverride", [
+            _ = try await session.cdp.send("Emulation.setDeviceMetricsOverride", [
                 "width": width,
                 "height": height,
                 "deviceScaleFactor": 0,
                 "mobile": false,
             ])
-            tab.emulation.width = width
-            tab.emulation.height = height
-            tab.emulation.device = nil
-            return Response(ok: true, sections: [.result("resized viewport to \(width)x\(height)")] + context(tab, in: workspace))
+            session.emulation.width = width
+            session.emulation.height = height
+            session.emulation.device = nil
+            return Response(ok: true, sections: [.result("resized viewport to \(width)x\(height)")] + (await context(tab, in: workspace)))
 
         case "viewport emulate":
             let colorScheme = request.options["color-scheme"]
@@ -176,31 +179,31 @@ extension Browser {
             if let device {
                 switch device.lowercased() {
                 case "iphone":
-                    _ = try await tab.cdp.send("Emulation.setDeviceMetricsOverride", [
+                    _ = try await session.cdp.send("Emulation.setDeviceMetricsOverride", [
                         "width": 390,
                         "height": 844,
                         "deviceScaleFactor": 3,
                         "mobile": true,
                     ])
-                    _ = try await tab.cdp.send("Emulation.setTouchEmulationEnabled", [
+                    _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", [
                         "enabled": true,
                         "maxTouchPoints": 5,
                     ])
-                    _ = try await tab.cdp.send("Emulation.setUserAgentOverride", [
+                    _ = try await session.cdp.send("Emulation.setUserAgentOverride", [
                         "userAgent": Self.iphoneUserAgent,
                         "platform": "iPhone",
                     ])
-                    tab.emulation.device = "iphone"
-                    tab.emulation.width = 390
-                    tab.emulation.height = 844
+                    session.emulation.device = "iphone"
+                    session.emulation.width = 390
+                    session.emulation.height = 844
                     actions.append("device=iphone (390x844 @3x)")
                 case "off":
-                    _ = try await tab.cdp.send("Emulation.clearDeviceMetricsOverride")
-                    _ = try await tab.cdp.send("Emulation.setTouchEmulationEnabled", ["enabled": false])
-                    _ = try await tab.cdp.send("Emulation.setUserAgentOverride", ["userAgent": ""])
-                    tab.emulation.device = nil
-                    tab.emulation.width = nil
-                    tab.emulation.height = nil
+                    _ = try await session.cdp.send("Emulation.clearDeviceMetricsOverride")
+                    _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", ["enabled": false])
+                    _ = try await session.cdp.send("Emulation.setUserAgentOverride", ["userAgent": ""])
+                    session.emulation.device = nil
+                    session.emulation.width = nil
+                    session.emulation.height = nil
                     actions.append("device=off")
                 default:
                     throw Failure("--device must be iphone or off")
@@ -210,20 +213,20 @@ extension Browser {
                 switch colorScheme.lowercased() {
                 case "dark", "light":
                     let value = colorScheme.lowercased()
-                    _ = try await tab.cdp.send("Emulation.setEmulatedMedia", [
+                    _ = try await session.cdp.send("Emulation.setEmulatedMedia", [
                         "features": [["name": "prefers-color-scheme", "value": value]],
                     ])
-                    tab.emulation.colorScheme = value
+                    session.emulation.colorScheme = value
                     actions.append("color-scheme=\(value)")
                 case "auto":
-                    _ = try await tab.cdp.send("Emulation.setEmulatedMedia", ["features": [JSONObject]()])
-                    tab.emulation.colorScheme = nil
+                    _ = try await session.cdp.send("Emulation.setEmulatedMedia", ["features": [JSONObject]()])
+                    session.emulation.colorScheme = nil
                     actions.append("color-scheme=auto")
                 default:
                     throw Failure("--color-scheme must be dark, light, or auto")
                 }
             }
-            return Response(ok: true, sections: [.result("emulating " + actions.joined(separator: ", "))] + context(tab, in: workspace))
+            return Response(ok: true, sections: [.result("emulating " + actions.joined(separator: ", "))] + (await context(tab, in: workspace)))
 
         default:
             throw Failure("unknown viewport command '\(request.command)'")
@@ -240,7 +243,8 @@ extension Browser {
     }
 
     private func layoutMetrics(_ tab: Tab) async throws -> LayoutMetrics {
-        let reply = try await tab.cdp.send("Page.getLayoutMetrics")
+        let session = try tab.loadedSession()
+        let reply = try await session.cdp.send("Page.getLayoutMetrics")
         let viewport = (reply["cssVisualViewport"] as? JSONObject) ?? (reply["visualViewport"] as? JSONObject) ?? [:]
         let content = (reply["cssContentSize"] as? JSONObject) ?? (reply["contentSize"] as? JSONObject) ?? [:]
         return LayoutMetrics(

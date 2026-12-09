@@ -2,16 +2,8 @@ import AppKit
 import AutowebCore
 import Foundation
 
-/// Where a picked 1Password login goes.
-enum OnePasswordTarget {
-    /// The page's own login form, through `OnePasswordAutofill`.
-    case page
-    /// The login bar's HTTP Basic or Digest challenge.
-    case httpLogin
-}
-
-// The person's 1Password autofill: ⌘\, Edit › Autofill with 1Password…, and the 1Password buttons of the ask and
-// login bars. No agent command reads or fills a 1Password login.
+// The person's 1Password autofill: ⌘\, Edit › Autofill with 1Password…, and the ask bar's 1Password button. No
+// agent command reads or fills a 1Password login.
 extension Browser {
     /// Hides `value` from every later reply to `workspace`'s commands, as for `fill --secret-cmd`.
     func registerSecret(_ value: String, in workspace: String) {
@@ -19,73 +11,51 @@ extension Browser {
         secrets[workspace, default: []].insert(value)
     }
 
-    /// Reads the picked item's secret and puts it into `tab`. The password and code are hidden from the workspace's
-    /// replies before anything reaches the page, so a page that echoes them never shows them to the agent.
+    /// Reads the picked item's secret and puts it into `tab`'s page. The password and code are hidden from the
+    /// workspace's replies before anything reaches the page, so a page that echoes them never shows them to the agent.
     ///
-    /// `expectedURL` and `expectedChallenge` are what the person saw when they opened the picker; nil takes them from
-    /// the tab now, before `op` runs. `op` can wait on Touch ID for a long time, so the fill refuses a tab that moved
-    /// to another site, or a login bar that now holds another site's challenge.
-    func fillOnePassword(_ item: OnePasswordItem, into target: OnePasswordTarget, tab: Tab, expectedURL: String? = nil,
-                         expectedChallenge: LoginChallenge? = nil) async throws -> String {
+    /// `expectedURL` is the page the person saw when they opened the picker; nil takes it from the tab now, before
+    /// `op` runs. `op` can wait on Touch ID for a long time, so the fill refuses a tab that moved to another site.
+    func fillOnePassword(_ item: OnePasswordItem, tab: Tab, expectedURL: String? = nil) async throws -> String {
         guard let workspace = tab.workspace, !tab.isClosed else { throw Failure("the tab closed") }
         let expectedURL = expectedURL ?? tab.url
-        let expectedChallenge = expectedChallenge ?? (target == .httpLogin ? tab.loginChallenge : nil)
-        if target == .page, OnePasswordAutofillPolicy.origin(of: expectedURL) == nil {
+        if OnePasswordAutofillPolicy.origin(of: expectedURL) == nil {
             throw Failure("1Password fills only http and https pages")
         }
         let secret = try await onePassword.secret(for: item)
         try Task.checkCancellation()
         guard !tab.isClosed else { throw Failure("the tab closed") }
-        switch target {
-        case .httpLogin:
-            guard let challenge = tab.loginChallenge else { throw Failure("the site no longer asks for a login") }
-            if let expectedChallenge, challenge !== expectedChallenge {
-                throw Failure("the site asked for another login before 1Password could fill it")
-            }
-            if OnePasswordAutofillPolicy.origin(of: expectedURL) != nil,
-               !OnePasswordAutofillPolicy.sameOrigin(tab.url, expectedURL),
-               URLComponents(string: expectedURL)?.host?.lowercased() != challenge.host.lowercased() {
-                throw Failure(OnePasswordAutofill.movedAway)
-            }
-            registerSecret(secret.password, in: workspace.name)
-            if let otp = secret.otp { registerSecret(otp, in: workspace.name) }
-            tab.submitLogin(username: secret.username, password: secret.password)
-            return "signed in as \(secret.username)"
-        case .page:
-            guard OnePasswordAutofillPolicy.sameOrigin(tab.url, expectedURL) else { throw Failure(OnePasswordAutofill.movedAway) }
-            registerSecret(secret.password, in: workspace.name)
-            if let otp = secret.otp { registerSecret(otp, in: workspace.name) }
-            try await ensureLoaded(tab)
-            try await prepareInput(tab)
-            let outcome = try await OnePasswordAutofill.fill(secret: secret, tab: tab, cdp: tab.cdp, item: item,
-                                                             expectedURL: expectedURL)
-            guard outcome.filledAnything else { throw Failure(outcome.summary) }
-            return outcome.summary
-        }
+        guard OnePasswordAutofillPolicy.sameOrigin(tab.url, expectedURL) else { throw Failure(OnePasswordAutofill.movedAway) }
+        registerSecret(secret.password, in: workspace.name)
+        if let otp = secret.otp { registerSecret(otp, in: workspace.name) }
+        try await ensureLoaded(tab)
+        try await prepareInput(tab)
+        let outcome = try await OnePasswordAutofill.fill(secret: secret, tab: tab, cdp: try tab.loadedSession().cdp, item: item,
+                                                         expectedURL: expectedURL)
+        guard outcome.filledAnything else { throw Failure(outcome.summary) }
+        return outcome.summary
     }
 }
 
 extension MainWindow {
-    /// ⌘\: the displayed tab's login bar when a site asks for one, otherwise its page.
+    /// ⌘\: the displayed tab's page.
     @objc func autofillWithOnePassword(_ sender: Any?) {
         guard let tab = displayedTab, !model.dashboardOpen, !model.settingsShown else { NSSound.beep(); return }
-        openOnePassword(for: tab, into: tab.loginChallenge != nil ? .httpLogin : .page)
+        openOnePassword(for: tab)
     }
 
     /// Opens the picker over the window. Only the person calls this, from a key, a menu or a bar's button. The page
-    /// and the login challenge shown now are the ones the pick may fill.
-    func openOnePassword(for tab: Tab, into target: OnePasswordTarget) {
+    /// shown now is the one the pick may fill.
+    func openOnePassword(for tab: Tab) {
         guard let browser else { return }
         closeOnePassword()
         closePalette(restore: false)
         let expectedURL = tab.url
-        let expectedChallenge = target == .httpLogin ? tab.loginChallenge : nil
         let picker = OnePasswordPicker(
             runner: browser.onePassword, pageURL: tab.url,
             onPick: { [weak self, weak tab] item in
                 guard let tab, let browser = self?.browser else { throw Failure("the tab closed") }
-                _ = try await browser.fillOnePassword(item, into: target, tab: tab, expectedURL: expectedURL,
-                                                      expectedChallenge: expectedChallenge)
+                _ = try await browser.fillOnePassword(item, tab: tab, expectedURL: expectedURL)
             },
             onComplete: { [weak self] in self?.closeOnePassword() },
             onCancel: { [weak self] in self?.closeOnePassword() })
@@ -150,6 +120,6 @@ final class OnePasswordTestHook: NSObject {
         guard let item = items.first(where: { $0.title == title || $0.id == title }) else {
             throw Failure("no 1Password item \(title)")
         }
-        return try await browser.fillOnePassword(item, into: .page, tab: tab, expectedURL: expectedURL)
+        return try await browser.fillOnePassword(item, tab: tab, expectedURL: expectedURL)
     }
 }

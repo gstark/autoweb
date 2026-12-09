@@ -28,7 +28,7 @@ final class NonActivatingWindow: NSWindow {
 }
 
 /// The one window: a sidebar of workspaces and tabs, and a content area where every tab's view sits stacked in the
-/// same frame with only the displayed one unhidden. The palette and the ask and login bars float over the content.
+/// same frame with only the displayed one unhidden. The palette and the ask bar float over the content.
 @MainActor
 final class MainWindow: NSObject, NSWindowDelegate {
     let window: NonActivatingWindow
@@ -381,7 +381,7 @@ extension MainWindow {
         find.isOpen = false
         if let tab = displayedTab {
             tab.view?.stopFindingClearSelection(true)
-            tab.onFindResult = nil
+            tab.session?.onFindResult = nil
         }
         find.activeMatch = 0
         find.totalMatches = 0
@@ -391,7 +391,8 @@ extension MainWindow {
     /// Chromium's own find: it highlights every match, scrolls to the active one and reports the counts through
     /// `didUpdateFindCount`. `step` 0 searches anew; 1 and -1 move to the next or previous match.
     func search(step: Int) {
-        guard find.isOpen, let tab = displayedTab, let view = tab.view else { return }
+        guard find.isOpen, let session = displayedTab?.session else { return }
+        let view = session.view
         let query = find.query
         guard !query.isEmpty else {
             view.stopFindingClearSelection(true)
@@ -399,7 +400,7 @@ extension MainWindow {
             find.totalMatches = 0
             return
         }
-        tab.onFindResult = { [weak self] count, active in
+        session.onFindResult = { [weak self] count, active in
             guard let self, self.find.query == query else { return }
             self.find.totalMatches = count
             self.find.activeMatch = count == 0 ? 0 : active

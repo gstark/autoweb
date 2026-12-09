@@ -23,7 +23,7 @@ final class Browser {
     let passkeys = PasskeyManager(file: Autoweb.root.appendingPathComponent(PasskeyStore.fileName))
     /// The local DevTools endpoint; nil when it could not start.
     var cdpProxy: CDPProxy?
-    /// The person's 1Password picks (the picker, ⌘\\, the ask and login bars). No agent command reaches it.
+    /// The person's 1Password picks (the picker, ⌘\\, the ask bar). No agent command reaches it.
     let onePassword = OnePasswordRunner()
     var nextTabID = 1
 
@@ -63,14 +63,9 @@ final class Browser {
     /// a page can show a secret back long after it was filled (a field's value, an eval, an error).
     var secrets: [String: Set<String>] = [:]
 
-    /// Commands that never wait behind a workspace's queue: they end things or only read the app's state. The close
-    /// commands also fail every command still queued for the workspaces they close.
-    static let immediate: Set<String> = [
-        "version", "ws list", "close", "ws close", "ws close-all", "quit",
-        "profile list", "profile delete", "profile proxy set", "profile proxy unset",
-        "cdp url", "cdp targets", "ext list", "ext load", "ext remove", "dashboard",
-        "config get", "config set", "config unset", "config list",
-    ]
+    /// The request and the current tab of each workspace's running command whose reply looks for a sign-in wall.
+    /// `context` probes once, right before it writes the Page section.
+    var pendingLoginProbes: [String: LoginProbeRequest] = [:]
     static let specs = Dictionary(uniqueKeysWithValues: CommandRegistry.commands.map { ($0.name, $0) })
     /// Without --timeout, the CLI waits 120 s for an answer, then 10 s more.
     static let defaultTimeout = 120
@@ -89,6 +84,7 @@ final class Browser {
         self.tabContainer = tabContainer
         self.profiles = profiles
         self.logsFolder = logsFolder
+        CommandDescriptors.verifyCoverage()
     }
 
     // MARK: Queue
@@ -100,13 +96,14 @@ final class Browser {
         defer { endActivity() }
         noteSecrets(request)
         var response: Response
-        if let spec = Self.specs[request.command] {
+        let descriptor = CommandDescriptors.descriptor(for: request.command)
+        if let spec = Self.specs[request.command], let descriptor {
             if !Self.argumentCountFits(request, spec) {
                 response = .failure("usage: autoweb \(spec.usage)")
-            } else if Self.immediate.contains(request.command) {
-                response = await execute(request)
+            } else if case .immediate = descriptor.execution {
+                response = await execute(request, descriptor)
             } else {
-                response = await enqueue(request)
+                response = await enqueue(request, descriptor)
             }
         } else {
             response = .failure(CommandRegistry.unknownCommand(request.command).description)
@@ -116,12 +113,12 @@ final class Browser {
             response.sections = redactor.hide(in: response.sections)
             response.error = response.error.map { redactor.hide(in: $0) }
         }
-        // A command may have made or used a passkey (eval, click); it goes to passkeys.json now, not only at quit.
-        if !Self.immediate.contains(request.command), let workspace = model.workspace(named: request.workspace),
-           workspace.profileName != nil, !request.command.hasPrefix("passkey ") {
+        // A command that let the page run may have made or used a passkey; it goes to passkeys.json now, not only at quit.
+        if descriptor?.syncPasskeysAfter == true, let workspace = model.workspace(named: request.workspace),
+           workspace.profileName != nil {
             await syncPasskeys([workspace])
         }
-        noteCommand(request)
+        if descriptor?.recordDashboardUse == true { noteCommand(request) }
         log(request, response, started: started)
         return response
     }
@@ -154,7 +151,7 @@ final class Browser {
 
     /// The Dashboard shows each tab's last agent command, and a picture of the tab after it.
     private func noteCommand(_ request: Request) {
-        guard !Self.immediate.contains(request.command), let tab = model.workspace(named: request.workspace)?.currentTab,
+        guard let tab = model.workspace(named: request.workspace)?.currentTab,
               !tab.isClosed else { return }
         tab.lastCommand = request.command
         tab.lastCommandAt = Date()
@@ -163,7 +160,7 @@ final class Browser {
         scheduleSave()
     }
 
-    private func enqueue(_ request: Request) async -> Response {
+    private func enqueue(_ request: Request, _ descriptor: CommandDescriptor) async -> Response {
         let key = request.workspace
         let turn = Turn(command: request.command)
         let previous = queues[key]
@@ -179,7 +176,7 @@ final class Browser {
                 self.running[key] = nil
                 self.model.workspace(named: key)?.isWorking = false
             }
-            return await self.execute(request)
+            return await self.execute(request, descriptor)
         }
         queues[key] = work
         Task { @MainActor in
@@ -280,34 +277,41 @@ final class Browser {
 
     // MARK: Commands
 
-    private func execute(_ request: Request) async -> Response {
+    private func execute(_ request: Request, _ descriptor: CommandDescriptor) async -> Response {
         let key = request.workspace
         activeCommands[key, default: 0] += 1
         defer {
             activeCommands[key, default: 1] -= 1
             if activeCommands[key] == 0 { activeCommands[key] = nil }
         }
-        do {
+        // Only a queued command may arm the probe: the workspace runs it alone, so no other command's reply takes it.
+        let armsProbe = descriptor.loginProbe != .none && descriptor.execution != .immediate
+        if armsProbe {
             let before = model.workspace(named: key)?.currentTab.map { (tab: $0, url: $0.url) }
-            return await withLoginVerdict(try await run(request), request, before: before)
+            pendingLoginProbes[key] = LoginProbeRequest(request: request, probe: descriptor.loginProbe, before: before)
+        }
+        defer { if armsProbe { pendingLoginProbes[key] = nil } }
+        do {
+            return try await run(request, descriptor)
         } catch is DialogOpened {
             // The command's page call was cut short by a dialog; the reply shows the page and the dialog.
             guard let workspace = model.workspace(named: key), let tab = workspace.currentTab else {
                 return .failure(DialogOpened().description)
             }
-            return dialogResponse(tab, in: workspace)
+            return await dialogResponse(tab, in: workspace)
         } catch {
             return .failure("\(error)")
         }
     }
 
-    private func run(_ request: Request) async throws -> Response {
+    private func run(_ request: Request, _ descriptor: CommandDescriptor) async throws -> Response {
         let args = request.args
-        if !Self.immediate.contains(request.command) {
-            try await prepareCurrentTab(request)
-            dismissForgottenDialogs(request)
-            for tab in model.workspace(named: request.workspace)?.tabs ?? [] where tab.cdp.hasPendingExtraHeaders {
-                await clearExtraHeaders(tab)
+        if case .queued(let requirement) = descriptor.execution {
+            if requirement == .loaded { try await prepareCurrentTab(request) }
+            if descriptor.dismissDialogs { dismissForgottenDialogs(request) }
+            for session in (model.workspace(named: request.workspace)?.tabs ?? []).compactMap(\.session)
+            where session.cdp.hasPendingExtraHeaders {
+                await clearExtraHeaders(session)
             }
         }
         switch request.command {
@@ -378,7 +382,7 @@ final class Browser {
             await closeWorkspaces(model.workspaces)
             return Response(ok: true, sections: [.bare(names.isEmpty ? "no workspaces were open" : "closed \(names.count) workspace(s): \(names.joined(separator: ", "))")])
         case "show":
-            return show(request)
+            return await show(request)
         case "dashboard":
             return try await dashboard(request)
         case "config get", "config set", "config unset", "config list":
@@ -521,7 +525,7 @@ final class Browser {
             guard await tab.waitForLoad(timeout: Self.closeTimeout) != .closed else {
                 throw Failure("tab \(tab.id) closed before it opened")
             }
-            try await tab.cdp.start()
+            try await tab.loadedSession().cdp.start()
             await tab.syncPendingStorageScript()
             tab.load(url)
             return await pageResponse(tab, in: workspace, request, waitForLoad: true)
@@ -536,7 +540,7 @@ final class Browser {
         display(tab)
         try await ensureLoaded(tab)
         scheduleSave()
-        return Response(ok: true, sections: context(tab, in: workspace))
+        return Response(ok: true, sections: await context(tab, in: workspace))
     }
 
     private func closeTab(_ request: Request) async throws -> Response {
@@ -553,7 +557,7 @@ final class Browser {
         guard model.workspace(named: workspace.name) === workspace, let current = workspace.currentTab else {
             return Response(ok: true, sections: [.bare("closed tab \(tab.id); workspace \(workspace.name) had no tabs left and closed")])
         }
-        return Response(ok: true, sections: [.bare("closed tab \(tab.id)")] + context(current, in: workspace))
+        return Response(ok: true, sections: [.bare("closed tab \(tab.id)")] + (await context(current, in: workspace)))
     }
 
     private func findTab(_ text: String, in workspace: Workspace) throws -> Tab {
@@ -594,25 +598,9 @@ final class Browser {
     /// `view` nil adds an unloaded tab (a restored one); `id` keeps a restored tab's number.
     func add(_ view: AWBrowserView?, url: String, to workspace: Workspace, after opener: Tab?, id: Int? = nil,
              title: String = "") -> Tab {
-        let tab = Tab(id: id ?? nextTabID, workspace: workspace, view: view, initialURL: url, title: title)
+        let tab = Tab(id: id ?? nextTabID, workspace: workspace, host: self, view: view, initialURL: url, title: title)
         nextTabID = max(nextTabID, tab.id + 1)
         tab.lastActiveMark = activeClock.elapsed()
-        tab.onChange = { [weak self] in self?.scheduleSave() }
-        tab.onClipboardCall = { [weak self] tab, params in self?.clipboardCall(from: tab, params) }
-        tab.onClose = { [weak self] tab in self?.forget(tab) }
-        tab.onPageSettled = { [weak self] tab in self?.probeLoginSoon(tab) }
-        tab.cdp.pageURL = { [weak tab] in tab?.url }
-        tab.cdp.onAdBlocked = { [weak tab] _ in tab?.blockedAdCount += 1 }
-        tab.cdp.onStarted = { [weak self, weak tab, weak workspace] in
-            guard let self, let tab, let workspace else { return }
-            await self.tabStarted(tab, in: workspace)
-        }
-        tab.onPopup = { [weak self] opener, url, userGesture in self?.popup(from: opener, url: url, userGesture: userGesture) }
-        tab.proxyCredentials = { [weak self, weak workspace] in
-            guard let name = workspace?.profileName, let proxy = self?.profiles.config.proxy(for: name),
-                  let username = proxy.username, let password = proxy.password else { return nil }
-            return (username, password)
-        }
         if let opener, let index = workspace.tabs.firstIndex(where: { $0 === opener }) {
             workspace.tabs.insert(tab, at: index + 1)
         } else {
@@ -625,10 +613,11 @@ final class Browser {
     /// fake devices and ad blocking go in before its first page loads. An ephemeral workspace gets an authenticator
     /// too, so a site's passkey request never reaches macOS's own passkey sheet; only named profiles keep theirs.
     private func tabStarted(_ tab: Tab, in workspace: Workspace) async {
+        guard let session = tab.session else { return }
         try? await passkeys.attach(tab: tab, profileName: workspace.profileName ?? StoredPasskey.ephemeralProfile)
-        await applyFakeDevices(workspace, to: tab)
+        await applyFakeDevices(workspace, to: session)
         if effectiveConfig(for: workspace).adblock {
-            try? await tab.cdp.setAdFilter(adBlocker.filter)
+            try? await session.cdp.setAdFilter(adBlocker.filter)
         }
     }
 
@@ -697,29 +686,29 @@ final class Browser {
     func pageResponse(_ tab: Tab, in workspace: Workspace, _ request: Request, waitForLoad: Bool,
                       answer: [Section] = []) async -> Response {
         if waitForLoad {
-            return loadResponse(await tab.waitForLoad(timeout: .seconds(loadSeconds(request))), tab, in: workspace, request, answer: answer)
+            return await loadResponse(await tab.waitForLoad(timeout: .seconds(loadSeconds(request))), tab, in: workspace, request, answer: answer)
         }
         if await tab.waitForAttach(timeout: Self.closeTimeout) == false {
             return .failure("tab \(tab.id) closed before it opened")
         }
-        return Response(ok: true, sections: answer + context(tab, in: workspace))
+        return Response(ok: true, sections: answer + (await context(tab, in: workspace)))
     }
 
     /// How a load the command waited for ended, as the reply says it.
     func loadResponse(_ outcome: LoadOutcome?, _ tab: Tab, in workspace: Workspace, _ request: Request,
-                      answer: [Section] = []) -> Response {
+                      answer: [Section] = []) async -> Response {
         switch outcome {
         case .finished?:
-            return Response(ok: true, sections: answer + context(tab, in: workspace))
+            return Response(ok: true, sections: answer + (await context(tab, in: workspace)))
         case .failed(let code, let text)?:
-            return .failure("could not load \(tab.url): \(text) (\(code))", sections: context(tab, in: workspace))
+            return .failure("could not load \(tab.url): \(text) (\(code))", sections: await context(tab, in: workspace))
         case .closed?:
             return .failure("tab \(tab.id) closed while it loaded")
         case .dialog?:
-            return dialogResponse(tab, in: workspace, answer: answer)
+            return await dialogResponse(tab, in: workspace, answer: answer)
         case nil:
             let note = "the page was still loading after \(loadSeconds(request)) s"
-            return Response(ok: true, sections: answer + context(tab, in: workspace, note: note))
+            return Response(ok: true, sections: answer + (await context(tab, in: workspace, note: note)))
         }
     }
 
@@ -728,8 +717,10 @@ final class Browser {
         request.timeout.map { max(1, $0 - 1) } ?? Self.defaultLoadSeconds
     }
 
-    /// The Page, Tabs and Events around a reply. The tab counts as seen at its URL now, so a later move shows.
-    func context(_ tab: Tab, in workspace: Workspace, note: String? = nil) -> [Section] {
+    /// The Page, Tabs and Events around a reply. The tab counts as seen at its URL now, so a later move shows. A
+    /// command whose reply shows a sign-in wall probes the page first, so the Page section carries a fresh verdict.
+    func context(_ tab: Tab, in workspace: Workspace, note: String? = nil) async -> [Section] {
+        await refreshLoginVerdict(tab, in: workspace)
         var sections = [pageSection(tab, note: note), tabsSection(workspace)]
         if !tab.events.isEmpty {
             sections.append(Section("Events", tab.events.map { "- " + $0 }.joined(separator: "\n"), format: .lines, context: true))
@@ -741,9 +732,9 @@ final class Browser {
 
     private func pageSection(_ tab: Tab, note: String? = nil) -> Section {
         var lines = ["- URL: \(tab.url)", "- Title: \(tab.title)", "- Tab: \(tab.id)"]
-        if tab.blockedAdCount > 0 { lines.append("- Ads blocked: \(tab.blockedAdCount)") }
-        if tab.unreadConsoleErrors > 0 {
-            let n = tab.unreadConsoleErrors
+        let ads = tab.session?.blockedAdCount ?? 0
+        if ads > 0 { lines.append("- Ads blocked: \(ads)") }
+        if let n = tab.session?.unreadConsoleErrors, n > 0 {
             lines.append("- Console: \(n) unread error\(n == 1 ? "" : "s")")
         }
         if let note { lines.append("- Note: \(note)") }
@@ -764,7 +755,7 @@ final class Browser {
         }.joined(separator: "\n")
     }
 
-    private func show(_ request: Request) -> Response {
+    private func show(_ request: Request) async -> Response {
         // orderBack shows the window without making it key or activating the app, so the person keeps their focus.
         if !window.isVisible {
             window.orderBack(nil)
@@ -773,7 +764,7 @@ final class Browser {
             return Response(ok: true, sections: [.bare("the window is showing; workspace \(request.workspace) is not open")])
         }
         display(tab)
-        return Response(ok: true, sections: [.bare("showing workspace \(workspace.name)")] + context(tab, in: workspace))
+        return Response(ok: true, sections: [.bare("showing workspace \(workspace.name)")] + (await context(tab, in: workspace)))
     }
 
     // MARK: Person actions
@@ -926,17 +917,57 @@ final class Browser {
     }
 }
 
+// MARK: - TabHost
+
+extension Browser: TabHost {
+    func tabDidChange(_ tab: Tab) {
+        scheduleSave()
+    }
+
+    func tab(_ tab: Tab, clipboardCall params: JSONObject) {
+        clipboardCall(from: tab, params)
+    }
+
+    func tabDidClose(_ tab: Tab) {
+        forget(tab)
+    }
+
+    /// The virtual authenticator went with the browser; the next DevTools session makes a new one.
+    func tabDidUnload(_ tab: Tab) {
+        passkeys.detach(tabID: tab.id)
+    }
+
+    func tabDidSettle(_ tab: Tab) {
+        probeLoginSoon(tab)
+    }
+
+    func tabDidStartCDP(_ tab: Tab) async {
+        guard let workspace = tab.workspace else { return }
+        await tabStarted(tab, in: workspace)
+    }
+
+    func tab(_ tab: Tab, createPopupForURL url: String, userGesture: Bool) -> AWBrowserView? {
+        popup(from: tab, url: url, userGesture: userGesture)
+    }
+
+    func proxyCredentials(for tab: Tab) -> (username: String, password: String)? {
+        guard let name = tab.workspace?.profileName, let proxy = profiles.config.proxy(for: name),
+              let username = proxy.username, let password = proxy.password else { return nil }
+        return (username, password)
+    }
+}
+
 // MARK: - DevTools and extensions
 
 extension Browser {
     /// The tab's DevTools target id. A page target's id is its main frame's id, which Page.getFrameTree names.
     func targetID(of tab: Tab) async -> String? {
-        if let id = tab.targetID { return id }
-        guard tab.isAttached, !tab.isClosed, !tab.isFrozen,
-              let tree = try? await tab.cdp.send("Page.getFrameTree", timeout: .seconds(3)),
+        if let id = tab.session?.targetID { return id }
+        guard let session = tab.liveSession,
+              let tree = try? await session.cdp.send("Page.getFrameTree", timeout: .seconds(3)),
               let frame = (tree["frameTree"] as? JSONObject)?["frame"] as? JSONObject,
               let id = frame["id"] as? String else { return nil }
-        tab.targetID = id
+        session.targetID = id
         return id
     }
 
@@ -995,7 +1026,7 @@ extension Browser {
         }
         // Raising the window would take the person's focus, whichever channel asks.
         if CDPMethodPolicy.noOps.contains(method) {
-            return Response(ok: true, sections: [.result("{}", format: .json)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [.result("{}", format: .json)] + (await context(tab, in: workspace)))
         }
         // Autoweb owns its tabs and process, so direct CDP calls enforce the same refusals as the WebSocket proxy.
         if let reason = CDPMethodPolicy.refused[method] {
@@ -1008,9 +1039,9 @@ extension Browser {
             }
             params = object
         }
-        let result = try await tab.cdp.send(method, params, timeout: .seconds(loadSeconds(request)))
+        let result = try await tab.loadedSession().cdp.send(method, params, timeout: .seconds(loadSeconds(request)))
         let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes])
-        return Response(ok: true, sections: [.result(String(decoding: data, as: UTF8.self), format: .json)] + context(tab, in: workspace))
+        return Response(ok: true, sections: [.result(String(decoding: data, as: UTF8.self), format: .json)] + (await context(tab, in: workspace)))
     }
 
     fileprivate func extensionList() -> Response {

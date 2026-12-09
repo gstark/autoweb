@@ -47,40 +47,41 @@ extension Browser {
             }
         }
         display(tab)
-        try await tab.cdp.start()
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
         await tab.syncPendingStorageScript()
         // An earlier open's headers must not ride along on this load.
-        await clearExtraHeaders(tab)
+        await clearExtraHeaders(session)
         if let login {
-            try await tab.cdp.authorize(origin: login.origin, value: login.authorization)
+            try await session.cdp.authorize(origin: login.origin, value: login.authorization)
         }
         if !headers.isEmpty {
-            tab.cdp.hasPendingExtraHeaders = true
-            _ = try await tab.cdp.send("Network.setExtraHTTPHeaders", ["headers": headers])
+            session.cdp.hasPendingExtraHeaders = true
+            _ = try await session.cdp.send("Network.setExtraHTTPHeaders", ["headers": headers])
         }
         tab.load(url)
         let outcome = await tab.waitForLoad(timeout: .seconds(loadSeconds(request)))
         // The headers were for this load alone. A dialog that interrupted the load blocks the clear; the flag stays
         // set, and the next command clears them once the dialog is answered.
-        await clearExtraHeaders(tab)
+        await clearExtraHeaders(session)
         noteRedirect(tab, asked: url, outcome)
         // Chrome ends a load the site answered with 401 as ERR_INVALID_AUTH_CREDENTIALS.
         if case .failed(-338, _)? = outcome {
-            tab.httpStatus = 401
+            session.httpStatus = 401
             let why = login.map { "\($0.origin) refused the --basic-auth login for \($0.user) (HTTP 401)" }
                 ?? "\(url) asks for an HTTP login; give one with: autoweb goto '\(url)' --basic-auth USER --secret-cmd CMD"
-            return .failure(why, sections: context(tab, in: workspace))
+            return .failure(why, sections: (await context(tab, in: workspace)))
         }
-        return loadResponse(outcome, tab, in: workspace, request)
+        return await loadResponse(outcome, tab, in: workspace, request)
     }
 
     /// Clears the extra headers an earlier `open --header` left on the tab. The flag drops only when Chrome took the
     /// clear: a dialog fails the call, and the headers would otherwise stay on every request, to any site.
     /// Network stays enabled, so `net` recording continues.
-    func clearExtraHeaders(_ tab: Tab) async {
-        guard tab.cdp.hasPendingExtraHeaders, !tab.cdp.blockedByDialog else { return }
-        if (try? await tab.cdp.send("Network.setExtraHTTPHeaders", ["headers": [String: String]()], timeout: .seconds(5))) != nil {
-            tab.cdp.hasPendingExtraHeaders = false
+    func clearExtraHeaders(_ session: TabSession) async {
+        guard session.cdp.hasPendingExtraHeaders, !session.cdp.blockedByDialog else { return }
+        if (try? await session.cdp.send("Network.setExtraHTTPHeaders", ["headers": [String: String]()], timeout: .seconds(5))) != nil {
+            session.cdp.hasPendingExtraHeaders = false
         }
     }
 
@@ -160,19 +161,20 @@ extension Browser {
             tab.view?.reloadIgnoringCache(false)
         }
         let outcome = await tab.waitForNavigation(timeout: .seconds(loadSeconds(request)))
-        return loadResponse(outcome, tab, in: workspace, request)
+        return await loadResponse(outcome, tab, in: workspace, request)
     }
 
     /// The tab's back-forward list around the current entry: `*` marks it, and each entry has its distance from it
     /// (-1 is where back leads).
     func history(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
+        let session = try tab.loadedSession()
         let limit = try Self.maxResults(request, default: 10)
-        let reply = try await tab.cdp.sendThroughPageSession("Page.getNavigationHistory")
+        let reply = try await session.cdp.sendThroughPageSession("Page.getNavigationHistory")
         let entries = reply["entries"] as? [JSONObject] ?? []
         let current = reply["currentIndex"] as? Int ?? 0
         guard !entries.isEmpty else {
-            return Response(ok: true, sections: [Section("History", "(empty: the tab has loaded nothing)", format: .lines)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [Section("History", "(empty: the tab has loaded nothing)", format: .lines)] + (await context(tab, in: workspace)))
         }
         var lower = max(0, current - (limit - 1) / 2)
         let upper = min(entries.count, lower + limit)
@@ -187,7 +189,7 @@ extension Browser {
         if !left.isEmpty {
             lines.append("- (\(left.joined(separator: " and ")) not shown; --max-results \(entries.count) shows all)")
         }
-        return Response(ok: true, sections: [Section("History", lines.joined(separator: "\n"), format: .lines)] + context(tab, in: workspace))
+        return Response(ok: true, sections: [Section("History", lines.joined(separator: "\n"), format: .lines)] + (await context(tab, in: workspace)))
     }
 
     static func maxResults(_ request: Request, default value: Int) throws -> Int {

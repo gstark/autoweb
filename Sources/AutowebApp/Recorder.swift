@@ -26,7 +26,8 @@ struct VideoRecordingResult: Equatable {
 final class VideoRecorder {
     private enum State { case idle, recording, finishing, done }
 
-    private weak var tab: Tab?
+    /// The recorded tab's session; it cancels the recording when it ends.
+    private weak var session: TabSession?
     private let outputURL: URL
     /// Screenshots asked per second. Video times stay on `VideoTimeline`'s 30 fps grid.
     private let fps: Int
@@ -54,8 +55,8 @@ final class VideoRecorder {
     private var pointerMoved = false
     private var failure: Error?
 
-    init(tab: Tab, outputURL: URL, fps: Int = 30) {
-        self.tab = tab
+    init(session: TabSession, outputURL: URL, fps: Int = 30) {
+        self.session = session
         self.outputURL = outputURL.standardizedFileURL
         self.fps = max(1, min(fps, Int(VideoTimeline.framesPerSecond)))
     }
@@ -69,7 +70,7 @@ final class VideoRecorder {
     /// frame, when the frame size is known.
     func start() throws {
         guard state == .idle else { throw Failure("the recorder has already started") }
-        guard let tab, !tab.isClosed else { throw Failure("nothing to record: the tab is closed") }
+        guard session != nil else { throw Failure("nothing to record: the tab is closed") }
         let target = try PrivateFile.validateTarget(outputURL.path)
         let parent = target.deletingLastPathComponent()
         try PrivateFile.createDirectory(parent)
@@ -150,12 +151,12 @@ final class VideoRecorder {
 
     private func capture() async {
         guard state == .recording, failure == nil else { return }
-        guard let tab, !tab.isClosed else {
+        guard let session else {
             // Frames so far are kept: stop() still writes them.
             loop?.cancel()
             return
         }
-        let reply = try? await tab.cdp.send("Page.captureScreenshot", ["format": "jpeg", "quality": 85], timeout: .seconds(5))
+        let reply = try? await session.cdp.send("Page.captureScreenshot", ["format": "jpeg", "quality": 85], timeout: .seconds(5))
         // stop() or cancel() may have run during the call.
         guard state == .recording, failure == nil, let encoded = reply?["data"] as? String,
               let jpeg = Data(base64Encoded: encoded) else { return }
@@ -167,7 +168,7 @@ final class VideoRecorder {
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
         let imageSize = CGSize(width: image.width, height: image.height)
         if imageSize != lastImageSize {
-            await measureScale(tab, imageSize: imageSize)
+            await measureScale(session, imageSize: imageSize)
             guard state == .recording else { return }
             lastImageSize = imageSize
         }
@@ -193,13 +194,13 @@ final class VideoRecorder {
     }
 
     /// Image pixels per CSS pixel: the screenshot is in device pixels, the pointer in CSS pixels.
-    private func measureScale(_ tab: Tab, imageSize: CGSize) async {
-        let metrics = try? await tab.cdp.send("Page.getLayoutMetrics", timeout: .seconds(2))
+    private func measureScale(_ session: TabSession, imageSize: CGSize) async {
+        let metrics = try? await session.cdp.send("Page.getLayoutMetrics", timeout: .seconds(2))
         let viewport = metrics?["cssVisualViewport"] as? JSONObject
         if let width = (viewport?["clientWidth"] as? NSNumber)?.doubleValue, width > 0 {
             pixelsPerPoint = imageSize.width / width
         } else {
-            pixelsPerPoint = tab.view?.window?.backingScaleFactor ?? 1
+            pixelsPerPoint = session.view.window?.backingScaleFactor ?? 1
         }
     }
 

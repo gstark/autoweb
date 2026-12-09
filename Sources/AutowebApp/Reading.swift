@@ -6,24 +6,25 @@ import Foundation
 extension Browser {
     func snapshot(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
+        let session = try tab.loadedSession()
         let target = request.args.first
         let snapshot = try await snapshotTree(tab, target: target, limit: PageScripts.maxSnapshotLines)
         let key = target ?? ""
-        let last = tab.snapshots[key]
+        let last = session.snapshots[key]
         // Targets come and go; the whole page's baseline stays.
-        if tab.snapshots.count > 8 { tab.snapshots = tab.snapshots.filter { $0.key.isEmpty } }
-        tab.snapshots[key] = snapshot
+        if session.snapshots.count > 8 { session.snapshots = session.snapshots.filter { $0.key.isEmpty } }
+        session.snapshots[key] = snapshot
         var note: String?
         if request.options["diff"] != nil {
             // Refs last as long as their element, so an unchanged line is the same element; another document is all new.
             if let last, last.doc == snapshot.doc {
                 let changes = Snapshot.diff(from: last.tree, to: snapshot.tree) ?? "no changes since the last snapshot"
-                return Response(ok: true, sections: [Section("Snapshot", changes)] + context(tab, in: workspace))
+                return Response(ok: true, sections: [Section("Snapshot", changes)] + (await context(tab, in: workspace)))
             }
             note = "no earlier snapshot of this page, so this is all of it"
         }
         let tree = snapshot.tree.isEmpty ? "(nothing visible)" : snapshot.tree
-        return Response(ok: true, sections: [Section("Snapshot", tree)] + context(tab, in: workspace, note: note))
+        return Response(ok: true, sections: [Section("Snapshot", tree)] + (await context(tab, in: workspace, note: note)))
     }
 
     func find(_ request: Request) async throws -> Response {
@@ -39,11 +40,12 @@ extension Browser {
             throw Failure("nothing on the page matches \(query.debugDescription)")
         }
         let note = "\(found.matches) line\(found.matches == 1 ? "" : "s") match \(query.debugDescription)"
-        return Response(ok: true, sections: [Section("Matches", found.tree)] + context(tab, in: workspace, note: note))
+        return Response(ok: true, sections: [Section("Matches", found.tree)] + (await context(tab, in: workspace, note: note)))
     }
 
     func markdown(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
+        let session = try tab.loadedSession()
         let all = request.options["all"] != nil
         var frame: FrameHandle?
         var ref: String?
@@ -52,9 +54,9 @@ extension Browser {
             (frame, ref) = (located.frame, located.ref)
         }
         try await loadDefuddle(tab, in: frame)
-        let json = try await run(tab, PageScripts.markdown(target: ref, all: all, refSeed: tab.refSeed), in: frame, ref: ref)
+        let json = try await run(tab, PageScripts.markdown(target: ref, all: all, refSeed: session.refSeed), in: frame, ref: ref)
         let reply = try JSONDecoder().decode(MarkdownReply.self, from: Data(json.utf8))
-        if let next = reply.next { tab.refSeed = max(tab.refSeed, next) }
+        if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         guard reply.ok, let markdown = reply.markdown else { throw Failure(reply.error ?? "markdown failed") }
         let text = MarkdownCleaner.stripDataURIImages(markdown)
         var notes: [String] = []
@@ -77,11 +79,12 @@ extension Browser {
             notes.append("\(dropped) inline image\(dropped == 1 ? "" : "s") from data: URLs left out")
         }
         let note = notes.isEmpty ? nil : notes.joined(separator: "; ")
-        return Response(ok: true, sections: [Section("Markdown", text)] + context(tab, in: workspace, note: note))
+        return Response(ok: true, sections: [Section("Markdown", text)] + (await context(tab, in: workspace, note: note)))
     }
 
     func evaluate(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
+        let session = try tab.loadedSession()
         let code = request.args[0]
         var frame: FrameHandle?
         var ref: String?
@@ -93,31 +96,32 @@ extension Browser {
         tab.beginLoadWait()
         let json: String
         do {
-            json = try await run(tab, PageScripts.evaluate(code, target: ref, refSeed: tab.refSeed), in: frame, ref: ref,
+            json = try await run(tab, PageScripts.evaluate(code, target: ref, refSeed: session.refSeed), in: frame, ref: ref,
                                  timeout: .seconds(seconds))
         } catch let failure as Failure where failure.description.contains("SyntaxError") {
             // The code sits inside parentheses, so statements fail with a parser message that says nothing about why.
             throw Failure(failure.description + "; eval takes one expression or function: put statements in \"() => { ...; return value }\"")
         }
         let reply = try JSONDecoder().decode(EvalReply.self, from: Data(json.utf8))
-        if let next = reply.next { tab.refSeed = max(tab.refSeed, next) }
+        if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         guard reply.ok, let value = reply.value else { throw Failure(reply.error ?? "the script failed") }
         // `location.href = …` returns before the page goes; the reply must show where it went, not where it was.
         let outcome = await tab.waitForNavigation(startWithin: .milliseconds(150), timeout: .seconds(loadSeconds(request)))
-        return loadResponse(outcome, tab, in: workspace, request, answer: [Section("Result", value, format: .json)])
+        return await loadResponse(outcome, tab, in: workspace, request, answer: [Section("Result", value, format: .json)])
     }
 
     // MARK: Trees
 
     /// The page's tree, or one target's, with every cross-origin frame's tree put in under its iframe.
     func snapshotTree(_ tab: Tab, target: String?, limit: Int) async throws -> (doc: String, tree: String) {
+        let session = try tab.loadedSession()
         var frame: FrameHandle?
         var ref: String?
         if let target {
             let located = try await locate(tab, target)
             (frame, ref) = (located.frame, located.ref)
         }
-        if tab.frameRefs.count > 20_000 { tab.frameRefs.removeAll() }
+        if session.frameRefs.count > 20_000 { session.frameRefs.removeAll() }
         var paths: [[Int]: FrameHandle]?
         return try await frameTree(tab, ref, in: frame, paths: &paths, expect: nil, limit: limit)
     }
@@ -127,13 +131,14 @@ extension Browser {
     /// `expect`: where the frame should be; one that moved since (an iframe added above it) is left out, not misplaced.
     private func frameTree(_ tab: Tab, _ ref: String?, in frame: FrameHandle?, paths: inout [[Int]: FrameHandle]?,
                            expect: [Int]?, limit: Int) async throws -> (doc: String, tree: String) {
-        let script = PageScripts.snapshot(target: ref, limit: limit, refSeed: tab.refSeed)
+        let session = try tab.loadedSession()
+        let script = PageScripts.snapshot(target: ref, limit: limit, refSeed: session.refSeed)
         // A frame that never answers (mid-navigation) costs a few seconds and stays an empty iframe.
         let json = try await run(tab, script, in: frame, ref: ref, timeout: frame == nil ? .seconds(30) : .seconds(5))
         let reply = try JSONDecoder().decode(SnapshotReply.self, from: Data(json.utf8))
-        if let next = reply.next { tab.refSeed = max(tab.refSeed, next) }
+        if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         if let expect, reply.path != expect { throw Failure("the frame moved") }
-        if let frame { for ref in reply.refs ?? [] { tab.frameRefs[ref] = frame } }
+        if let frame { for ref in reply.refs ?? [] { session.frameRefs[ref] = frame } }
         guard !reply.frames.isEmpty else { return (reply.doc ?? "", reply.tree) }
         if paths == nil { paths = await framePaths(tab) }
         var lines: [String] = []
@@ -155,8 +160,9 @@ extension Browser {
     /// Every frame below the page by its place in the frame tree (indexes into `window.frames` from the top).
     private func framePaths(_ tab: Tab) async -> [[Int]: FrameHandle] {
         var found: [[Int]: FrameHandle] = [:]
-        for frame in (try? await tab.cdp.frames()) ?? [] {
-            guard let json = try? await tab.cdp.evaluate(PageScripts.framePath(), in: frame, timeout: .seconds(2)),
+        guard let session = tab.session else { return found }
+        for frame in (try? await session.cdp.frames()) ?? [] {
+            guard let json = try? await session.cdp.evaluate(PageScripts.framePath(), in: frame, timeout: .seconds(2)),
                   let path = try? JSONDecoder().decode([Int].self, from: Data(json.utf8)) else { continue }
             found[path] = frame
         }
@@ -169,14 +175,15 @@ extension Browser {
     /// handed it out. Anything else is searched in the page and in every frame its parent's scripts cannot reach, and
     /// must match one element in all of them together.
     func locate(_ tab: Tab, _ target: String) async throws -> (frame: FrameHandle?, ref: String) {
+        let session = try tab.loadedSession()
         let selector = try TargetSelector.parse(target)
         if case .ref(let ref) = selector.kind, selector.nth == nil {
-            return (tab.frameRefs[ref], ref)
+            return (session.frameRefs[ref], ref)
         }
         var replies: [(frame: FrameHandle?, reply: ResolveReply)] = [(nil, try await resolve(tab, target, in: nil))]
-        for frame in (try? await tab.cdp.frames()) ?? [] {
+        for frame in (try? await session.cdp.frames()) ?? [] {
             // A frame its parent can reach was already searched through the parent.
-            guard (try? await tab.cdp.evaluate(Self.foreignFrame, in: frame, timeout: .seconds(2))) == "foreign",
+            guard (try? await session.cdp.evaluate(Self.foreignFrame, in: frame, timeout: .seconds(2))) == "foreign",
                   let reply = try? await resolve(tab, target, in: frame) else { continue }
             replies.append((frame, reply))
         }
@@ -192,23 +199,25 @@ extension Browser {
         guard let hit = found.first, let ref = hit.reply.ref else {
             throw Failure(replies[0].reply.error ?? "no element matches \(target)")
         }
-        if let frame = hit.frame { tab.frameRefs[ref] = frame }
+        if let frame = hit.frame { session.frameRefs[ref] = frame }
         return (hit.frame, ref)
     }
 
     private func resolve(_ tab: Tab, _ target: String, in frame: FrameHandle?) async throws -> ResolveReply {
-        let json = try await tab.cdp.evaluate(PageScripts.resolveTarget(target, refSeed: tab.refSeed), in: frame, timeout: .seconds(5))
+        let session = try tab.loadedSession()
+        let json = try await session.cdp.evaluate(PageScripts.resolveTarget(target, refSeed: session.refSeed), in: frame, timeout: .seconds(5))
         let reply = try JSONDecoder().decode(ResolveReply.self, from: Data(json.utf8))
-        if let next = reply.next { tab.refSeed = max(tab.refSeed, next) }
+        if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         return reply
     }
 
     /// Runs a page script in a frame. A ref whose frame has gone (it navigated or was removed) reads as a stale ref.
     func run(_ tab: Tab, _ script: String, in frame: FrameHandle?, ref: String?, timeout: Duration = .seconds(30)) async throws -> String {
+        let session = try tab.loadedSession()
         do {
-            return try await tab.cdp.evaluate(script, in: frame, timeout: timeout)
+            return try await session.cdp.evaluate(script, in: frame, timeout: timeout)
         } catch let failure as Failure where frame != nil && failure.description == "the frame is gone" {
-            if let ref { tab.frameRefs[ref] = nil }
+            if let ref { session.frameRefs[ref] = nil }
             throw Failure("ref \(ref ?? "") not found: the page changed; take a new snapshot")
         }
     }
@@ -221,10 +230,11 @@ extension Browser {
     /// Defuddle goes into a frame the first time markdown reads it. The page's own `exports`, `module` and `define`
     /// are hidden from its UMD wrapper, which would otherwise register with them instead of setting `Defuddle`.
     private func loadDefuddle(_ tab: Tab, in frame: FrameHandle?) async throws {
-        if try await tab.cdp.evaluate("String(\(PageScripts.isDefuddleLoaded))", in: frame) == "true" { return }
+        let session = try tab.loadedSession()
+        if try await session.cdp.evaluate("String(\(PageScripts.isDefuddleLoaded))", in: frame) == "true" { return }
         guard let source = Self.defuddleSource else { throw Failure("defuddle.js is missing from Autoweb.app") }
         let wrapped = "(function (exports, module, define) {\n\(source)\n})();"
-        let loaded = try await tab.cdp.evaluate(PageScripts.defuddleLoader(wrapped), in: frame)
+        let loaded = try await session.cdp.evaluate(PageScripts.defuddleLoader(wrapped), in: frame)
         guard loaded == "true" else { throw Failure("Defuddle did not load in the page") }
     }
 

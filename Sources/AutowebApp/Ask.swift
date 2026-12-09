@@ -35,12 +35,12 @@ extension Browser {
                         if matched !== tab {
                             note += " in tab \(matched.id)"
                         }
-                        return Response(ok: true, sections: [.result(note)] + context(tab, in: workspace))
+                        return Response(ok: true, sections: [.result(note)] + (await context(tab, in: workspace)))
                     }
                 } catch let failure as Failure where failure.description.contains("invalid selector") || failure.description.contains("take a new snapshot") {
                     throw failure
                 } catch is DialogOpened {
-                    return dialogResponse(tab, in: workspace)
+                    return await dialogResponse(tab, in: workspace)
                 } catch {
                     // Mid-navigation evaluation failures mean the page is still transitioning.
                 }
@@ -48,7 +48,7 @@ extension Browser {
                 if tab.askMessage == nil {
                     if tab.isClosed { throw Failure("tab \(tab.id) closed while asking the person") }
                     let waited = Date().timeIntervalSince(started)
-                    return Response(ok: true, sections: [.result("the person clicked Done after \(String(format: "%.1f", waited)) s")] + context(tab, in: workspace))
+                    return Response(ok: true, sections: [.result("the person clicked Done after \(String(format: "%.1f", waited)) s")] + (await context(tab, in: workspace)))
                 }
             }
 
@@ -60,7 +60,7 @@ extension Browser {
             if let answered = await tab.askAnswered.wait(timeout: .seconds(slice)) {
                 if answered {
                     let waited = Date().timeIntervalSince(started)
-                    return Response(ok: true, sections: [.result("the person clicked Done after \(String(format: "%.1f", waited)) s")] + context(tab, in: workspace))
+                    return Response(ok: true, sections: [.result("the person clicked Done after \(String(format: "%.1f", waited)) s")] + (await context(tab, in: workspace)))
                 }
                 throw Failure("tab \(tab.id) closed while asking the person")
             }

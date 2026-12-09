@@ -14,7 +14,7 @@ extension Browser {
                 throw Failure("wait \(Self.number(ms)) ms is longer than the timeout; give --timeout \(Int(ms / 1000) + 2) or more")
             }
             try await Task.sleep(for: .milliseconds(ms))
-            return Response(ok: true, sections: [.result("waited \(Self.number(ms)) ms")] + context(tab, in: workspace))
+            return Response(ok: true, sections: [.result("waited \(Self.number(ms)) ms")] + (await context(tab, in: workspace)))
         }
 
         let what: String
@@ -71,14 +71,14 @@ extension Browser {
                 try await Task.sleep(for: .milliseconds(100))
             }
         } catch is DialogOpened {
-            return dialogResponse(tab, in: workspace)
+            return await dialogResponse(tab, in: workspace)
         }
         let waited = Date().timeIntervalSince(started)
         var result = waited < 0.1 ? "already true: \(what)" : "waited \(String(format: "%.1f", waited)) s for \(what)"
         if let matched, matched !== tab {
             result += " in tab \(matched.id), which is \(matched.id == workspace.currentTabID ? "now the current tab" : "not current; autoweb tab select \(matched.id) drives it")"
         }
-        return Response(ok: true, sections: [.result(result)] + context(tab, in: workspace))
+        return Response(ok: true, sections: [.result(result)] + (await context(tab, in: workspace)))
     }
 
     /// "ready" (shown and enabled), "disabled", "hidden" or "missing". A ref from an older page is missing to

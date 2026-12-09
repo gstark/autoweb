@@ -18,7 +18,8 @@ final class PasskeyManager {
 
     /// Enables CDP `WebAuthn` on `tab`, creates a virtual authenticator, and seeds existing passkeys for `profileName`.
     func attach(tab: Tab, profileName: String) async throws {
-        _ = try await tab.cdp.send("WebAuthn.enable", ["enableUI": false])
+        let cdp = try tab.loadedSession().cdp
+        _ = try await cdp.send("WebAuthn.enable", ["enableUI": false])
         let options: JSONObject = [
             "protocol": "ctap2",
             "transport": "internal",
@@ -27,7 +28,7 @@ final class PasskeyManager {
             "isUserVerified": true,
             "automaticPresenceSimulation": true,
         ]
-        let reply = try await tab.cdp.send("WebAuthn.addVirtualAuthenticator", ["options": options])
+        let reply = try await cdp.send("WebAuthn.addVirtualAuthenticator", ["options": options])
         guard let authenticatorID = reply["authenticatorId"] as? String, !authenticatorID.isEmpty else {
             throw Failure("WebAuthn.addVirtualAuthenticator returned no authenticatorId")
         }
@@ -36,7 +37,7 @@ final class PasskeyManager {
         guard profileName != StoredPasskey.ephemeralProfile, !profileName.isEmpty else { return }
         let existing = try store.list(profile: profileName)
         for passkey in existing {
-            _ = try await tab.cdp.send("WebAuthn.addCredential", [
+            _ = try await cdp.send("WebAuthn.addCredential", [
                 "authenticatorId": authenticatorID,
                 "credential": passkey.cdpCredentialPayload(),
             ])
@@ -46,8 +47,8 @@ final class PasskeyManager {
     /// Reads credentials from `tab`'s virtual authenticator and persists any new or updated ones to `store`.
     func syncFromTab(_ tab: Tab, profileName: String) async {
         guard profileName != StoredPasskey.ephemeralProfile, !profileName.isEmpty else { return }
-        guard let authenticatorID = authenticators[tab.id] else { return }
-        guard let reply = try? await tab.cdp.send("WebAuthn.getCredentials", ["authenticatorId": authenticatorID], timeout: .seconds(3)),
+        guard let authenticatorID = authenticators[tab.id], let cdp = tab.session?.cdp else { return }
+        guard let reply = try? await cdp.send("WebAuthn.getCredentials", ["authenticatorId": authenticatorID], timeout: .seconds(3)),
               let rawCredentials = reply["credentials"] as? [JSONObject] else {
             return
         }
@@ -75,13 +76,13 @@ final class PasskeyManager {
     func removeFromAuthenticators(_ passkey: StoredPasskey, tabs: [Tab]) async {
         let credentialID = StoredPasskey.base64FromBase64url(passkey.id)
         for tab in tabs {
-            guard let authenticatorID = authenticators[tab.id] else { continue }
-            _ = try? await tab.cdp.send("WebAuthn.removeCredential",
+            guard let authenticatorID = authenticators[tab.id], let cdp = tab.session?.cdp else { continue }
+            _ = try? await cdp.send("WebAuthn.removeCredential",
                                         ["authenticatorId": authenticatorID, "credentialId": credentialID], timeout: .seconds(3))
         }
     }
 
-    /// Stops tracking the virtual authenticator for a closed or detached tab.
+    /// Stops tracking the virtual authenticator of a tab that closed or unloaded: it went with the browser.
     func detach(tabID: Int) {
         authenticators.removeValue(forKey: tabID)
     }

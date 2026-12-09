@@ -21,8 +21,8 @@ final class DownloadWait {
 extension Tab {
     /// A file chooser the page opened: it gets the files `upload` queued, or is cancelled. No Open panel shows.
     func fileChooser(completion: @escaping AWFileDialogCompletion) -> Bool {
-        guard let files = uploadFiles else { return false }
-        uploadFiles = nil
+        guard let session, let files = session.uploadFiles else { return false }
+        session.uploadFiles = nil
         completion(files)
         return true
     }
@@ -109,6 +109,7 @@ extension Browser {
     /// choice does. Any other target is clicked with the files queued for the chooser it opens.
     func upload(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
+        let session = try tab.loadedSession()
         let target = request.args[0]
         let files = Array(request.args.dropFirst())
         try await prepareInput(tab)
@@ -116,16 +117,16 @@ extension Browser {
             // A file input is often styled away to nothing behind its button, so it only has to exist.
             let located = try await present(tab, target, request)
             if located.info.tag == "input", located.info.type == "file" {
-                let object = try await tab.cdp.remoteObject(PageScripts.element(located.ref, refSeed: tab.refSeed), in: located.frame)
-                defer { Task { _ = try? await tab.cdp.send("Runtime.releaseObject", ["objectId": object.id], session: object.session) } }
-                _ = try await tab.cdp.send("DOM.setFileInputFiles", ["files": files, "objectId": object.id], session: object.session)
+                let object = try await session.cdp.remoteObject(PageScripts.element(located.ref, refSeed: session.refSeed), in: located.frame)
+                defer { Task { _ = try? await session.cdp.send("Runtime.releaseObject", ["objectId": object.id], session: object.session) } }
+                _ = try await session.cdp.send("DOM.setFileInputFiles", ["files": files, "objectId": object.id], session: object.session)
             } else {
-                tab.uploadFiles = files
-                defer { tab.uploadFiles = nil }
+                session.uploadFiles = files
+                defer { session.uploadFiles = nil }
                 try await click(tab, try await actionable(tab, target, request, enabled: true), request)
                 let deadline = Date().addingTimeInterval(3)
-                while tab.uploadFiles != nil, Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
-                guard tab.uploadFiles == nil else {
+                while session.uploadFiles != nil, Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+                guard session.uploadFiles == nil else {
                     throw Failure("\(target) opened no file chooser; give the <input type=file> itself (snapshot shows it as a button)")
                 }
             }
@@ -148,7 +149,7 @@ extension Browser {
         do {
             try await click(tab, located, request)
         } catch is DialogOpened {
-            return dialogResponse(tab, in: workspace)
+            return await dialogResponse(tab, in: workspace)
         }
         workspace.lastAgentInputAt = Date()
         let seconds = Double(request.timeout.map { max(1, $0 - 1) } ?? Self.defaultTimeout - 1)
@@ -157,7 +158,7 @@ extension Browser {
         while !wait.complete {
             if wait.canceled { throw Failure("the download from \(target) was canceled") }
             if wait.id == nil, Date().timeIntervalSince(clicked) > 1.5, !tab.isLoading, let saved = try await savedInline(tab, wait) {
-                return Response(ok: true, sections: [.result(saved)] + context(tab, in: workspace))
+                return Response(ok: true, sections: [.result(saved)] + (await context(tab, in: workspace)))
             }
             guard Date() < deadline else {
                 throw Failure(wait.id == nil ? "\(target) started no download within \(Self.number(seconds)) s"
@@ -166,13 +167,13 @@ extension Browser {
             _ = await wait.changed.wait(timeout: .milliseconds(250))
         }
         let path = wait.path ?? ""
-        return Response(ok: true, sections: [.result("saved \(path) (\(wait.bytes) bytes)")] + context(tab, in: workspace))
+        return Response(ok: true, sections: [.result("saved \(path) (\(wait.bytes) bytes)")] + (await context(tab, in: workspace)))
     }
 
     /// When the click opened a PDF in the tab (or in a popup it made current) instead of downloading it, its bytes.
     private func savedInline(_ tab: Tab, _ wait: DownloadWait) async throws -> String? {
         let shown = tab.workspace?.currentTab ?? tab
-        guard let type = try? await shown.cdp.evaluate("document.contentType"), type == "application/pdf" else { return nil }
+        guard let type = try? await shown.session?.cdp.evaluate("document.contentType"), type == "application/pdf" else { return nil }
         let json = try await pageScript(shown, PageScripts.documentBytesBody, [:], in: nil)
         let reply = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? JSONObject
         guard let encoded = reply?["data"] as? String, let data = Data(base64Encoded: encoded) else { throw Failure("could not read the PDF at \(shown.url)") }

@@ -94,7 +94,7 @@ struct NetworkMock {
     }
 }
 
-extension Tab {
+extension TabSession {
     private static let maxNetworkEntries = 2000
 
     func recordNetwork(_ method: String, _ params: JSONObject) {
@@ -250,14 +250,15 @@ extension Tab {
 extension Browser {
     func network(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
-        try await tab.cdp.start()
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
 
         switch request.command {
         case "net clear":
-            let count = tab.networkRequests.count
-            tab.networkRequests.removeAll()
-            tab.networkByCDPID.removeAll()
-            return Response(ok: true, sections: [.result("cleared \(count) request\(count == 1 ? "" : "s")")] + context(tab, in: workspace))
+            let count = session.networkRequests.count
+            session.networkRequests.removeAll()
+            session.networkByCDPID.removeAll()
+            return Response(ok: true, sections: [.result("cleared \(count) request\(count == 1 ? "" : "s")")] + (await context(tab, in: workspace)))
 
         case "net list":
             let filter = request.options["filter"]
@@ -265,7 +266,7 @@ extension Browser {
                 Set(raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
             }
             let limit = try Self.maxResults(request, default: 200)
-            let filtered = tab.networkRequests.filter { entry in
+            let filtered = session.networkRequests.filter { entry in
                 if let filter, !filter.isEmpty, !entry.url.localizedCaseInsensitiveContains(filter) {
                     return false
                 }
@@ -281,15 +282,15 @@ extension Browser {
                 lines.insert("- (\(total - limit) earlier request(s) omitted; --max-results \(total) shows all)", at: 0)
             }
             if request.options["clear"] != nil {
-                tab.networkRequests.removeAll()
-                tab.networkByCDPID.removeAll()
+                session.networkRequests.removeAll()
+                session.networkByCDPID.removeAll()
             }
             let body = lines.isEmpty ? "(no requests)" : lines.joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Network", body, format: .lines)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [Section("Network", body, format: .lines)] + (await context(tab, in: workspace)))
 
         case "net show", "net get":
             guard let id = Int(request.args[0]),
-                  let entry = tab.networkRequests.first(where: { $0.id == id }) else {
+                  let entry = session.networkRequests.first(where: { $0.id == id }) else {
                 throw Failure("no network request \(request.args[0]); run autoweb net list")
             }
             let wantReqHeaders = request.options["req-headers"] != nil
@@ -300,16 +301,16 @@ extension Browser {
 
             if flags == 1 {
                 if wantReqHeaders {
-                    return Response(ok: true, sections: [.bare(Self.formatHeaders(entry.requestHeaders))] + context(tab, in: workspace))
+                    return Response(ok: true, sections: [.bare(Self.formatHeaders(entry.requestHeaders))] + (await context(tab, in: workspace)))
                 }
                 if wantReqBody {
-                    return Response(ok: true, sections: [.bare(entry.requestBody ?? "(none)", format: .body)] + context(tab, in: workspace))
+                    return Response(ok: true, sections: [.bare(entry.requestBody ?? "(none)", format: .body)] + (await context(tab, in: workspace)))
                 }
                 if wantResHeaders {
-                    return Response(ok: true, sections: [.bare(Self.formatHeaders(entry.responseHeaders))] + context(tab, in: workspace))
+                    return Response(ok: true, sections: [.bare(Self.formatHeaders(entry.responseHeaders))] + (await context(tab, in: workspace)))
                 }
-                let body = await Self.fetchResponseBody(tab, cdpRequestID: entry.cdpRequestID) ?? "(none)"
-                return Response(ok: true, sections: [.bare(body, format: .body)] + context(tab, in: workspace))
+                let body = await Self.fetchResponseBody(session, cdpRequestID: entry.cdpRequestID) ?? "(none)"
+                return Response(ok: true, sections: [.bare(body, format: .body)] + (await context(tab, in: workspace)))
             }
 
             if flags > 1 {
@@ -318,13 +319,13 @@ extension Browser {
                 if wantReqBody { sections.append(Section("Request Body", entry.requestBody ?? "(none)", format: .body)) }
                 if wantResHeaders { sections.append(Section("Response Headers", Self.formatHeaders(entry.responseHeaders))) }
                 if wantResBody {
-                    let body = await Self.fetchResponseBody(tab, cdpRequestID: entry.cdpRequestID) ?? "(none)"
+                    let body = await Self.fetchResponseBody(session, cdpRequestID: entry.cdpRequestID) ?? "(none)"
                     sections.append(Section("Response Body", body, format: .body))
                 }
-                return Response(ok: true, sections: sections + context(tab, in: workspace))
+                return Response(ok: true, sections: sections + (await context(tab, in: workspace)))
             }
 
-            let responseBody = await Self.fetchResponseBody(tab, cdpRequestID: entry.cdpRequestID) ?? "(none)"
+            let responseBody = await Self.fetchResponseBody(session, cdpRequestID: entry.cdpRequestID) ?? "(none)"
             let statusLine: String
             if let errorText = entry.errorText {
                 statusLine = "failed: \(errorText)"
@@ -347,7 +348,7 @@ extension Browser {
                 "#### Response body",
                 responseBody,
             ].joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Request \(entry.id)", detail, key: "request")] + context(tab, in: workspace))
+            return Response(ok: true, sections: [Section("Request \(entry.id)", detail, key: "request")] + (await context(tab, in: workspace)))
 
         case "net mock":
             let pattern = request.args[0]
@@ -374,18 +375,18 @@ extension Browser {
                 headers: headers,
                 removeHeaders: removeHeaders
             )
-            try await tab.cdp.addMock(mock)
-            return Response(ok: true, sections: [.result("mocked \(pattern)")] + context(tab, in: workspace))
+            try await session.cdp.addMock(mock)
+            return Response(ok: true, sections: [.result("mocked \(pattern)")] + (await context(tab, in: workspace)))
 
         case "net mocks":
-            let body = tab.cdp.mocks.isEmpty
+            let body = session.cdp.mocks.isEmpty
                 ? "(no active mocks)"
-                : tab.cdp.mocks.map(\.summary).joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Mocks", body, format: .lines)] + context(tab, in: workspace))
+                : session.cdp.mocks.map(\.summary).joined(separator: "\n")
+            return Response(ok: true, sections: [Section("Mocks", body, format: .lines)] + (await context(tab, in: workspace)))
 
         case "net unmock":
             let pattern = request.args.first
-            let removed = try await tab.cdp.removeMock(pattern: pattern)
+            let removed = try await session.cdp.removeMock(pattern: pattern)
             let message: String
             if let pattern {
                 guard removed > 0 else { throw Failure("no active mock matches pattern '\(pattern)'") }
@@ -393,7 +394,7 @@ extension Browser {
             } else {
                 message = removed == 0 ? "no active mocks to remove" : "removed \(removed) mock\(removed == 1 ? "" : "s")"
             }
-            return Response(ok: true, sections: [.result(message)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [.result(message)] + (await context(tab, in: workspace)))
 
         default:
             throw Failure("unknown net command '\(request.command)'")
@@ -407,8 +408,8 @@ extension Browser {
             .joined(separator: "\n")
     }
 
-    private static func fetchResponseBody(_ tab: Tab, cdpRequestID: String) async -> String? {
-        guard let reply = try? await tab.cdp.send("Network.getResponseBody", ["requestId": cdpRequestID], timeout: .seconds(10)),
+    private static func fetchResponseBody(_ session: TabSession, cdpRequestID: String) async -> String? {
+        guard let reply = try? await session.cdp.send("Network.getResponseBody", ["requestId": cdpRequestID], timeout: .seconds(10)),
               let body = reply["body"] as? String else { return nil }
         if reply["base64Encoded"] as? Bool == true {
             if let data = Data(base64Encoded: body), let utf8 = String(data: data, encoding: .utf8) {

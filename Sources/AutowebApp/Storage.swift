@@ -5,9 +5,10 @@ extension Tab {
     /// Installs or removes a `Page.addScriptToEvaluateOnNewDocument` hook that populates `localStorage` for any
     /// origin waiting in `workspace.pendingStorage` before page scripts run.
     func syncPendingStorageScript() async {
-        guard !isClosed, isAttached else { return }
-        if let oldID = pendingStorageScriptID {
-            pendingStorageScriptID = nil
+        guard !isClosed, isAttached, let session else { return }
+        let cdp = session.cdp
+        if let oldID = session.pendingStorageScriptID {
+            session.pendingStorageScriptID = nil
             _ = try? await cdp.send("Page.removeScriptToEvaluateOnNewDocument", ["identifier": oldID], timeout: .seconds(5))
         }
         guard let pending = workspace?.pendingStorage, !pending.isEmpty else { return }
@@ -30,7 +31,7 @@ extension Tab {
         _ = try? await cdp.send("Page.enable", [:], timeout: .seconds(5))
         if let reply = try? await cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5)),
            let id = reply["identifier"] as? String {
-            pendingStorageScriptID = id
+            session.pendingStorageScriptID = id
         }
     }
 
@@ -60,20 +61,21 @@ extension Tab {
 extension Browser {
     func cookie(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
-        try await tab.cdp.start()
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
         let options = request.options
 
         switch request.command {
         case "cookie list":
             let cookies = try await readCookies(tab, domain: options["domain"])
             let body = cookies.isEmpty ? "(no cookies)" : cookies.map(Self.formatCookie).joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Cookies", body, format: .lines)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [Section("Cookies", body, format: .lines)] + (await context(tab, in: workspace)))
 
         case "cookie get":
             let name = request.args[0]
             let cookies = try await readCookies(tab, domain: options["domain"]).filter { $0.name == name }
             guard !cookies.isEmpty else { throw Failure("no cookie named \(name)") }
-            return Response(ok: true, sections: [Section("Cookies", cookies.map(Self.formatCookie).joined(separator: "\n"), format: .lines)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [Section("Cookies", cookies.map(Self.formatCookie).joined(separator: "\n"), format: .lines)] + (await context(tab, in: workspace)))
 
         case "cookie set":
             let name = request.args[0]
@@ -108,7 +110,7 @@ extension Browser {
                 sameSite: sameSite
             )
             try await setCookie(tab, cookie)
-            return Response(ok: true, sections: [.result("set \(Self.formatCookie(cookie))")] + context(tab, in: workspace))
+            return Response(ok: true, sections: [.result("set \(Self.formatCookie(cookie))")] + (await context(tab, in: workspace)))
 
         case "cookie delete":
             let name = request.args[0]
@@ -119,7 +121,7 @@ extension Browser {
             for cookie in matching {
                 try await deleteCookie(tab, cookie)
             }
-            return Response(ok: true, sections: [.result("deleted \(matching.count) cookie\(matching.count == 1 ? "" : "s")")] + context(tab, in: workspace))
+            return Response(ok: true, sections: [.result("deleted \(matching.count) cookie\(matching.count == 1 ? "" : "s")")] + (await context(tab, in: workspace)))
 
         case "cookie clear":
             if let domain = options["domain"] {
@@ -127,12 +129,12 @@ extension Browser {
                 for cookie in matching {
                     try await deleteCookie(tab, cookie)
                 }
-                return Response(ok: true, sections: [.result("cleared \(matching.count) cookie\(matching.count == 1 ? "" : "s") for \(domain)")] + context(tab, in: workspace))
+                return Response(ok: true, sections: [.result("cleared \(matching.count) cookie\(matching.count == 1 ? "" : "s") for \(domain)")] + (await context(tab, in: workspace)))
             }
             let count = (try? await readCookies(tab, domain: nil).count) ?? 0
             // Network.clearBrowserCookies scopes to the tab's StoragePartition (AWProfile); Storage.clearCookies hits CEF's global context.
-            _ = try await tab.cdp.send("Network.clearBrowserCookies")
-            return Response(ok: true, sections: [.result("cleared \(count) cookie\(count == 1 ? "" : "s")")] + context(tab, in: workspace))
+            _ = try await session.cdp.send("Network.clearBrowserCookies")
+            return Response(ok: true, sections: [.result("cleared \(count) cookie\(count == 1 ? "" : "s")")] + (await context(tab, in: workspace)))
 
         default:
             throw Failure("unknown cookie command '\(request.command)'")
@@ -141,14 +143,15 @@ extension Browser {
 
     func state(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
-        try await tab.cdp.start()
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
 
         switch request.command {
         case "state save":
             let cookies = try await readCookies(tab, domain: nil)
             var originMap: [String: [StorageState.Item]] = workspace.pendingStorage
-            for openTab in workspace.tabs where !openTab.isClosed && Tab.webOrigin(of: openTab.url) != nil {
-                guard let json = try? await openTab.cdp.evaluate(Self.readLocalStorageScript, timeout: .seconds(5)),
+            for openTab in workspace.tabs where Tab.webOrigin(of: openTab.url) != nil {
+                guard let json = try? await openTab.liveSession?.cdp.evaluate(Self.readLocalStorageScript, timeout: .seconds(5)),
                       let parsed = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? JSONObject,
                       let origin = parsed["origin"] as? String,
                       let rawItems = parsed["items"] as? [[String]] else { continue }
@@ -158,7 +161,7 @@ extension Browser {
             }
             let origins = originMap.keys.sorted().map { StorageState.Origin(origin: $0, localStorage: originMap[$0] ?? []) }
             let encoded = StorageState(cookies: cookies, origins: origins).json()
-            return Response(ok: true, sections: [Section("State", encoded, format: .json)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [Section("State", encoded, format: .json)] + (await context(tab, in: workspace)))
 
         case "state load":
             let parsed = try StorageState.parse(request.args[0])
@@ -170,7 +173,8 @@ extension Browser {
             var seededNow: [String] = []
             var deferred: [String] = []
             for entry in parsed.origins {
-                let matchingTabs = workspace.tabs.filter { !$0.isClosed && Tab.webOrigin(of: $0.url) == entry.origin }
+                // An unloaded tab gets the origin's items from `pendingStorage` when it loads again.
+                let matchingTabs = workspace.tabs.compactMap { Tab.webOrigin(of: $0.url) == entry.origin ? $0.liveSession : nil }
                 if !matchingTabs.isEmpty {
                     let pairs = entry.localStorage.map { [$0.name, $0.value] }
                     let data = try JSONSerialization.data(withJSONObject: pairs, options: [.withoutEscapingSlashes])
@@ -181,8 +185,8 @@ extension Browser {
                           return "ok";
                         })()
                         """
-                    for openTab in matchingTabs {
-                        _ = try await openTab.cdp.evaluate(script, timeout: .seconds(5))
+                    for openSession in matchingTabs {
+                        _ = try await openSession.cdp.evaluate(script, timeout: .seconds(5))
                     }
                     workspace.pendingStorage[entry.origin] = nil
                     seededNow.append(entry.origin)
@@ -200,7 +204,7 @@ extension Browser {
             if !parsed.skipped.isEmpty {
                 parts.append("skipped \(parsed.skipped.count) invalid entry/entries")
             }
-            return Response(ok: true, sections: [.result(parts.joined(separator: "; "))] + context(tab, in: workspace))
+            return Response(ok: true, sections: [.result(parts.joined(separator: "; "))] + (await context(tab, in: workspace)))
 
         default:
             throw Failure("unknown state command '\(request.command)'")
@@ -208,9 +212,10 @@ extension Browser {
     }
 
     private func readCookies(_ tab: Tab, domain: String?) async throws -> [StorageState.Cookie] {
+        let session = try tab.loadedSession()
         // Network.getAllCookies reads the tab's own StoragePartition (AWProfile); Storage.getCookies without
         // browserContextId reads CEF's global context, which misses ephemeral and named profiles.
-        let reply = try await tab.cdp.send("Network.getAllCookies")
+        let reply = try await session.cdp.send("Network.getAllCookies")
         let raw = reply["cookies"] as? [JSONObject] ?? []
         let all = raw.compactMap(Self.parseCDPCookie)
         guard let domain, !domain.isEmpty else { return all }
@@ -218,6 +223,7 @@ extension Browser {
     }
 
     private func setCookie(_ tab: Tab, _ cookie: StorageState.Cookie) async throws {
+        let session = try tab.loadedSession()
         var params: JSONObject = [
             "name": cookie.name,
             "value": cookie.value,
@@ -230,14 +236,15 @@ extension Browser {
         if let expires = cookie.expires, expires.isFinite, expires > 0 {
             params["expires"] = expires
         }
-        let reply = try await tab.cdp.send("Network.setCookie", params)
+        let reply = try await session.cdp.send("Network.setCookie", params)
         if let ok = reply["success"] as? Bool, !ok {
             throw Failure("Chrome rejected cookie \(cookie.name) for \(cookie.domain)")
         }
     }
 
     private func deleteCookie(_ tab: Tab, _ cookie: StorageState.Cookie) async throws {
-        _ = try await tab.cdp.send("Network.deleteCookies", [
+        let session = try tab.loadedSession()
+        _ = try await session.cdp.send("Network.deleteCookies", [
             "name": cookie.name,
             "domain": cookie.domain,
             "path": cookie.path,

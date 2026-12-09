@@ -8,9 +8,9 @@ import Foundation
 /// (`Page.addScriptToEvaluateOnNewDocument`) and into the page loaded now.
 extension Browser {
     /// Installs the workspace's fake devices into a tab whose DevTools session just started.
-    func applyFakeDevices(_ workspace: Workspace, to tab: Tab) async {
-        if let geo = workspace.geoLocation { await applyGeo(geo, to: tab) }
-        if let media = workspace.fakeMedia { await applyMedia(media, to: tab) }
+    func applyFakeDevices(_ workspace: Workspace, to session: TabSession) async {
+        if let geo = workspace.geoLocation { await applyGeo(geo, to: session) }
+        if let media = workspace.fakeMedia { await applyMedia(media, to: session) }
     }
 
     func geo(_ request: Request) async throws -> Response {
@@ -19,12 +19,12 @@ extension Browser {
         case "geo set":
             let geo = try GeoLocation.parse(latitude: request.args[0], longitude: request.args[1], accuracy: request.options["accuracy"])
             workspace.geoLocation = geo
-            for tab in loadedTabs(workspace) { await applyGeo(geo, to: tab) }
+            for session in loadedTabs(workspace) { await applyGeo(geo, to: session) }
             return Response(ok: true, sections: [.result(Self.describe(geo))])
         case "geo clear":
             let had = workspace.geoLocation != nil
             workspace.geoLocation = nil
-            for tab in loadedTabs(workspace) { await applyGeo(nil, to: tab) }
+            for session in loadedTabs(workspace) { await applyGeo(nil, to: session) }
             return Response(ok: true, sections: [.result(had ? "cleared the position of workspace \(workspace.name)" : "workspace \(workspace.name) had no position set")])
         default:
             return Response(ok: true, sections: [.result(workspace.geoLocation.map(Self.describe) ?? "none")])
@@ -50,21 +50,22 @@ extension Browser {
             }
             workspace.fakeMedia = config
             workspace.fakeMediaSource = request.args[0]
-            for tab in loadedTabs(workspace) { await applyMedia(config, to: tab) }
+            for session in loadedTabs(workspace) { await applyMedia(config, to: session) }
             return Response(ok: true, sections: [.result(describeMedia(workspace))])
         case "media clear":
             let had = workspace.fakeMedia != nil
             workspace.fakeMedia = nil
             workspace.fakeMediaSource = nil
-            for tab in loadedTabs(workspace) { await applyMedia(nil, to: tab) }
+            for session in loadedTabs(workspace) { await applyMedia(nil, to: session) }
             return Response(ok: true, sections: [.result(had ? "removed the fake camera and microphone of workspace \(workspace.name)" : "workspace \(workspace.name) had no fake media")])
         default:
             return Response(ok: true, sections: [.result(describeMedia(workspace))])
         }
     }
 
-    private func loadedTabs(_ workspace: Workspace) -> [Tab] {
-        workspace.tabs.filter { $0.isAttached && !$0.isClosed }
+    /// The sessions of the workspace's attached tabs. An unloaded tab gets the devices when its DevTools session starts.
+    private func loadedTabs(_ workspace: Workspace) -> [TabSession] {
+        workspace.tabs.compactMap { $0.isAttached ? $0.session : nil }
     }
 
     private static func describe(_ geo: GeoLocation) -> String {
@@ -77,36 +78,36 @@ extension Browser {
         return "\(config.kind.rawValue) from \(workspace.fakeMediaSource ?? "a file")"
     }
 
-    private func applyGeo(_ geo: GeoLocation?, to tab: Tab) async {
+    private func applyGeo(_ geo: GeoLocation?, to session: TabSession) async {
         if let geo {
-            _ = try? await tab.cdp.send("Emulation.setGeolocationOverride", geo.cdpParams(), timeout: .seconds(5))
+            _ = try? await session.cdp.send("Emulation.setGeolocationOverride", geo.cdpParams(), timeout: .seconds(5))
         } else {
-            _ = try? await tab.cdp.send("Emulation.clearGeolocationOverride", timeout: .seconds(5))
+            _ = try? await session.cdp.send("Emulation.clearGeolocationOverride", timeout: .seconds(5))
         }
         let json = geo.map { "{\"latitude\":\($0.latitude),\"longitude\":\($0.longitude),\"accuracy\":\($0.accuracy)}" } ?? "null"
-        await install("geo", source: geo == nil ? nil : Self.geoShim(json), live: Self.geoShim(json), in: tab)
+        await install("geo", source: geo == nil ? nil : Self.geoShim(json), live: Self.geoShim(json), in: session)
     }
 
-    private func applyMedia(_ config: FakeMediaConfig?, to tab: Tab) async {
+    private func applyMedia(_ config: FakeMediaConfig?, to session: TabSession) async {
         guard let config else {
             await install("media", source: nil,
-                          live: "(() => typeof window.__autowebSetFakeMedia === 'function' ? (window.__autowebSetFakeMedia(null), 1) : 0)()", in: tab)
+                          live: "(() => typeof window.__autowebSetFakeMedia === 'function' ? (window.__autowebSetFakeMedia(null), 1) : 0)()", in: session)
             return
         }
         let shim = FakeMediaScripts.shimScript(config: config)
-        await install("media", source: shim, live: shim + "\n" + FakeMediaScripts.updateScript(config: config), in: tab)
+        await install("media", source: shim, live: shim + "\n" + FakeMediaScripts.updateScript(config: config), in: session)
     }
 
     /// Replaces the tab's script for `key` with `source` (nil removes it), then runs `live` in the page loaded now.
-    private func install(_ key: String, source: String?, live: String, in tab: Tab) async {
-        if let old = tab.deviceScriptIDs.removeValue(forKey: key) {
-            _ = try? await tab.cdp.send("Page.removeScriptToEvaluateOnNewDocument", ["identifier": old], timeout: .seconds(5))
+    private func install(_ key: String, source: String?, live: String, in session: TabSession) async {
+        if let old = session.deviceScriptIDs.removeValue(forKey: key) {
+            _ = try? await session.cdp.send("Page.removeScriptToEvaluateOnNewDocument", ["identifier": old], timeout: .seconds(5))
         }
-        if let source, let reply = try? await tab.cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5)),
+        if let source, let reply = try? await session.cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5)),
            let id = reply["identifier"] as? String {
-            tab.deviceScriptIDs[key] = id
+            session.deviceScriptIDs[key] = id
         }
-        _ = try? await tab.cdp.send("Runtime.evaluate", ["expression": live], timeout: .seconds(5))
+        _ = try? await session.cdp.send("Runtime.evaluate", ["expression": live], timeout: .seconds(5))
     }
 
     /// Answers `navigator.geolocation` from `__autowebGeo` while it is set, and passes to the real API once cleared.

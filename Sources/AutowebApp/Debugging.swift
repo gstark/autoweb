@@ -15,7 +15,7 @@ struct ConsoleEntry {
     }
 }
 
-extension Tab {
+extension TabSession {
     private static let maxConsoleEntries = 1000
 
     func recordConsole(_ method: String, _ params: JSONObject) {
@@ -131,14 +131,15 @@ extension Browser {
 
     func console(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
-        try await tab.cdp.start()
+        let session = try tab.loadedSession()
+        try await session.cdp.start()
 
         switch request.command {
         case "console clear":
-            let count = tab.consoleMessages.count
-            tab.consoleMessages.removeAll()
-            tab.unreadConsoleErrors = 0
-            return Response(ok: true, sections: [.result("cleared \(count) console message\(count == 1 ? "" : "s")")] + context(tab, in: workspace))
+            let count = session.consoleMessages.count
+            session.consoleMessages.removeAll()
+            session.unreadConsoleErrors = 0
+            return Response(ok: true, sections: [.result("cleared \(count) console message\(count == 1 ? "" : "s")")] + (await context(tab, in: workspace)))
 
         case "console list":
             var filterLevel: String?
@@ -149,21 +150,21 @@ extension Browser {
                 filterLevel = normalized
             }
             let limit = try Self.maxResults(request, default: 200)
-            let filtered = filterLevel.map { level in tab.consoleMessages.filter { $0.level == level } } ?? tab.consoleMessages
+            let filtered = filterLevel.map { level in session.consoleMessages.filter { $0.level == level } } ?? session.consoleMessages
             let total = filtered.count
             let shown = total > limit ? Array(filtered.suffix(limit)) : filtered
             var lines = shown.map(\.formatted)
             if total > limit {
                 lines.insert("- (\(total - limit) earlier message(s) omitted; --max-results \(total) shows all)", at: 0)
             }
-            tab.unreadConsoleErrors = 0
+            session.unreadConsoleErrors = 0
             if request.options["clear"] != nil {
-                tab.consoleMessages.removeAll()
+                session.consoleMessages.removeAll()
             }
             let body = lines.isEmpty
                 ? (filterLevel.map { "(no \($0) console messages)" } ?? "(no console messages)")
                 : lines.joined(separator: "\n")
-            return Response(ok: true, sections: [Section("Console", body, format: .lines)] + context(tab, in: workspace))
+            return Response(ok: true, sections: [Section("Console", body, format: .lines)] + (await context(tab, in: workspace)))
 
         default:
             throw Failure("unknown console command '\(request.command)'")

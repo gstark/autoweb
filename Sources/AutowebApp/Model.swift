@@ -25,10 +25,6 @@ final class BrowserModel {
     /// clipboard; every other one stays in the workspace (ClipboardRoutingPolicy).
     @ObservationIgnored var lastHumanInputAt = Date.distantPast
 
-    /// Called after the displayed tab changes, with the new ID.
-    @ObservationIgnored var onDisplay: ((Int?) -> Void)?
-    /// Called after a workspace is added or removed.
-    @ObservationIgnored var onWorkspacesChange: (() -> Void)?
     /// Called when anything `workspaces.json` keeps may have changed (a tab, a URL, a title, the displayed tab).
     @ObservationIgnored var onSaveNeeded: (() -> Void)?
 
@@ -60,19 +56,16 @@ final class BrowserModel {
             let open = Set(allTabs.map(\.id))
             mruTabIDs = [id] + mruTabIDs.filter { $0 != id && open.contains($0) }
         }
-        onDisplay?(id)
         onSaveNeeded?()
     }
 
     func add(_ workspace: Workspace) {
         workspaces.append(workspace)
-        onWorkspacesChange?()
     }
 
     func remove(_ workspace: Workspace) {
         workspaces.removeAll { $0 === workspace }
         workspace.releaseProfile()
-        onWorkspacesChange?()
     }
 }
 
@@ -126,35 +119,6 @@ final class Workspace {
     static let agentInputGrace: TimeInterval = 2
 }
 
-/// An HTTP Basic or Digest challenge from a site, answered once from the login bar.
-@MainActor
-final class LoginChallenge {
-    let host: String
-    let port: Int
-    let realm: String
-    let scheme: String
-    private var completion: AWAuthCompletion?
-
-    init(host: String, port: Int, realm: String, scheme: String, completion: @escaping AWAuthCompletion) {
-        (self.host, self.port, self.realm, self.scheme) = (host, port, realm, scheme)
-        self.completion = completion
-    }
-
-    /// `host` or `host:port` when the port is not the scheme's default.
-    var site: String { [0, 80, 443].contains(port) ? host : "\(host):\(port)" }
-
-    func submit(username: String, password: String) {
-        completion?(username, password)
-        completion = nil
-    }
-
-    /// CEF cancels the challenge when both values are nil.
-    func cancel() {
-        completion?(nil, nil)
-        completion = nil
-    }
-}
-
 /// How a page load ended.
 enum LoadOutcome: Equatable {
     case finished
@@ -164,24 +128,24 @@ enum LoadOutcome: Equatable {
     case dialog
 }
 
-/// One browser. Its page state mirrors CEF's callbacks; commands wait on its attach, load and close signals.
+/// One tab of a workspace. It outlives its browser: unloading drops the `TabSession` and keeps the tab's URL, title
+/// and place. Commands wait on its attach, load and close signals.
 @Observable @MainActor
 final class Tab {
     let id: Int
     @ObservationIgnored weak var workspace: Workspace?
-    /// nil while the tab is unloaded: restored at launch and not used yet, or unloaded when idle. No browser and no
-    /// renderer exist for it then; `Browser.ensureLoaded` makes one on the next display or command.
-    @ObservationIgnored private(set) var view: AWBrowserView?
-    /// The sidebar and the Dashboard dim an unloaded tab.
+    @ObservationIgnored weak var host: (any TabHost)?
+    /// nil while the tab is unloaded or closed: restored at launch and not used yet, or unloaded when idle. No browser
+    /// and no renderer exist for it then; `Browser.ensureLoaded` makes one on the next display or command.
+    @ObservationIgnored private(set) var session: TabSession?
+    /// The sidebar and the Dashboard dim an unloaded tab. Stored, not computed from `session`, so SwiftUI sees it change.
     private(set) var isUnloaded = false
     /// The tab's audio is muted (`background-audio` off, or the Dashboard's Mute).
     var isMuted = false {
-        didSet { view?.isAudioMuted = isMuted }
+        didSet { session?.view.isAudioMuted = isMuted }
     }
     /// The person changed the mute; config changes leave it alone from then on.
     @ObservationIgnored var muteSetByPerson = false
-    /// Page.setWebLifecycleState froze the page while it was hidden and idle.
-    @ObservationIgnored var isFrozen = false
     /// When the tab was last shown or acted on: idle unloading counts from here.
     @ObservationIgnored var lastUsedAt = Date()
     /// The active-running clock's reading at the last use: `close-unused-days` counts from here.
@@ -190,8 +154,6 @@ final class Tab {
     @ObservationIgnored var savedSessionStorage: [String: String]?
     /// The thumbnail file saved with the tab, kept for the next save while the tab is unloaded.
     @ObservationIgnored var savedThumbnailFile: String?
-    /// Called on the native find bar's result: the number of matches and the active one (1-based).
-    @ObservationIgnored var onFindResult: ((Int, Int) -> Void)?
     var title = ""
     var url = ""
     var isLoading = false
@@ -203,159 +165,75 @@ final class Tab {
     var lastCommandAt: Date?
     /// The person's page zoom (⌘+, ⌘-, ⌘0); 1 is actual size.
     @ObservationIgnored var zoom = 1.0
-    /// The tab's DevTools target id, which is its main frame's id, once Browser.targetID(of:) has asked.
-    @ObservationIgnored var targetID: String?
     /// The agent's question while it waits for the person (the ask bar); nil when nobody waits.
     private(set) var askMessage: String?
-    /// A site's HTTP login waiting for the person (the login bar).
-    private(set) var loginChallenge: LoginChallenge?
     /// Whether the page asks for a sign-in, from the last probe after a load, an in-page move or a page command;
     /// cleared when a load starts. The sidebar's 1Password button shows it.
     var loginVerdict = LoginVerdict.none
-    /// The pending probe after a load or an in-page move; a newer one replaces it, and a new load drops it.
-    @ObservationIgnored var loginProbe: Task<Void, Never>?
-    /// The address an agent command asked for and the one the tab ended on, while the tab stays on that page. A later
-    /// probe of the same page keeps the redirect in its verdict.
-    @ObservationIgnored var loginRequestedURL: (requested: String, finalURL: String)?
-    /// Called when a load finishes or the URL changes without a load, so the page can be probed for a sign-in.
-    @ObservationIgnored var onPageSettled: ((Tab) -> Void)?
-    /// The main frame's HTTP status from its last finished load; nil before one or after a load starts.
-    @ObservationIgnored var httpStatus: Int?
-
-    /// The CEF delegate. AWBrowserView holds its delegate weakly, so the tab keeps it alive.
-    @ObservationIgnored private var adapter: TabDelegate?
-    @ObservationIgnored let cdp: CDP
     /// What happened to the tab since the last reply (a redirect, a move nobody asked for); said once.
     @ObservationIgnored var events: [String] = []
     /// The URL the last reply showed, to tell when the tab moved between commands.
     @ObservationIgnored var lastCommandURL: String?
-    /// The highest ref any frame of this tab handed out. Every frame starts counting above it, so refs never collide.
-    @ObservationIgnored var refSeed = 0
-    /// Refs that live in a frame the page's own scripts cannot reach (a cross-origin iframe), and that frame.
-    @ObservationIgnored var frameRefs: [String: FrameHandle] = [:]
-    /// The last snapshot of each target ("" is the whole page), for `snapshot --diff`.
-    @ObservationIgnored var snapshots: [String: (doc: String, tree: String)] = [:]
     @ObservationIgnored let attached = Signal<Bool>()
     @ObservationIgnored let loadStarted = Signal<Void>()
     @ObservationIgnored let loaded = Signal<LoadOutcome>()
     @ObservationIgnored let closed = Signal<Void>()
     /// Fires when the person answers the ask bar, or with false when the tab closes first.
     @ObservationIgnored let askAnswered = Signal<Bool>()
-    /// The agent's pointer in viewport coordinates; nil until the first move, which comes in from an edge.
-    @ObservationIgnored var pointer: CGPoint?
-    @ObservationIgnored var motion = Motion()
-    /// Mouse buttons and modifier keys the agent holds down (mouse down, key down), as CDP's bit masks.
-    @ObservationIgnored var heldButtons = 0
-    @ObservationIgnored var heldModifiers = 0
-    /// The JavaScript dialog the page waits on, until `dialog accept` or `dialog dismiss`.
-    @ObservationIgnored var dialog: PendingDialog?
-    /// Files for the page's next file chooser (`upload` on a button that opens one).
-    @ObservationIgnored var uploadFiles: [String]?
-    @ObservationIgnored var consoleMessages: [ConsoleEntry] = []
-    @ObservationIgnored var unreadConsoleErrors = 0
-    @ObservationIgnored var networkRequests: [NetworkEntry] = []
-    @ObservationIgnored var networkByCDPID: [String: Int] = [:]
-    @ObservationIgnored var nextNetworkID = 1
-    @ObservationIgnored var emulation = ViewportEmulation()
-    @ObservationIgnored var pendingStorageScriptID: String?
-    /// `Page.addScriptToEvaluateOnNewDocument` ids of the fake device shims ("geo", "media"), while installed.
-    @ObservationIgnored var deviceScriptIDs: [String: String] = [:]
-    /// Requests the workspace's ad blocking failed in this tab.
-    @ObservationIgnored var blockedAdCount = 0
-    /// The demo video recording of this tab (`video start`), until `video stop`.
-    @ObservationIgnored var recorder: VideoRecorder?
-    /// The file `recorder` writes, for `video status`.
-    @ObservationIgnored var recordingPath: String?
     /// Set once loading starts, so a waiter is answered by the end of a load and not by an earlier idle state.
     @ObservationIgnored private var sawLoadingStart = false
     @ObservationIgnored private var loadFailure: LoadOutcome?
     /// How the load since the last beginLoadWait ended, for a waiter that arrives after it did.
     @ObservationIgnored private var loadOutcome: LoadOutcome?
 
-    /// Calls Browser back for popups and for closes the page started itself.
-    @ObservationIgnored var onPopup: ((Tab, String, Bool) -> AWBrowserView?)?
-    @ObservationIgnored var onClose: ((Tab) -> Void)?
-    @ObservationIgnored var proxyCredentials: (() -> (username: String, password: String)?)?
-
-    /// Called for each call the page makes on the clipboard binding.
-    @ObservationIgnored var onClipboardCall: ((Tab, JSONObject) -> Void)?
-
     /// `view` nil makes an unloaded tab that keeps `initialURL` and `title` until it loads.
-    init(id: Int, workspace: Workspace, view: AWBrowserView?, initialURL: String, title: String = "") {
+    init(id: Int, workspace: Workspace, host: any TabHost, view: AWBrowserView?, initialURL: String, title: String = "") {
         self.id = id
         self.workspace = workspace
+        self.host = host
         self.url = initialURL
         self.title = title
-        self.cdp = CDP()
         if let view {
             bind(view)
         } else {
             isUnloaded = true
         }
-        self.cdp.onEvent = { [weak self] method, params, session in
-            guard let self else { return }
-            if method == "Runtime.consoleAPICalled" || method == "Runtime.exceptionThrown" {
-                self.recordConsole(method, params)
-            } else if session.isEmpty && method.hasPrefix("Network.") {
-                self.recordNetwork(method, params)
-            } else if session.isEmpty && method == "Runtime.bindingCalled" {
-                self.onClipboardCall?(self, params)
-            }
-        }
     }
 
-    var isAttached: Bool { view?.isAttached ?? false }
+    var view: AWBrowserView? { session?.view }
+    var isAttached: Bool { session?.view.isAttached ?? false }
+
+    /// The session when the page can answer DevTools now: open, attached and not frozen.
+    var liveSession: TabSession? {
+        guard !isClosed, let session, session.view.isAttached, !session.isFrozen else { return nil }
+        return session
+    }
+
+    /// The session of a tab a command loaded before it ran. The tab can still close or unload under a long command.
+    func loadedSession() throws -> TabSession {
+        guard !isClosed, let session else { throw Failure("tab \(id) is \(isClosed ? "closed" : "not loaded")") }
+        return session
+    }
 
     /// Puts a fresh browser view under the tab: at creation, or when an unloaded tab loads again.
     func bind(_ view: AWBrowserView) {
-        self.view = view
-        let adapter = TabDelegate(tab: self)
-        self.adapter = adapter
-        view.delegate = adapter
-        view.isAudioMuted = isMuted
-        cdp.view = view
+        session = TabSession(view: view, delegate: TabDelegate(tab: self), tab: self)
         isUnloaded = false
-        isFrozen = false
     }
 
     /// Closes the browser but keeps the tab: its URL, title, thumbnail and mute stay, and the next display or command
     /// loads it again. The page's history and in-memory state go; its profile's cookies and storage stay.
     func unload() {
-        guard let view, !isClosed else { return }
-        view.delegate = nil
-        adapter = nil
-        self.view = nil
-        cdp.reset("tab \(id) was unloaded")
-        cdp.view = nil
-        // CEFBridge keeps the view until CEF finishes the close, or creates the browser and closes it then.
-        view.closeBrowserForce(true)
-        view.removeFromSuperview()
+        guard let session, !isClosed else { return }
+        session.teardown(reason: "tab \(id) was unloaded", closing: false)
+        self.session = nil
         isUnloaded = true
-        isFrozen = false
         isLoading = false
         canGoBack = false
         canGoForward = false
-        targetID = nil
-        frameRefs = [:]
-        snapshots = [:]
-        forgetLoginProbe()
         loginVerdict = .none
-        httpStatus = nil
-        pointer = nil
-        heldButtons = 0
-        heldModifiers = 0
-        pendingStorageScriptID = nil
-        deviceScriptIDs = [:]
-        stopRecording()
-        emulation = ViewportEmulation()
         beginLoadWait()
-    }
-
-    /// Ends a recording without a file: the tab closed or unloaded under it.
-    func stopRecording() {
-        recorder?.cancel()
-        recorder = nil
-        recordingPath = nil
+        host?.tabDidUnload(self)
     }
 
     /// Shows the ask bar over this tab. Only the model changes: the window stays where it is and nothing takes focus.
@@ -373,24 +251,6 @@ final class Tab {
         guard askMessage != nil else { return }
         askMessage = nil
         askAnswered.fire(true)
-    }
-
-    /// Shows the login bar over this tab. A challenge still open is cancelled, so its completion runs exactly once.
-    func requestLogin(_ challenge: LoginChallenge) {
-        loginChallenge?.cancel()
-        loginChallenge = challenge
-    }
-
-    func submitLogin(username: String, password: String) {
-        let challenge = loginChallenge
-        loginChallenge = nil
-        challenge?.submit(username: username, password: password)
-    }
-
-    func cancelLogin() {
-        let challenge = loginChallenge
-        loginChallenge = nil
-        challenge?.cancel()
     }
 
     /// Starts a load. Call `waitForLoad` afterwards to learn how it ended.
@@ -444,14 +304,35 @@ final class Tab {
         _ = await closed.wait(timeout: timeout)
     }
 
+    /// Marks the tab closed and answers every waiter. CEF's close callback calls it; so does a close that CEF never
+    /// confirmed, so no command waits on a tab that is gone.
+    func finishClose() {
+        guard !isClosed else { return }
+        isClosed = true
+        session?.teardown(reason: "tab \(id) closed", closing: true)
+        session = nil
+        isUnloaded = false
+        isLoading = false
+        if askMessage != nil {
+            askMessage = nil
+            askAnswered.fire(false)
+        }
+        // Every command waiting on this tab returns now instead of at its timeout.
+        attached.fire(false)
+        loadStarted.fire(())
+        loaded.fire(.closed)
+        closed.fire(())
+        host?.tabDidClose(self)
+    }
+
     // MARK: CEF callbacks, through TabDelegate
 
     fileprivate func didAttach() {
+        guard let session else { return }
         // Enable Runtime and Network immediately on attach so early console messages and requests are recorded.
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            _ = try? await self.cdp.start()
-            await self.syncPendingStorageScript()
+            _ = try? await session.cdp.start()
+            await self?.syncPendingStorageScript()
         }
         attached.fire(true)
     }
@@ -460,42 +341,13 @@ final class Tab {
         finishClose()
     }
 
-    /// Marks the tab closed and answers every waiter. CEF's close callback calls it; so does a close that CEF never
-    /// confirmed, so no command waits on a tab that is gone.
-    func finishClose() {
-        guard !isClosed else { return }
-        isClosed = true
-        isLoading = false
-        forgetLoginProbe()
-        view?.removeFromSuperview()
-        if askMessage != nil {
-            askMessage = nil
-            askAnswered.fire(false)
-        }
-        cancelLogin()
-        // CEF waits on the dialog's callback even while the browser closes.
-        dialog?.resolve(accept: dialog?.type == .beforeUnload, text: nil)
-        dialog = nil
-        cdp.blockedByDialog = false
-        stopRecording()
-        cdp.reset("tab \(id) closed")
-        // Every command waiting on this tab returns now instead of at its timeout.
-        attached.fire(false)
-        loadStarted.fire(())
-        loaded.fire(.closed)
-        closed.fire(())
-        onClose?(self)
-    }
-
     fileprivate func loadingStateChanged(isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
         self.isLoading = isLoading
         self.canGoBack = canGoBack
         self.canGoForward = canGoForward
         if isLoading {
             sawLoadingStart = true
-            forgetLoginProbe()
-            loginVerdict = .none
-            httpStatus = nil
+            forgetPageVerdict()
             loadStarted.fire(())
         } else if sawLoadingStart {
             sawLoadingStart = false
@@ -503,7 +355,7 @@ final class Tab {
             loadFailure = nil
             loadOutcome = outcome
             loaded.fire(outcome)
-            onPageSettled?(self)
+            host?.tabDidSettle(self)
         }
     }
 
@@ -515,63 +367,63 @@ final class Tab {
 
     fileprivate func titleChanged(_ title: String) {
         self.title = title
-        onChange?()
+        host?.tabDidChange(self)
     }
+
     fileprivate func urlChanged(_ url: String) {
         self.url = url
-        onChange?()
+        host?.tabDidChange(self)
         // A sign-in flow such as Google's moves from the email step to the password step without a load.
-        if !isLoading { onPageSettled?(self) }
+        if !isLoading { host?.tabDidSettle(self) }
     }
+
     /// A new page starts loading. The old page's probe and verdict no longer apply, and the page has not settled, so
     /// nothing probes it yet.
     fileprivate func didStartLoadingURL(_ url: String) {
         self.url = url
-        forgetLoginProbe()
-        loginVerdict = .none
-        httpStatus = nil
-        onChange?()
+        forgetPageVerdict()
+        host?.tabDidChange(self)
     }
 
-    /// Drops a pending probe and the redirect context of the page the tab leaves.
-    private func forgetLoginProbe() {
-        loginProbe?.cancel()
-        loginProbe = nil
-        loginRequestedURL = nil
+    /// The page the verdict and the HTTP status were about is gone.
+    private func forgetPageVerdict() {
+        session?.forgetLoginProbe()
+        session?.httpStatus = nil
+        loginVerdict = .none
     }
 
     fileprivate func didFinishLoadingURL(_ url: String, status: Int) {
         self.url = url
-        httpStatus = status > 0 ? status : nil
+        session?.httpStatus = status > 0 ? status : nil
         consumePendingStorage(for: url)
-        onChange?()
+        host?.tabDidChange(self)
     }
 
-    /// Called when the URL or title changes, so the workspaces file is saved again.
-    @ObservationIgnored var onChange: (() -> Void)?
-
     fileprivate func findUpdated(count: Int, active: Int) {
-        onFindResult?(count, active)
+        session?.onFindResult?(count, active)
     }
 
     fileprivate func popup(url: String, userGesture: Bool) -> AWBrowserView? {
-        onPopup?(self, url, userGesture)
+        host?.tab(self, createPopupForURL: url, userGesture: userGesture)
     }
 
     fileprivate func credentials(isProxy: Bool) -> (username: String, password: String)? {
         // Only the proxy's own challenge gets the stored login; a site asking for one never sees it.
         guard isProxy else { return nil }
-        return proxyCredentials?()
+        return host?.proxyCredentials(for: self)
     }
 
     fileprivate func devToolsEvent(_ method: String, paramsJSON: String) {
-        cdp.handle(method, paramsJSON: paramsJSON)
+        session?.cdp.handle(method, paramsJSON: paramsJSON)
     }
 
     fileprivate func devToolsDetached() {
-        pendingStorageScriptID = nil
-        deviceScriptIDs = [:]
-        cdp.reset()
+        guard let session else { return }
+        // Scripts added to the old DevTools session went with it.
+        session.pendingStorageScriptID = nil
+        session.sessionRestoreScriptID = nil
+        session.deviceScriptIDs = [:]
+        session.cdp.reset()
     }
 }
 

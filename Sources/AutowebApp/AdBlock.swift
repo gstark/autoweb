@@ -76,8 +76,8 @@ extension Browser {
     func syncAdBlock() async {
         for workspace in model.workspaces {
             let filter = effectiveConfig(for: workspace).adblock ? adBlocker.filter : nil
-            for tab in workspace.tabs where tab.isAttached && !tab.isClosed {
-                try? await tab.cdp.setAdFilter(filter)
+            for session in workspace.tabs.compactMap({ $0.isAttached ? $0.session : nil }) {
+                try? await session.cdp.setAdFilter(filter)
             }
         }
     }
@@ -104,7 +104,8 @@ extension Browser {
             "- Exceptions: \(filter.exceptionCount)",
             "- Lists: " + (["built-in"] + adBlocker.listFiles).joined(separator: ", "),
         ]
-        if let tab = workspace?.currentTab { fields.append("- Blocked in tab \(tab.id): \(tab.blockedAdCount)") }
+        // An unloaded tab blocked nothing since it unloaded; reading it must not wake it.
+        if let tab = workspace?.currentTab { fields.append("- Blocked in tab \(tab.id): \(tab.session?.blockedAdCount ?? 0)") }
         if !on { fields.append("- Note: turn it on with autoweb -w \(request.workspace) config set adblock on") }
         return Response(ok: true, sections: [.result(on ? "on" : "off"), Section("Adblock", fields.joined(separator: "\n"), format: .fields)])
     }
