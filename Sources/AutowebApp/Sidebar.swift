@@ -9,6 +9,7 @@ struct SidebarView: View {
     let window: MainWindow
 
     var body: some View {
+        let scale = CGFloat(model.appearance.chromeScale)
         VStack(spacing: 0) {
             controls
             HStack(spacing: 4) {
@@ -23,11 +24,13 @@ struct SidebarView: View {
             tabList
             UsageFooter(usage: window.usage, model: model) { window.toggleDashboard(nil) }
         }
+        .environment(\.chromeScale, scale)
         .ignoresSafeArea(.container, edges: .top)
     }
 
     private var controls: some View {
         let tab = model.displayedTab
+        let scale = CGFloat(model.appearance.chromeScale)
         return HStack(spacing: 2) {
             Spacer(minLength: 0)
             NavButton(symbol: "chevron.left", help: "Back (⌘[)", enabled: tab?.canGoBack == true) { window.goBack(nil) }
@@ -37,7 +40,7 @@ struct SidebarView: View {
         }
         // Clear of the traffic lights, in the title bar's band.
         .padding(.leading, 78).padding(.trailing, 8)
-        .frame(height: 38)
+        .frame(height: max(38, (38 * scale).rounded()))
     }
 
     private var tabList: some View {
@@ -65,7 +68,7 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .environment(\.defaultMinListRowHeight, 22)
+        .environment(\.defaultMinListRowHeight, (22 * CGFloat(model.appearance.chromeScale)).rounded())
     }
 }
 
@@ -74,6 +77,7 @@ private struct UsageFooter: View {
     let usage: UsageSampler
     let model: BrowserModel
     let toggleDashboard: () -> Void
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         HStack(spacing: 6) {
@@ -88,8 +92,8 @@ private struct UsageFooter: View {
             .buttonStyle(.borderless)
             .help("Dashboard (⌘D)")
         }
-        .font(.system(size: 11))
-        .padding(.horizontal, 12).frame(height: 30)
+        .font(.system(size: (11 * scale).rounded()))
+        .padding(.horizontal, 12).frame(height: (30 * scale).rounded())
     }
 }
 
@@ -98,10 +102,13 @@ private struct NavButton: View {
     let help: String
     let enabled: Bool
     let action: () -> Void
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 13, weight: .medium)).frame(width: 26, height: 24)
+            Image(systemName: symbol)
+                .font(.system(size: (13 * scale).rounded(), weight: .medium))
+                .frame(width: (26 * scale).rounded(), height: (24 * scale).rounded())
         }
         .buttonStyle(.borderless)
         .disabled(!enabled)
@@ -113,10 +120,12 @@ private struct NavButton: View {
 private struct AddressPill: View {
     let model: BrowserModel
     let open: () -> Void
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         let url = model.displayedTab?.url ?? ""
         let shown = url == "about:blank" ? "" : url
+        let radius = (8 * scale).rounded()
         Button(action: open) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -125,8 +134,9 @@ private struct AddressPill: View {
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10).frame(height: 28)
-            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+            .font(.system(size: (13 * scale).rounded()))
+            .padding(.horizontal, 10).frame(height: (28 * scale).rounded())
+            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: radius))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -139,15 +149,18 @@ private struct AddressPill: View {
 private struct OnePasswordButton: View {
     let tab: Tab?
     let open: () -> Void
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         let signIn = tab?.loginVerdict.isRequired == true
+        let side = (28 * scale).rounded()
+        let radius = (8 * scale).rounded()
         Button(action: open) {
             Image(systemName: "key.fill")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: (12 * scale).rounded(), weight: .medium))
                 .foregroundStyle(signIn ? Color.white : Color.secondary)
-                .frame(width: 28, height: 28)
-                .background(signIn ? Color.orange : Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                .frame(width: side, height: side)
+                .background(signIn ? Color.orange : Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: radius))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -161,11 +174,12 @@ private struct OnePasswordButton: View {
 private struct WorkspaceHeader: View {
     let workspace: Workspace
     let window: MainWindow
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         HStack(spacing: 6) {
             Label(workspace.name, systemImage: "square.stack").labelStyle(.titleAndIcon)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: (12 * scale).rounded(), weight: .semibold))
             Spacer(minLength: 8)
             ProfileBadge(profileName: workspace.profileName)
         }
@@ -179,11 +193,12 @@ private struct WorkspaceHeader: View {
 /// `ephemeral` for a workspace's own in-memory profile, else the shared named profile.
 private struct ProfileBadge: View {
     let profileName: String?
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         Text(profileName ?? "ephemeral")
-            .font(.system(size: 10, weight: .medium))
-            .padding(.horizontal, 6).padding(.vertical, 1)
+            .font(.system(size: (10 * scale).rounded(), weight: .medium))
+            .padding(.horizontal, (6 * scale).rounded()).padding(.vertical, max(1, (1 * scale).rounded()))
             .foregroundStyle(profileName == nil ? Color.secondary : Color.accentColor)
             .background((profileName == nil ? Color.secondary : Color.accentColor).opacity(0.14), in: Capsule())
             .help(profileName.map { "Profile \($0): logins shared with every workspace that uses it" }
@@ -197,33 +212,36 @@ private struct TabRow: View {
     let working: Bool
     let close: () -> Void
     @State private var hovering = false
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 0) {
-                Text(URLDisplay.tabTitle(title: tab.title, url: tab.url)).lineLimit(1).truncationMode(.tail)
+                Text(URLDisplay.tabTitle(title: tab.title, url: tab.url))
+                    .font(.system(size: (13 * scale).rounded()))
+                    .lineLimit(1).truncationMode(.tail)
                 let address = URLDisplay.short(tab.url)
                 if !tab.title.isEmpty, !address.isEmpty {
-                    Text(address).font(.caption2).foregroundStyle(.secondary)
+                    Text(address).font(.system(size: (10 * scale).rounded())).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
             }
             .opacity(tab.isUnloaded ? 0.55 : 1)
             Spacer(minLength: 0)
             if tab.isUnloaded {
-                Image(systemName: "moon.zzz").font(.system(size: 10)).foregroundStyle(.tertiary)
+                Image(systemName: "moon.zzz").font(.system(size: (10 * scale).rounded())).foregroundStyle(.tertiary)
                     .help("Not loaded, to save memory: loads when opened")
                     .accessibilityLabel("Not loaded")
             }
             ActivityDot(asking: tab.askMessage, working: working)
             ZStack {
                 if hovering {
-                    Button(action: close) { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)) }
+                    Button(action: close) { Image(systemName: "xmark").font(.system(size: (9 * scale).rounded(), weight: .semibold)) }
                         .buttonStyle(.borderless)
                         .help("Close Tab (⌘W)")
                 }
             }
-            .frame(width: 14)
+            .frame(width: (14 * scale).rounded())
         }
         .onHover { hovering = $0 }
     }
@@ -233,12 +251,14 @@ private struct TabRow: View {
 private struct ActivityDot: View {
     let asking: String?
     let working: Bool
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
+        let dot = (7 * scale).rounded()
         if let asking {
-            Circle().fill(Color.orange).frame(width: 7, height: 7).help("The agent asks you: \(asking)")
+            Circle().fill(Color.orange).frame(width: dot, height: dot).help("The agent asks you: \(asking)")
         } else if working {
-            Circle().fill(Color.green).frame(width: 7, height: 7).help("An agent command is running")
+            Circle().fill(Color.green).frame(width: dot, height: dot).help("An agent command is running")
         }
     }
 }
@@ -289,16 +309,18 @@ struct NewWorkspaceForm: View {
 private struct WorkspacesWarning: View {
     let text: String
     let dismiss: () -> Void
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
-            Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button(action: dismiss) { Image(systemName: "xmark") }
                 .buttonStyle(.borderless)
                 .help("Hide this note")
         }
+        .font(.system(size: (11 * scale).rounded()))
         .padding(8)
         .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }

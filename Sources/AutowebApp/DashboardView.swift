@@ -33,6 +33,7 @@ struct DashboardView: View {
 
     /// The tile order while the pointer is over the grid, so a tile does not move away just as it is clicked.
     @State private var frozen: [Int]?
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,7 +48,7 @@ struct DashboardView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Text("Dashboard").font(.headline)
+            Text("Dashboard").font(.system(size: (13 * scale).rounded(), weight: .semibold))
             Picker("Columns", selection: $columns) {
                 Text("Auto").tag(0)
                 ForEach(1...6, id: \.self) { Text("\($0)").tag($0) }
@@ -55,16 +56,22 @@ struct DashboardView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
+            .controlSize(chromeControlSize(for: scale))
+            .font(.system(size: (13 * scale).rounded()))
             .help("Columns")
             Spacer(minLength: 8)
             if let usageLine {
-                Text(usageLine).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                Text(usageLine)
+                    .font(.system(size: (11 * scale).rounded()))
+                    .foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
             }
             // ⌘D is the View menu's toggle, so no shortcut here.
             Button("Close", action: onDismiss)
+                .controlSize(chromeControlSize(for: scale))
+                .font(.system(size: (13 * scale).rounded()))
                 .help("Close the Dashboard (⌘D)")
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .padding(.horizontal, 16).padding(.vertical, (10 * scale).rounded())
     }
 
     private var grid: some View {
@@ -111,27 +118,29 @@ private struct DashboardTile: View {
     let close: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
+        let dot = (7 * scale).rounded()
         VStack(alignment: .leading, spacing: 6) {
             thumbnail
             HStack(spacing: 6) {
                 Text(URLDisplay.tabTitle(title: tile.title, url: tile.url)).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
                 if tile.isMuted {
-                    Image(systemName: "speaker.slash.fill").font(.system(size: 10)).foregroundStyle(.secondary)
+                    Image(systemName: "speaker.slash.fill").font(.system(size: (10 * scale).rounded())).foregroundStyle(.secondary)
                         .help("Muted").accessibilityLabel("Muted")
                 }
                 HStack(spacing: 6) {
                     Label(tile.workspaceName, systemImage: "square.stack").lineLimit(1)
                     Label(tile.profileLabel, systemImage: "person.crop.circle").lineLimit(1)
                 }
-                .font(.system(size: 10)).foregroundStyle(.secondary)
+                .font(.system(size: (10 * scale).rounded())).foregroundStyle(.secondary)
                 if tile.isWorking {
-                    Circle().fill(Color.green).frame(width: 7, height: 7).help("An agent command is running")
+                    Circle().fill(Color.green).frame(width: dot, height: dot).help("An agent command is running")
                 }
             }
-            .font(.system(size: 13))
+            .font(.system(size: (13 * scale).rounded()))
             if let last = tile.lastCommand {
                 HStack(spacing: 0) {
                     Text(last)
@@ -141,14 +150,15 @@ private struct DashboardTile: View {
                         Text(" ago")
                     }
                 }
-                .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                .font(.system(size: (10 * scale).rounded())).foregroundStyle(.secondary).lineLimit(1)
             }
         }
         .onHover { hovering = $0 }
     }
 
     private var thumbnail: some View {
-        Color(nsColor: .textBackgroundColor)
+        let badgeSide = (28 * scale).rounded()
+        return Color(nsColor: .textBackgroundColor)
             .aspectRatio(16 / 10, contentMode: .fit)
             .overlay(alignment: .top) {
                 if let image = tile.thumbnail {
@@ -157,7 +167,7 @@ private struct DashboardTile: View {
                         .opacity(colorScheme == .dark && !hovering ? 0.85 : 1)
                         .animation(.easeOut(duration: 0.15), value: hovering)
                 } else {
-                    Image(systemName: "globe").font(.system(size: 26)).foregroundStyle(.tertiary).frame(maxHeight: .infinity)
+                    Image(systemName: "globe").font(.system(size: (26 * scale).rounded())).foregroundStyle(.tertiary).frame(maxHeight: .infinity)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -166,12 +176,12 @@ private struct DashboardTile: View {
             .overlay(alignment: .bottom) {
                 if let ask = tile.askMessage {
                     HStack(spacing: 6) {
-                        Text("ask").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
+                        Text("ask").font(.system(size: (10 * scale).rounded(), weight: .semibold)).foregroundStyle(.white)
                             .padding(.horizontal, 6).padding(.vertical, 1)
                             .background(Color.orange, in: Capsule())
                         Text(ask).lineLimit(2)
                     }
-                    .font(.system(size: 11))
+                    .font(.system(size: (11 * scale).rounded()))
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(.regularMaterial, in: Capsule()).padding(8)
                     .help("The agent asks you: \(ask)")
@@ -179,8 +189,8 @@ private struct DashboardTile: View {
             }
             .overlay(alignment: .topLeading) {
                 if tile.isUnloaded {
-                    Image(systemName: "moon.zzz").font(.system(size: 13)).foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28).background(.regularMaterial, in: Circle()).padding(6)
+                    Image(systemName: "moon.zzz").font(.system(size: (13 * scale).rounded())).foregroundStyle(.secondary)
+                        .frame(width: badgeSide, height: badgeSide).background(.regularMaterial, in: Circle()).padding(6)
                         .help("Not loaded, to save memory: loads when opened")
                         .accessibilityLabel("Not loaded")
                 }
@@ -188,7 +198,8 @@ private struct DashboardTile: View {
             .overlay(alignment: .topTrailing) {
                 if hovering {
                     Button(action: close) {
-                        Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).frame(width: 28, height: 28)
+                        Image(systemName: "xmark").font(.system(size: (13 * scale).rounded(), weight: .semibold))
+                            .frame(width: badgeSide, height: badgeSide)
                             .background(.regularMaterial, in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -203,9 +214,10 @@ private struct DashboardTile: View {
 enum DashboardExporter {
     @MainActor
     static func renderPNG(tiles: [DashboardTileData], columns: Int, theme: SettingsTheme = .system,
-                          width: CGFloat = 1280, height: CGFloat = 820) -> Data? {
+                          chromeScale: Double = 1.0, width: CGFloat = 1280, height: CGFloat = 820) -> Data? {
         let rect = NSRect(x: 0, y: 0, width: width, height: height)
         let view = NSHostingView(rootView: DashboardView(tiles: tiles, columns: .constant(columns), usageLine: nil)
+            .environment(\.chromeScale, CGFloat(chromeScale))
             .frame(width: width, height: height)
             .preferredColorScheme(theme.colorScheme))
         view.frame = rect

@@ -57,7 +57,8 @@ extension Browser {
             }
             let tiles = dashboardTiles()
             guard let png = DashboardExporter.renderPNG(tiles: tiles, columns: model.dashboardColumns,
-                                                         theme: model.appearance.theme) else {
+                                                         theme: model.appearance.theme,
+                                                         chromeScale: model.appearance.chromeScale) else {
                 throw Failure("could not draw the Dashboard")
             }
             try PrivateFile.write(png, toPath: out)

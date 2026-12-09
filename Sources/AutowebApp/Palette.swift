@@ -79,6 +79,7 @@ struct PaletteView: View {
     let field: NSTextField
     let cancel: () -> Void
     let pick: (Palette.Item) -> Void
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         GeometryReader { area in
@@ -89,10 +90,10 @@ struct PaletteView: View {
                     if palette.showsField {
                         HStack(spacing: 8) {
                             Image(systemName: palette.isList ? "magnifyingglass" : "globe")
-                                .font(.system(size: 15)).foregroundStyle(.secondary)
-                            PaletteFieldHost(field: field).frame(height: 24)
+                                .font(.system(size: (15 * scale).rounded())).foregroundStyle(.secondary)
+                            PaletteFieldHost(field: field).frame(height: (24 * scale).rounded())
                         }
-                        .padding(.horizontal, 14).padding(.vertical, 11)
+                        .padding(.horizontal, 14).padding(.vertical, (11 * scale).rounded())
                     }
                     if !palette.shown.isEmpty {
                         if palette.showsField { Divider() }
@@ -109,7 +110,8 @@ struct PaletteView: View {
     }
 
     private var rows: some View {
-        ScrollViewReader { scroller in
+        let rowHeight = (28 * scale).rounded()
+        return ScrollViewReader { scroller in
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(palette.shown) { item in
@@ -121,7 +123,7 @@ struct PaletteView: View {
                 .padding(6)
             }
             // Ten rows, then it scrolls.
-            .frame(maxHeight: CGFloat(min(palette.shown.count, 10)) * 28 + 12)
+            .frame(maxHeight: CGFloat(min(palette.shown.count, 10)) * rowHeight + 12)
             .onChange(of: palette.selectedID, initial: true) { _, id in scroller.scrollTo(id) }
         }
     }
@@ -130,16 +132,18 @@ struct PaletteView: View {
 private struct PaletteRow: View {
     let item: Palette.Item
     let selected: Bool
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         HStack(spacing: 10) {
             Text(item.title).lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 12)
-            Text(item.detail).lineLimit(1).truncationMode(.middle).opacity(0.65).font(.system(size: 12))
+            Text(item.detail).lineLimit(1).truncationMode(.middle).opacity(0.65)
+                .font(.system(size: (12 * scale).rounded()))
         }
-        .font(.system(size: 14))
+        .font(.system(size: (14 * scale).rounded()))
         .padding(.horizontal, 10)
-        .frame(height: 28)
+        .frame(height: (28 * scale).rounded())
         .foregroundStyle(selected ? Color.white : Color.primary)
         .background(RoundedRectangle(cornerRadius: 7).fill(selected ? Color.accentColor : .clear))
         .contentShape(Rectangle())
@@ -178,6 +182,8 @@ extension MainWindow: NSTextFieldDelegate {
         closePalette(restore: false)
         paletteReturn = returnTo
         self.palette = palette
+        let scale = CGFloat(model.appearance.chromeScale)
+        paletteField.font = .systemFont(ofSize: (17 * scale).rounded())
         paletteField.stringValue = palette.query
         paletteField.placeholderString = palette.placeholder
         paletteField.delegate = self
@@ -187,7 +193,8 @@ extension MainWindow: NSTextFieldDelegate {
             pick: { [weak self, weak palette] item in
                 palette?.selectedID = item.id
                 self?.commitPalette()
-            }))
+            })
+            .environment(\.chromeScale, scale))
         host.safeAreaRegions = []
         host.frame = contentArea.bounds
         host.autoresizingMask = [.width, .height]

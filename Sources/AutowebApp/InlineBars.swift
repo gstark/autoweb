@@ -28,6 +28,7 @@ private struct AskBarHost: View {
     var body: some View {
         if !model.hasModal, let tab = model.displayedTab, let message = tab.askMessage {
             AskBar(message: message, onePassword: { onePassword(tab) }) { tab.completeAsk() }
+                .environment(\.chromeScale, CGFloat(model.appearance.chromeScale))
         }
     }
 }
@@ -37,17 +38,21 @@ struct AskBar: View {
     let message: String
     let onePassword: () -> Void
     let done: () -> Void
+    @Environment(\.chromeScale) private var scale
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
             Text(message).lineLimit(3).frame(maxWidth: 480, alignment: .leading)
             Button(action: onePassword) { Label("1Password", systemImage: "key.fill") }
+                .controlSize(chromeControlSize(for: scale))
                 .help("Fill a login from 1Password into this page (⌘\\)")
             // No Return shortcut: it would take Enter from a form in the page under the bar.
             Button("Done", action: done)
+                .controlSize(chromeControlSize(for: scale))
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .font(.system(size: (13 * scale).rounded()))
+        .padding(.horizontal, (14 * scale).rounded()).padding(.vertical, (10 * scale).rounded())
         .background(.regularMaterial, in: Capsule())
         .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
         .fixedSize()

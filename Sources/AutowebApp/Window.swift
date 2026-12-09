@@ -67,10 +67,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
     /// The person's 1Password picker while it is open.
     var onePasswordPanel: OnePasswordPickerPanel?
     private let frameKey: String
-    /// Beside the frame, per root, so a test root never changes the person's own theme.
+    /// Beside the frame, per root, so a test root never changes the person's own theme or chrome size.
     private let themeKey: String
-    /// The theme in UserDefaults; written only when the person changes it, so a test leaves no key behind.
+    private let chromeScaleKey: String
+    /// The appearance values in UserDefaults; written only when the person changes them, so a test leaves no key behind.
     private var persistedTheme: SettingsTheme
+    private var persistedChromeScale: Double
+    private var sidebarItem: NSSplitViewItem?
 
     static let defaultSize = NSSize(width: 1280, height: 820)
 
@@ -81,12 +84,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
         self.usage = usage
         self.thumbnails = thumbnails
         self.frameKey = frameKey
-        themeKey = frameKey.hasSuffix(".windowFrame")
-            ? String(frameKey.dropLast(".windowFrame".count)) + ".theme" : frameKey + ".theme"
+        let keyPrefix = frameKey.hasSuffix(".windowFrame")
+            ? String(frameKey.dropLast(".windowFrame".count)) : frameKey
+        themeKey = keyPrefix + ".theme"
+        chromeScaleKey = keyPrefix + ".chromeScale"
         if let saved = UserDefaults.standard.string(forKey: themeKey).flatMap(SettingsTheme.init(rawValue:)) {
             model.appearance.theme = saved
         }
+        if let savedScale = UserDefaults.standard.object(forKey: chromeScaleKey) as? Double {
+            model.appearance.chromeScale = SettingsAppearance.clampedChromeScale(savedScale)
+        }
         persistedTheme = model.appearance.theme
+        persistedChromeScale = model.appearance.chromeScale
         window = NonActivatingWindow(
             contentRect: NSRect(origin: .zero, size: Self.defaultSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -119,9 +128,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
         // The person's drag sets its width, never its text.
         sidebarHost.sizingOptions = []
         let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
-        sidebar.minimumThickness = 180
-        sidebar.maximumThickness = 360
+        sidebar.minimumThickness = max(180, (180 * model.appearance.chromeScale).rounded())
+        sidebar.maximumThickness = max(360, (360 * model.appearance.chromeScale).rounded())
         sidebar.canCollapse = true
+        self.sidebarItem = sidebar
         let content = NSViewController()
         content.view = contentArea
         split.addSplitViewItem(sidebar)
@@ -351,7 +361,7 @@ extension MainWindow {
             modalHost.isHidden = !model.hasModal
             findBarHost.isHidden = !find.isOpen || model.hasModal
             askBarHost.isHidden = model.hasModal || model.displayedTab?.askMessage == nil
-            applyTheme(model.appearance.theme)
+            applyAppearance(model.appearance)
             // An agent's display, a closed tab or `autoweb dashboard` moved the page out from under the bar.
             return find.isOpen && (model.hasModal || model.displayedTabID == nil || findTab?.id != model.displayedTabID)
         } onChange: { [weak self] in
@@ -361,7 +371,8 @@ extension MainWindow {
         if findIsStale { closeFind(restoreResponder: false) }
     }
 
-    private func applyTheme(_ theme: SettingsTheme) {
+    private func applyAppearance(_ appearance: SettingsAppearance) {
+        let theme = appearance.theme
         if theme != persistedTheme {
             persistedTheme = theme
             if theme == .system {
@@ -369,6 +380,21 @@ extension MainWindow {
             } else {
                 UserDefaults.standard.set(theme.rawValue, forKey: themeKey)
             }
+        }
+        let scale = SettingsAppearance.clampedChromeScale(appearance.chromeScale)
+        if abs(scale - persistedChromeScale) > 0.001 {
+            persistedChromeScale = scale
+            if abs(scale - 1.0) <= 0.001 {
+                UserDefaults.standard.removeObject(forKey: chromeScaleKey)
+            } else {
+                UserDefaults.standard.set(scale, forKey: chromeScaleKey)
+            }
+        }
+        if let sidebarItem {
+            let minW = max(180, (180 * scale).rounded())
+            let maxW = max(360, (360 * scale).rounded())
+            if sidebarItem.minimumThickness != minW { sidebarItem.minimumThickness = minW }
+            if sidebarItem.maximumThickness != maxW { sidebarItem.maximumThickness = maxW }
         }
         window.appearance = theme.nsAppearance
         window.attachedSheet?.appearance = theme.nsAppearance
@@ -554,6 +580,7 @@ private struct ModalPanel: View {
     let window: MainWindow
 
     var body: some View {
+        let scale = CGFloat(model.appearance.chromeScale)
         switch model.modal {
         case .none:
             EmptyView()
@@ -570,6 +597,7 @@ private struct ModalPanel: View {
                 onToggleMute: { window.browser?.personToggleMute($0) },
                 onDismiss: { model.modal = .none },
                 topInset: 38)
+            .environment(\.chromeScale, scale)
         case .settings(let section):
             // Bumped by every config, extension or passkey change, the CLI's included, so the lists read them again.
             let _ = model.settingsRevision
@@ -582,6 +610,7 @@ private struct ModalPanel: View {
                 onDeletePasskey: { window.deletePasskey($0, profile: $1) },
                 onClose: { model.modal = .none },
                 topInset: 38)
+            .environment(\.chromeScale, scale)
         }
     }
 }
@@ -594,6 +623,7 @@ private struct FindBarHost: View {
         if find.isOpen {
             FindBar(state: find, onNext: { window.search(step: 1) }, onPrevious: { window.search(step: -1) },
                     onClose: { window.closeFind() })
+                .environment(\.chromeScale, CGFloat(window.model.appearance.chromeScale))
                 .onChange(of: find.query) { window.search(step: 0) }
                 .padding(4)
         }

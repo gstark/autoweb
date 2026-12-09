@@ -56,7 +56,36 @@ enum SettingsTheme: String, CaseIterable, Identifiable {
 
 /// Window-level look. The owner stores it; the Settings tab only edits it.
 struct SettingsAppearance: Equatable {
+    static let chromeScaleRange: ClosedRange<Double> = 0.85...1.60
+    static let chromeScaleStep: Double = 0.05
+
     var theme: SettingsTheme = .system
+    /// Scale factor for browser chrome (sidebar, Dashboard, toolbars, overlays); 1.0 is default.
+    var chromeScale: Double = 1.0
+
+    static func clampedChromeScale(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        let clamped = min(max(value, chromeScaleRange.lowerBound), chromeScaleRange.upperBound)
+        return (clamped / chromeScaleStep).rounded() * chromeScaleStep
+    }
+}
+
+private struct ChromeScaleKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1.0
+}
+
+extension EnvironmentValues {
+    var chromeScale: CGFloat {
+        get { self[ChromeScaleKey.self] }
+        set { self[ChromeScaleKey.self] = newValue }
+    }
+}
+
+/// Maps a chrome scale factor to the closest native AppKit/SwiftUI control size for segmented pickers and buttons.
+func chromeControlSize(for scale: CGFloat) -> ControlSize {
+    if scale < 0.95 { return .small }
+    if scale >= 1.20 { return .large }
+    return .regular
 }
 
 /// What the Settings tab shows. A key missing from `globalValues` uses its built-in default.
@@ -100,7 +129,8 @@ struct SettingsView: View {
     }
 
     private var header: some View {
-        HStack {
+        let scale = CGFloat(appearance.chromeScale)
+        return HStack {
             Picker("Section", selection: $section) {
                 ForEach(SettingsSection.allCases, id: \.self) { item in
                     Label(item.title, systemImage: item.symbol).tag(item)
@@ -109,10 +139,14 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
+            .controlSize(chromeControlSize(for: scale))
             Spacer()
-            Button("Done", action: onClose).keyboardShortcut(.cancelAction)
+            Button("Done", action: onClose)
+                .controlSize(chromeControlSize(for: scale))
+                .keyboardShortcut(.cancelAction)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .font(.system(size: (13 * scale).rounded()))
+        .padding(.horizontal, 16).padding(.vertical, (10 * scale).rounded())
     }
 
     @ViewBuilder private var content: some View {
@@ -141,10 +175,34 @@ struct SettingsView: View {
     // MARK: Appearance
 
     private var appearanceSection: some View {
-        Section("Appearance") {
+        Section {
             Picker("Theme", selection: $appearance.theme) {
                 ForEach(SettingsTheme.allCases) { Text($0.rawValue.capitalized).tag($0) }
             }
+            LabeledContent {
+                HStack(spacing: 10) {
+                    Slider(
+                        value: $appearance.chromeScale,
+                        in: SettingsAppearance.chromeScaleRange,
+                        step: SettingsAppearance.chromeScaleStep
+                    )
+                    .frame(width: 180)
+                    Text("\(Int((appearance.chromeScale * 100).rounded()))%")
+                        .monospacedDigit()
+                        .frame(width: 44, alignment: .trailing)
+                    if abs(appearance.chromeScale - 1.0) > 0.001 {
+                        Button("Reset") { appearance.chromeScale = 1.0 }
+                    }
+                }
+            } label: {
+                Text("Chrome size")
+                Text("Text, icons, and buttons in the sidebar, Dashboard, and toolbars.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Appearance")
+        } footer: {
+            Text("Web page zoom is controlled separately with ⌘+ and ⌘-.").foregroundStyle(.secondary)
         }
     }
 
