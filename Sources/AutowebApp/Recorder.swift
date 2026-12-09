@@ -199,7 +199,7 @@ final class VideoRecorder {
         if let width = (viewport?["clientWidth"] as? NSNumber)?.doubleValue, width > 0 {
             pixelsPerPoint = imageSize.width / width
         } else {
-            pixelsPerPoint = tab.view.window?.backingScaleFactor ?? 1
+            pixelsPerPoint = tab.view?.window?.backingScaleFactor ?? 1
         }
     }
 

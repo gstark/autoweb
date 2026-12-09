@@ -106,6 +106,7 @@ public enum CommandRegistry {
         OptionSpec("color-scheme", value: "mode", "emulate prefers-color-scheme: dark, light, or auto"),
         OptionSpec("device", value: "preset", "emulate a device preset: iphone or off"),
         OptionSpec("hide", "close the Dashboard"),
+        OptionSpec("global", "act on the global settings instead of the workspace's or profile's"),
     ]
 
     static let secretOptions = ["secret-cmd", "secret-file"]
@@ -207,6 +208,16 @@ public enum CommandRegistry {
         CommandSpec("viewport resize", "<width> <height>", "resize the tab's viewport", args: 2...2),
         CommandSpec("viewport set", "<width> <height>", "resize the tab's viewport (alias for viewport resize)", args: 2...2),
         CommandSpec("viewport emulate", "emulate a color scheme or device", options: ["color-scheme", "device"]),
+        CommandSpec("config get", "<key>", "a setting's value and where it comes from (workspace, profile, global or default)",
+                    args: 1...1),
+        CommandSpec("config set", "<key> <value>", "set a setting for the workspace (-w), a profile (-p) or --global",
+                    args: 2...2, options: ["global"] + secretOptions),
+        CommandSpec("config unset", "<key>", "remove a setting from the workspace (-w), a profile (-p) or --global",
+                    args: 1...1, options: ["global"]),
+        CommandSpec("config list", "every setting's value and where it comes from"),
+        CommandSpec("clipboard get", "the workspace's own clipboard; the Mac's clipboard is never read"),
+        CommandSpec("clipboard set", "<text>", "put text on the workspace's own clipboard; the Mac's clipboard is never changed",
+                    args: 1...1),
     ]
 
     static let aliases = ["js": "eval"]
@@ -225,6 +236,8 @@ public enum CommandRegistry {
         "state": "Playwright storage state",
         "dialog": "JavaScript dialogs",
         "viewport": "the tab's viewport",
+        "config": "settings: workspace > profile > global > default",
+        "clipboard": "the workspace's own clipboard, apart from the Mac's",
     ]
 
     static let byName = Dictionary(uniqueKeysWithValues: commands.map { ($0.name, $0) })
@@ -532,6 +545,15 @@ public enum CLIParser {
                 }
             } else if hasSecret {
                 throw Failure("--secret-cmd/--secret-file on \(spec.name) requires --basic-auth <user>")
+            }
+        }
+
+        if spec.name == "config set" || spec.name == "config unset" {
+            if invocation.options["global"] != nil, invocation.profile != nil {
+                throw Failure("use -p or --global, not both")
+            }
+            if hasSecret, invocation.args.first != "proxy" {
+                throw Failure("--secret-cmd/--secret-file on config set is only for the proxy password")
             }
         }
 

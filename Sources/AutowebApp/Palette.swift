@@ -235,6 +235,7 @@ extension MainWindow: NSTextFieldDelegate {
         // window's own keys.
         if [.keyDown, .flagsChanged].contains(event.type), AgentKeys.owns { return true }
         guard event.window === window else { return false }
+        if [.keyDown, .leftMouseDown].contains(event.type) { model.lastHumanInputAt = Date() }
         let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
         switch event.type {
         case .flagsChanged:

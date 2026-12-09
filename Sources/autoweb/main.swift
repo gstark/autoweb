@@ -104,7 +104,9 @@ if let password = invocation.options["basic-auth-password"] {
 }
 
 // The password travels as an option and the URL argument keeps none, because the app's command log keeps arguments.
-if invocation.command == "profile proxy set" {
+let isConfigProxy = invocation.command == "config set" && invocation.args[0] == "proxy"
+    && invocation.args[1].lowercased() != "direct"
+if invocation.command == "profile proxy set" || isConfigProxy {
     var spec: ProxySpec
     do { spec = try ProxySpec.parse(invocation.args[1]) } catch { fail("\(error)") }
     if let inline = spec.password {

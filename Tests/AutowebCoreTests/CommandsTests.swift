@@ -387,3 +387,55 @@ private func error(_ argv: String...) -> String? {
     #expect(error("dashboard", "extra") != nil)
     #expect(error("dashboard", "--full-page") != nil)
 }
+
+@Test func configCommandsParse() throws {
+    let get = try run("-w", "ws1", "-p", "work", "config", "get", "images")
+    #expect(get.command == "config get")
+    #expect(get.args == ["images"])
+    #expect(get.workspace == "ws1")
+    #expect(get.profile == "work")
+
+    let set = try run("config", "set", "--global", "images", "off")
+    #expect(set.command == "config set")
+    #expect(set.args == ["images", "off"])
+    #expect(set.options == ["global": ""])
+
+    let unset = try run("-p", "work", "config", "unset", "images")
+    #expect(unset.command == "config unset")
+    #expect(unset.profile == "work")
+    #expect(unset.options.isEmpty)
+
+    #expect(try run("config", "list").command == "config list")
+    #expect(try run("config", "set", "proxy", "socks5://u@127.0.0.1:1080", "--secret-file", "pw").secretFile == "pw")
+
+    #expect(error("config", "get") != nil)
+    #expect(error("config", "set", "images") != nil)
+    #expect(error("config", "list", "extra") != nil)
+    #expect(error("config", "get", "images", "--global") != nil)
+    #expect(error("-p", "work", "config", "set", "--global", "images", "on") == "use -p or --global, not both")
+    #expect(error("config", "set", "images", "on", "--secret-file", "pw")
+        == "--secret-cmd/--secret-file on config set is only for the proxy password")
+    #expect(error("config", "nope") != nil)
+    #expect(try CommandRegistry.help(["config"]).contains("config set <key> <value>"))
+}
+
+@Test func clipboardCommandsParse() throws {
+    let set = try run("-w", "ws1", "clipboard", "set", "agent-clip-123")
+    #expect(set.command == "clipboard set")
+    #expect(set.args == ["agent-clip-123"])
+    #expect(set.workspace == "ws1")
+    #expect(try run("clipboard", "get").command == "clipboard get")
+    #expect(try run("clipboard", "set", "--", "--dashes").args == ["--dashes"])
+
+    #expect(error("clipboard", "set") != nil)
+    #expect(error("clipboard", "get", "extra") != nil)
+    #expect(error("clipboard", "set", "a", "b") != nil)
+    #expect(error("clipboard", "get", "--global") != nil)
+}
+
+@Test func clipboardTextStaysOutOfTheLog() throws {
+    let request = Request(workspace: "w", command: "clipboard set", args: ["hunter2-clip"], options: [:])
+    let line = CommandLog.line(request, ok: true, error: nil, at: Date(timeIntervalSince1970: 0), seconds: 0)
+    #expect(line.contains("clipboard set"))
+    #expect(!line.contains("hunter2-clip"))
+}

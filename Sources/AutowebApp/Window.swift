@@ -187,9 +187,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     var displayedTab: Tab? { model.displayedTab }
 
-    @objc func goBack(_ sender: Any?) { displayedTab?.view.goBack() }
-    @objc func goForward(_ sender: Any?) { displayedTab?.view.goForward() }
-    @objc func reloadPage(_ sender: Any?) { displayedTab?.view.reloadIgnoringCache(false) }
+    @objc func goBack(_ sender: Any?) { displayedTab?.view?.goBack() }
+    @objc func goForward(_ sender: Any?) { displayedTab?.view?.goForward() }
+    @objc func reloadPage(_ sender: Any?) { displayedTab?.view?.reloadIgnoringCache(false) }
     @objc func openLocation(_ sender: Any?) { openAddressPalette(newTab: false) }
     @objc func newTab(_ sender: Any?) { openAddressPalette(newTab: true) }
     @objc func toggleSidebar(_ sender: Any?) { split.toggleSidebar(sender) }
@@ -340,11 +340,10 @@ extension MainWindow {
 
     /// Sets or clears one global config value. A value that does not parse is dropped; the row shows the old one.
     func setGlobalConfig(_ key: ConfigKey, _ raw: String?) {
-        let url = Autoweb.paths.configFile
         do {
+            guard let browser else { throw Failure("Autoweb is not ready yet") }
             let value = try raw.map { try ConfigValue.validate(key: key, rawValue: $0, requireCompleteProxyCredentials: true) }
-            let data = try ConfigFile.setting(key, to: value, scope: .global, in: FileManager.default.contents(atPath: url.path))
-            try ConfigFile.save(data, to: url)
+            try browser.setConfig(key, value, scope: .global)
         } catch {
             NSSound.beep()
         }
@@ -373,23 +372,32 @@ extension MainWindow {
     func closeFind() {
         guard find.isOpen else { return }
         find.isOpen = false
-        if let tab = displayedTab { Task { _ = try? await tab.cdp.evaluate(PageFind.clear) } }
+        if let tab = displayedTab {
+            tab.view?.stopFindingClearSelection(true)
+            tab.onFindResult = nil
+        }
         find.activeMatch = 0
         find.totalMatches = 0
         window.makeFirstResponder(tabContainer)
     }
 
-    /// `step` 0 searches anew from the first match; 1 and -1 move to the next or previous one.
+    /// Chromium's own find: it highlights every match, scrolls to the active one and reports the counts through
+    /// `didUpdateFindCount`. `step` 0 searches anew; 1 and -1 move to the next or previous match.
     func search(step: Int) {
-        guard find.isOpen, let tab = displayedTab else { return }
+        guard find.isOpen, let tab = displayedTab, let view = tab.view else { return }
         let query = find.query
-        Task { @MainActor [weak self] in
-            let reply = try? await tab.cdp.evaluate(PageFind.script(query: query, step: step), timeout: .seconds(5))
-            guard let self, self.find.query == query else { return }
-            let numbers = (reply ?? "").split(separator: ",").compactMap { Int($0) }
-            self.find.activeMatch = numbers.first ?? 0
-            self.find.totalMatches = numbers.count == 2 ? numbers[1] : 0
+        guard !query.isEmpty else {
+            view.stopFindingClearSelection(true)
+            find.activeMatch = 0
+            find.totalMatches = 0
+            return
         }
+        tab.onFindResult = { [weak self] count, active in
+            guard let self, self.find.query == query else { return }
+            self.find.totalMatches = count
+            self.find.activeMatch = count == 0 ? 0 : active
+        }
+        view.findText(query, forward: step >= 0, matchCase: false, findNext: step != 0)
     }
 
     // MARK: Zoom
@@ -400,7 +408,8 @@ extension MainWindow {
     @objc func zoomOut(_ sender: Any?) { zoom(by: -1) }
     @objc func actualSize(_ sender: Any?) { zoom(by: 0) }
 
-    /// With the Dashboard open, larger tiles are fewer columns. On a tab, the page's CSS zoom; a new page starts at 100%.
+    /// With the Dashboard open, larger tiles are fewer columns. On a tab, Chromium's own zoom, which stays as the tab
+    /// moves to other pages.
     private func zoom(by step: Int) {
         if model.dashboardOpen {
             let current = model.dashboardColumns == 0 ? 3 : model.dashboardColumns
@@ -411,7 +420,7 @@ extension MainWindow {
         let steps = Self.zoomSteps
         let index = steps.firstIndex { $0 >= tab.zoom - 0.001 } ?? steps.count - 1
         tab.zoom = step == 0 ? 1 : steps[min(steps.count - 1, max(0, index + step))]
-        Task { _ = try? await tab.cdp.evaluate("document.documentElement.style.zoom = \(tab.zoom == 1 ? "''" : String(tab.zoom)); 0") }
+        tab.view?.zoomLevel = Browser.zoomLevel(for: tab.zoom)
     }
 
     // MARK: Mouse
@@ -448,68 +457,6 @@ extension MainWindow {
     }
 }
 
-/// The page side of the find bar: every match as a CSS highlight, so the page's DOM is never changed.
-enum PageFind {
-    /// Returns "active,total", active being 1-based and 0 with no match.
-    static func script(query: String, step: Int) -> String {
-        let quoted = (try? JSONSerialization.data(withJSONObject: [query], options: [])).map { String(decoding: $0, as: UTF8.self) } ?? "[\"\"]"
-        return """
-        (() => {
-          const q = \(quoted)[0], step = \(step);
-          if (!window.CSS || !CSS.highlights) return "0,0";
-          const s = window.__autowebFind || (window.__autowebFind = { q: null, ranges: [], i: 0 });
-          if (!s.sheet) {
-            s.sheet = new CSSStyleSheet();
-            s.sheet.replaceSync("::highlight(autoweb-find){background:rgba(255,213,0,.45)}::highlight(autoweb-find-active){background:#ff9632;color:#000}");
-          }
-          if (!document.adoptedStyleSheets.includes(s.sheet)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, s.sheet];
-          if (s.q !== q || step === 0) {
-            s.q = q; s.ranges = []; s.i = 0;
-            const needle = q.toLowerCase();
-            if (needle.trim()) {
-              const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {
-                acceptNode: (n) => {
-                  const p = n.parentElement;
-                  if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName)) return NodeFilter.FILTER_REJECT;
-                  return p.getClientRects().length ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
-                },
-              });
-              outer: for (let n; (n = walker.nextNode());) {
-                const text = n.data.toLowerCase();
-                for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) {
-                  const r = new Range(); r.setStart(n, at); r.setEnd(n, at + needle.length); s.ranges.push(r);
-                  if (s.ranges.length >= 5000) break outer;
-                }
-              }
-            }
-          } else if (s.ranges.length) {
-            s.i = (s.i + step + s.ranges.length) % s.ranges.length;
-          }
-          const total = s.ranges.length;
-          CSS.highlights.set("autoweb-find", new Highlight(...s.ranges));
-          if (total) {
-            const active = s.ranges[s.i];
-            CSS.highlights.set("autoweb-find-active", new Highlight(active));
-            active.startContainer.parentElement.scrollIntoView({ block: "center", inline: "nearest" });
-          } else {
-            CSS.highlights.delete("autoweb-find-active");
-          }
-          return (total ? s.i + 1 : 0) + "," + total;
-        })()
-        """
-    }
-
-    static let clear = """
-        (() => {
-          const s = window.__autowebFind;
-          if (window.CSS && CSS.highlights) { CSS.highlights.delete("autoweb-find"); CSS.highlights.delete("autoweb-find-active"); }
-          if (s && s.sheet) document.adoptedStyleSheets = document.adoptedStyleSheets.filter((x) => x !== s.sheet);
-          delete window.__autowebFind;
-          return 0;
-        })()
-        """
-}
-
 private struct DashboardPanel: View {
     let model: BrowserModel
     let window: MainWindow
@@ -525,6 +472,7 @@ private struct DashboardPanel: View {
                 usageLine: window.usage.summary,
                 onSelect: { window.show($0) },
                 onClose: { id in if let tab = model.tab(id: id) { window.browser?.personClose(tab) } },
+                onToggleMute: { window.browser?.personToggleMute($0) },
                 onDismiss: { model.dashboardOpen = false })
         }
     }

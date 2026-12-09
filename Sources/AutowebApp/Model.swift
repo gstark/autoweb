@@ -19,11 +19,18 @@ final class BrowserModel {
     var settingsShown = false
     var settingsSection: SettingsSection = .general
     var appearance = SettingsAppearance()
+    /// Why `workspaces.json` could not be read at launch; the sidebar shows it, and nothing is saved this run.
+    var workspacesProblem: String?
+    /// When the person last clicked or typed in the window. Page clipboard calls just after it go to the Mac's
+    /// clipboard; every other one stays in the workspace (ClipboardRoutingPolicy).
+    @ObservationIgnored var lastHumanInputAt = Date.distantPast
 
     /// Called after the displayed tab changes, with the new ID.
     @ObservationIgnored var onDisplay: ((Int?) -> Void)?
     /// Called after a workspace is added or removed.
     @ObservationIgnored var onWorkspacesChange: (() -> Void)?
+    /// Called when anything `workspaces.json` keeps may have changed (a tab, a URL, a title, the displayed tab).
+    @ObservationIgnored var onSaveNeeded: (() -> Void)?
 
     func workspace(named name: String) -> Workspace? {
         workspaces.first { $0.name == name }
@@ -54,6 +61,7 @@ final class BrowserModel {
             mruTabIDs = [id] + mruTabIDs.filter { $0 != id && open.contains($0) }
         }
         onDisplay?(id)
+        onSaveNeeded?()
     }
 
     func add(_ workspace: Workspace) {
@@ -91,6 +99,8 @@ final class Workspace {
     @ObservationIgnored var download: DownloadWait?
     /// Origins loaded by `state load` whose localStorage is waiting for a tab to navigate there.
     @ObservationIgnored var pendingStorage: [String: [StorageState.Item]] = [:]
+    /// The workspace's own clipboard: agent copies and pastes use it, never the Mac's (`autoweb clipboard`).
+    @ObservationIgnored var clipboard = WorkspaceClipboard()
 
     init(name: String, profileName: String?, profile: AWProfile) {
         self.name = name
@@ -153,7 +163,29 @@ enum LoadOutcome: Equatable {
 final class Tab {
     let id: Int
     @ObservationIgnored weak var workspace: Workspace?
-    @ObservationIgnored let view: AWBrowserView
+    /// nil while the tab is unloaded: restored at launch and not used yet, or unloaded when idle. No browser and no
+    /// renderer exist for it then; `Browser.ensureLoaded` makes one on the next display or command.
+    @ObservationIgnored private(set) var view: AWBrowserView?
+    /// The sidebar and the Dashboard dim an unloaded tab.
+    private(set) var isUnloaded = false
+    /// The tab's audio is muted (`background-audio` off, or the Dashboard's Mute).
+    var isMuted = false {
+        didSet { view?.isAudioMuted = isMuted }
+    }
+    /// The person changed the mute; config changes leave it alone from then on.
+    @ObservationIgnored var muteSetByPerson = false
+    /// Page.setWebLifecycleState froze the page while it was hidden and idle.
+    @ObservationIgnored var isFrozen = false
+    /// When the tab was last shown or acted on: idle unloading counts from here.
+    @ObservationIgnored var lastUsedAt = Date()
+    /// The active-running clock's reading at the last use: `close-unused-days` counts from here.
+    @ObservationIgnored var lastActiveMark: TimeInterval = 0
+    /// sessionStorage to put back into the page the next time the tab loads.
+    @ObservationIgnored var savedSessionStorage: [String: String]?
+    /// The thumbnail file saved with the tab, kept for the next save while the tab is unloaded.
+    @ObservationIgnored var savedThumbnailFile: String?
+    /// Called on the native find bar's result: the number of matches and the active one (1-based).
+    @ObservationIgnored var onFindResult: ((Int, Int) -> Void)?
     var title = ""
     var url = ""
     var isLoading = false
@@ -221,26 +253,79 @@ final class Tab {
     @ObservationIgnored var onClose: ((Tab) -> Void)?
     @ObservationIgnored var proxyCredentials: (() -> (username: String, password: String)?)?
 
-    init(id: Int, workspace: Workspace, view: AWBrowserView, initialURL: String) {
+    /// Called for each call the page makes on the clipboard binding.
+    @ObservationIgnored var onClipboardCall: ((Tab, JSONObject) -> Void)?
+
+    /// `view` nil makes an unloaded tab that keeps `initialURL` and `title` until it loads.
+    init(id: Int, workspace: Workspace, view: AWBrowserView?, initialURL: String, title: String = "") {
         self.id = id
         self.workspace = workspace
-        self.view = view
         self.url = initialURL
-        self.cdp = CDP(view: view)
-        let adapter = TabDelegate(tab: self)
-        self.adapter = adapter
-        view.delegate = adapter
+        self.title = title
+        self.cdp = CDP()
+        if let view {
+            bind(view)
+        } else {
+            isUnloaded = true
+        }
         self.cdp.onEvent = { [weak self] method, params, session in
             guard let self else { return }
             if method == "Runtime.consoleAPICalled" || method == "Runtime.exceptionThrown" {
                 self.recordConsole(method, params)
             } else if session.isEmpty && method.hasPrefix("Network.") {
                 self.recordNetwork(method, params)
+            } else if session.isEmpty && method == "Runtime.bindingCalled" {
+                self.onClipboardCall?(self, params)
             }
         }
     }
 
-    var isAttached: Bool { view.isAttached }
+    var isAttached: Bool { view?.isAttached ?? false }
+
+    /// Puts a fresh browser view under the tab: at creation, or when an unloaded tab loads again.
+    func bind(_ view: AWBrowserView) {
+        self.view = view
+        let adapter = TabDelegate(tab: self)
+        self.adapter = adapter
+        view.delegate = adapter
+        view.isAudioMuted = isMuted
+        cdp.view = view
+        isUnloaded = false
+        isFrozen = false
+        closeRequested = false
+    }
+
+    /// Closes the browser but keeps the tab: its URL, title, thumbnail and mute stay, and the next display or command
+    /// loads it again. The page's history and in-memory state go; its profile's cookies and storage stay.
+    func unload() {
+        guard let view, !isClosed else { return }
+        view.delegate = nil
+        adapter = nil
+        self.view = nil
+        cdp.reset("tab \(id) was unloaded")
+        cdp.view = nil
+        if view.isAttached { view.closeBrowserForce(true) }
+        view.removeFromSuperview()
+        // CEF finishes the close a moment later and looks the view up then.
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            _ = view
+        }
+        isUnloaded = true
+        isFrozen = false
+        isLoading = false
+        canGoBack = false
+        canGoForward = false
+        targetID = nil
+        frameRefs = [:]
+        snapshots = [:]
+        pointer = nil
+        heldButtons = 0
+        heldModifiers = 0
+        pendingStorageScriptID = nil
+        emulation = ViewportEmulation()
+        beginLoadWait()
+    }
 
     /// Shows the ask bar over this tab. Only the model changes: the window stays where it is and nothing takes focus.
     func ask(_ message: String) {
@@ -281,7 +366,7 @@ final class Tab {
     func load(_ url: String) {
         beginLoadWait()
         self.url = url
-        view.loadURL(url)
+        view?.loadURL(url)
     }
 
     /// Resets the load tracking before a navigation that this tab starts or that CEF starts on creation.
@@ -315,13 +400,14 @@ final class Tab {
     /// true once CEF created the browser; false when the tab closed first; nil on timeout.
     func waitForAttach(timeout: Duration) async -> Bool? {
         if isClosed { return false }
-        if view.isAttached { return true }
+        if isAttached { return true }
         return await attached.wait(timeout: timeout)
     }
 
     /// Closes the browser and waits until CEF has torn it down, or `timeout` runs out.
     func close(timeout: Duration) async {
         if isClosed { return }
+        guard let view else { return finishClose() }
         if view.isAttached {
             view.closeBrowserForce(true)
         } else {
@@ -334,7 +420,7 @@ final class Tab {
 
     fileprivate func didAttach() {
         if closeRequested {
-            view.closeBrowserForce(true)
+            view?.closeBrowserForce(true)
         } else {
             // Enable Runtime and Network immediately on attach so early console messages and requests are recorded.
             Task { @MainActor [weak self] in
@@ -356,7 +442,7 @@ final class Tab {
         guard !isClosed else { return }
         isClosed = true
         isLoading = false
-        view.removeFromSuperview()
+        view?.removeFromSuperview()
         if askMessage != nil {
             askMessage = nil
             askAnswered.fire(false)
@@ -397,11 +483,25 @@ final class Tab {
         loadFailure = .failed(code: code, text: text)
     }
 
-    fileprivate func titleChanged(_ title: String) { self.title = title }
-    fileprivate func urlChanged(_ url: String) { self.url = url }
+    fileprivate func titleChanged(_ title: String) {
+        self.title = title
+        onChange?()
+    }
+    fileprivate func urlChanged(_ url: String) {
+        self.url = url
+        onChange?()
+    }
     fileprivate func didFinishLoadingURL(_ url: String) {
         self.url = url
         consumePendingStorage(for: url)
+        onChange?()
+    }
+
+    /// Called when the URL or title changes, so the workspaces file is saved again.
+    @ObservationIgnored var onChange: (() -> Void)?
+
+    fileprivate func findUpdated(count: Int, active: Int) {
+        onFindResult?(count, active)
     }
 
     fileprivate func popup(url: String, userGesture: Bool) -> AWBrowserView? {
@@ -482,6 +582,10 @@ private final class TabDelegate: NSObject, AWBrowserViewDelegate {
 
     func browserViewDidDetachDevTools(_ view: AWBrowserView) {
         _ = onTab { $0.devToolsDetached() }
+    }
+
+    func browserView(_ view: AWBrowserView, didUpdateFindCount count: Int, activeMatchOrdinal: Int, finalUpdate: Bool) {
+        _ = onTab { $0.findUpdated(count: count, active: activeMatchOrdinal) }
     }
 
     func browserView(_ view: AWBrowserView, handleJSDialogOf type: AWJSDialogType, originURL: String, message: String,

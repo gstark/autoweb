@@ -138,14 +138,14 @@ extension Browser {
         case "back":
             guard tab.canGoBack else { throw Failure("tab \(tab.id) has no earlier page to go back to; autoweb history lists the way") }
             tab.beginLoadWait()
-            tab.view.goBack()
+            tab.view?.goBack()
         case "forward":
             guard tab.canGoForward else { throw Failure("tab \(tab.id) has no later page to go forward to; autoweb history lists the way") }
             tab.beginLoadWait()
-            tab.view.goForward()
+            tab.view?.goForward()
         default:
             tab.beginLoadWait()
-            tab.view.reloadIgnoringCache(false)
+            tab.view?.reloadIgnoringCache(false)
         }
         let outcome = await tab.waitForNavigation(timeout: .seconds(loadSeconds(request)))
         return loadResponse(outcome, tab, in: workspace, request)

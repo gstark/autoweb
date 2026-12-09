@@ -34,7 +34,7 @@ final class ThumbnailStore {
 
     /// Takes one picture of the tab now. A picture that fails (tab closed, dialog open, page busy) is skipped quietly.
     func capture(tab: Tab, quality: Int = 70) async {
-        guard !tab.isClosed, tab.isAttached else { return }
+        guard !tab.isClosed, tab.isAttached, !tab.isFrozen else { return }
         guard let reply = try? await tab.cdp.send("Page.captureScreenshot", ["format": "jpeg", "quality": quality], timeout: .seconds(5)),
               let encoded = reply["data"] as? String,
               let data = Data(base64Encoded: encoded),

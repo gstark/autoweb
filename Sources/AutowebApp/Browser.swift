@@ -7,11 +7,11 @@ import Darwin
 @MainActor
 final class Browser {
     let model: BrowserModel
-    private let window: NSWindow
+    let window: NSWindow
     /// Holds every tab's view, stacked: MainWindow's content area, or the plain window's content view.
-    private let tabContainer: NSView
-    private let profiles: ProfileStore
-    private let logsFolder: URL
+    let tabContainer: NSView
+    let profiles: ProfileStore
+    let logsFolder: URL
     let extensions: ExtensionStore
     /// CPU and memory for the sidebar and the Dashboard; samples only while the window can be seen.
     let usageSampler: UsageSampler
@@ -19,7 +19,25 @@ final class Browser {
     let thumbnails: ThumbnailStore
     /// The local DevTools endpoint; nil when it could not start.
     var cdpProxy: CDPProxy?
-    private var nextTabID = 1
+    var nextTabID = 1
+
+    /// `<root>/workspaces.json`; nil keeps workspaces in memory only (the spike window of the CDP selftests).
+    var workspacesFile: URL?
+    /// Set when `workspaces.json` was unreadable at launch: nothing is saved this run, so the person's file stays.
+    var savingPaused = false
+    /// The pending debounced save.
+    var saveTask: Task<Void, Never>?
+    /// Counts only time the app runs and the Mac is awake, for `close-unused-days`.
+    var activeClock = ActiveClock()
+    /// The idle sweep and the memory pressure source; they stop at quit.
+    var sweepTimer: Timer?
+    var memoryPressure: DispatchSourceMemoryPressure?
+    /// Workspaces are being restored at launch: no save until they all are.
+    var restoring = false
+    /// The last save ran and terminate closes the tabs now; nothing is saved or deleted after this.
+    var quitting = false
+    /// Unloaded tabs that are loading now, so two callers share one load.
+    var loadingTabs: [Int: Task<Void, Error>] = [:]
 
     /// Each workspace's last queued command; the next one starts when it ends.
     private var queues: [String: Task<Response, Never>] = [:]
@@ -35,7 +53,7 @@ final class Browser {
     private var activity: NSObjectProtocol?
     /// Each workspace's secrets (fill --secret-cmd, --secret-file), hidden from every reply for as long as it is open:
     /// a page can show a secret back long after it was filled (a field's value, an eval, an error).
-    private var secrets: [String: Set<String>] = [:]
+    var secrets: [String: Set<String>] = [:]
 
     /// Commands that never wait behind a workspace's queue: they end things or only read the app's state. The close
     /// commands also fail every command still queued for the workspaces they close.
@@ -43,6 +61,7 @@ final class Browser {
         "version", "ws list", "close", "ws close", "ws close-all", "quit",
         "profile list", "profile delete", "profile proxy set", "profile proxy unset",
         "cdp url", "cdp targets", "ext list", "ext load", "ext remove", "dashboard",
+        "config get", "config set", "config unset", "config list",
     ]
     static let known = Set(CommandRegistry.commands.map(\.name))
     /// Without --timeout, the CLI waits 120 s for an answer, then 10 s more.
@@ -98,7 +117,9 @@ final class Browser {
               !tab.isClosed else { return }
         tab.lastCommand = request.command
         tab.lastCommandAt = Date()
+        noteUse(tab)
         thumbnails.scheduleCapture(for: tab)
+        scheduleSave()
     }
 
     private func enqueue(_ request: Request) async -> Response {
@@ -223,7 +244,10 @@ final class Browser {
 
     private func run(_ request: Request) async throws -> Response {
         let args = request.args
-        if !Self.immediate.contains(request.command) { dismissForgottenDialogs(request) }
+        if !Self.immediate.contains(request.command) {
+            try await prepareCurrentTab(request)
+            dismissForgottenDialogs(request)
+        }
         switch request.command {
         case "version":
             return Response(ok: true, sections: [.bare("Autoweb \(Autoweb.version)")])
@@ -274,7 +298,7 @@ final class Browser {
             let workspace = try existingWorkspace(request)
             return Response(ok: true, sections: [Section("Tabs", tabLines(workspace), format: .lines)])
         case "tab select":
-            return try selectTab(request)
+            return try await selectTab(request)
         case "tab close":
             return try await closeTab(request)
         case "ws list":
@@ -294,10 +318,17 @@ final class Browser {
             return show(request)
         case "dashboard":
             return try await dashboard(request)
+        case "config get", "config set", "config unset", "config list":
+            return try config(request)
+        case "clipboard get", "clipboard set":
+            return try clipboard(request)
         case "quit":
             for name in waiting.keys {
                 cancelQueued(name, because: "Autoweb is quitting")
             }
+            // Saved now, while every tab is still open: terminate closes them all.
+            await captureSessionStorage()
+            prepareForQuit()
             // The reply goes out first: terminate closes every browser and the process exits soon after. The short
             // delay lets the socket thread write the answer before CEF starts tearing down.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
@@ -346,13 +377,14 @@ final class Browser {
         return try createWorkspace(name: request.workspace, profileName: request.profile)
     }
 
-    private func createWorkspace(name: String, profileName: String?) throws -> Workspace {
+    func createWorkspace(name: String, profileName: String?) throws -> Workspace {
         try Self.checkWorkspaceName(name)
         let profile = try profileName.map(profiles.named) ?? AWProfile.ephemeral()
         let workspace = Workspace(name: name, profileName: profileName, profile: profile)
         // A command that opens its workspace is already running on it.
         workspace.isWorking = running[name] != nil
         model.add(workspace)
+        scheduleSave()
         return workspace
     }
 
@@ -385,6 +417,7 @@ final class Browser {
             model.remove(workspace)
             secrets[workspace.name] = nil
         }
+        scheduleSave()
         let tabs = workspaces.flatMap(\.tabs)
         await withTaskGroup(of: Void.self) { group in
             for tab in tabs {
@@ -399,7 +432,7 @@ final class Browser {
     private func workspaceLines() -> String {
         guard !model.workspaces.isEmpty else { return "no workspaces are open" }
         return model.workspaces.map { workspace in
-            let current = workspace.currentTab.map { " " + $0.url } ?? ""
+            let current = workspace.currentTab.map { " " + $0.url + ($0.isUnloaded ? " (unloaded)" : "") } ?? ""
             return "- \(workspace.name): profile \(workspace.profileLabel), \(workspace.tabs.count) tab(s)\(current)"
         }.joined(separator: "\n")
     }
@@ -424,11 +457,13 @@ final class Browser {
         return await pageResponse(tab, in: workspace, request, waitForLoad: false)
     }
 
-    private func selectTab(_ request: Request) throws -> Response {
+    private func selectTab(_ request: Request) async throws -> Response {
         let workspace = try existingWorkspace(request)
         let tab = try findTab(request.args[0], in: workspace)
         workspace.currentTabID = tab.id
         display(tab)
+        try await ensureLoaded(tab)
+        scheduleSave()
         return Response(ok: true, sections: context(tab, in: workspace))
     }
 
@@ -458,18 +493,30 @@ final class Browser {
     }
 
     func makeTab(in workspace: Workspace, url: String) -> Tab {
+        let tab = add(newView(in: workspace, url: url), url: url, to: workspace, after: nil)
+        tab.isMuted = !effectiveConfig(for: workspace).backgroundAudio
+        tab.beginLoadWait()
+        scheduleSave()
+        return tab
+    }
+
+    /// A browser view for `workspace`, already in the window.
+    func newView(in workspace: Workspace, url: String) -> AWBrowserView {
         // A closed workspace gets no new tabs; should one slip through, it must never fall back to CEF's global context.
         let view = AWBrowserView(frame: tabContainer.bounds, url: url, profile: workspace.profile ?? AWProfile.ephemeral())
         // CreateBrowser only posted the creation, so the view is in the window before CEF attaches to it.
         tabContainer.addSubview(view)
-        let tab = add(view, url: url, to: workspace, after: nil)
-        tab.beginLoadWait()
-        return tab
+        return view
     }
 
-    private func add(_ view: AWBrowserView, url: String, to workspace: Workspace, after opener: Tab?) -> Tab {
-        let tab = Tab(id: nextTabID, workspace: workspace, view: view, initialURL: url)
-        nextTabID += 1
+    /// `view` nil adds an unloaded tab (a restored one); `id` keeps a restored tab's number.
+    func add(_ view: AWBrowserView?, url: String, to workspace: Workspace, after opener: Tab?, id: Int? = nil,
+             title: String = "") -> Tab {
+        let tab = Tab(id: id ?? nextTabID, workspace: workspace, view: view, initialURL: url, title: title)
+        nextTabID = max(nextTabID, tab.id + 1)
+        tab.lastActiveMark = activeClock.elapsed()
+        tab.onChange = { [weak self] in self?.scheduleSave() }
+        tab.onClipboardCall = { [weak self] tab, params in self?.clipboardCall(from: tab, params) }
         tab.onClose = { [weak self] tab in self?.forget(tab) }
         tab.onPopup = { [weak self] opener, url, userGesture in self?.popup(from: opener, url: url, userGesture: userGesture) }
         tab.proxyCredentials = { [weak self, weak workspace] in
@@ -486,7 +533,7 @@ final class Browser {
     }
 
     /// Closes the browser and waits for CEF, then drops the tab even if CEF never answered.
-    private func closeTab(_ tab: Tab) async {
+    func closeTab(_ tab: Tab) async {
         await tab.close(timeout: Self.closeTimeout)
         tab.finishClose()
     }
@@ -494,7 +541,8 @@ final class Browser {
     /// Takes a closed tab out of its workspace: a close that autoweb asked for, or one the page made itself
     /// (window.close()). A workspace left with no tabs closes too.
     private func forget(_ tab: Tab) {
-        thumbnails.forget(tabID: tab.id, deleteFile: true)
+        // At quit the tabs close one by one; their saved pictures stay for the next launch.
+        thumbnails.forget(tabID: tab.id, deleteFile: !quitting)
         guard let workspace = tab.workspace, let index = workspace.tabs.firstIndex(where: { $0 === tab }) else { return }
         workspace.tabs.remove(at: index)
         if workspace.currentTabID == tab.id {
@@ -506,14 +554,21 @@ final class Browser {
         if model.displayedTabID == tab.id {
             display(workspace.currentTab ?? model.workspaces.last?.currentTab)
         }
+        scheduleSave()
     }
 
     /// Shows one tab's view and hides the rest. AWBrowserView never changes the key window or the active app.
+    /// An unloaded tab loads first; a frozen one wakes.
     func display(_ tab: Tab?) {
-        for other in model.allTabs where other !== tab {
-            other.view.isActive = false
+        if let tab {
+            if tab.isUnloaded { Task { try? await ensureLoaded(tab) } }
+            thaw(tab)
+            noteUse(tab)
         }
-        tab?.view.isActive = true
+        for other in model.allTabs where other !== tab {
+            other.view?.isActive = false
+        }
+        tab?.view?.isActive = true
         model.display(tab?.id)
     }
 
@@ -525,6 +580,8 @@ final class Browser {
         let view = AWBrowserView(forPopupWithFrame: tabContainer.bounds)
         tabContainer.addSubview(view)
         let tab = add(view, url: url, to: workspace, after: opener)
+        tab.isMuted = opener.isMuted
+        scheduleSave()
         let byAgent = (activeCommands[workspace.name] ?? 0) > 0
             || Date().timeIntervalSince(workspace.lastAgentInputAt) < Workspace.agentInputGrace
         if byAgent {
@@ -599,7 +656,8 @@ final class Browser {
     private func tabLines(_ workspace: Workspace) -> String {
         workspace.tabs.map { tab in
             let marker = tab.id == workspace.currentTabID ? "*" : " "
-            return "\(marker) \(tab.id): \(tab.title.isEmpty ? "(untitled)" : tab.title) <\(tab.url)>"
+            let state = tab.isUnloaded ? " (unloaded)" : ""
+            return "\(marker) \(tab.id): \(tab.title.isEmpty ? "(untitled)" : tab.title) <\(tab.url)>\(state)"
         }.joined(separator: "\n")
     }
 
@@ -657,8 +715,15 @@ final class Browser {
     }
 
     func personLoad(_ url: String, in tab: Tab) {
-        tab.load(url)
         display(tab)
+        guard !tab.isUnloaded else {
+            Task {
+                try? await ensureLoaded(tab)
+                tab.load(url)
+            }
+            return
+        }
+        tab.load(url)
         thumbnails.scheduleCapture(for: tab)
     }
 
@@ -760,7 +825,7 @@ extension Browser {
     /// The tab's DevTools target id. A page target's id is its main frame's id, which Page.getFrameTree names.
     func targetID(of tab: Tab) async -> String? {
         if let id = tab.targetID { return id }
-        guard tab.isAttached, !tab.isClosed,
+        guard tab.isAttached, !tab.isClosed, !tab.isFrozen,
               let tree = try? await tab.cdp.send("Page.getFrameTree", timeout: .seconds(3)),
               let frame = (tree["frameTree"] as? JSONObject)?["frame"] as? JSONObject,
               let id = frame["id"] as? String else { return nil }
@@ -882,7 +947,7 @@ extension Browser {
                     id: tab.id, workspaceName: workspace.name, profileLabel: workspace.profileLabel,
                     title: tab.title, url: tab.url, isDisplayed: tab.id == model.displayedTabID,
                     isWorking: workspace.isWorking && tab.id == workspace.currentTabID, askMessage: tab.askMessage,
-                    isUnloaded: false, isMuted: false, lastCommand: tab.lastCommand, lastCommandAt: tab.lastCommandAt,
+                    isUnloaded: tab.isUnloaded, isMuted: tab.isMuted, lastCommand: tab.lastCommand, lastCommandAt: tab.lastCommandAt,
                     thumbnail: thumbnails[tab.id])
             }
         }

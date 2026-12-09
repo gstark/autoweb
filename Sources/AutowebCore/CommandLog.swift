@@ -7,7 +7,7 @@ public enum CommandLog {
     /// (`fill e3 <text>` keeps its target).
     static let textCommands: [String: Int] = [
         "type": 0, "eval": 0, "fill": 1, "select": 1, "dialog accept": 0, "cookie set": 1, "state load": 0, "key press": 1,
-        "cdp call": 1,
+        "cdp call": 1, "clipboard set": 0,
     ]
     /// Commands whose first argument is an address, so a query is cut even without a scheme.
     static let urlCommands: Set<String> = ["open", "goto", "tab new"]

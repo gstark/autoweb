@@ -12,6 +12,10 @@ struct SidebarView: View {
             controls
             AddressPill(model: model) { window.openAddressPalette(newTab: false) }
                 .padding(.horizontal, 10).padding(.bottom, 8)
+            if let problem = model.workspacesProblem {
+                WorkspacesWarning(text: problem) { model.workspacesProblem = nil }
+                    .padding(.horizontal, 10).padding(.bottom, 8)
+            }
             tabList
             UsageFooter(usage: window.usage, model: model) { window.toggleDashboard(nil) }
         }
@@ -255,5 +259,24 @@ struct NewWorkspaceForm: View {
     private func submit() {
         let profile = profile.trimmingCharacters(in: .whitespaces)
         error = create(name.trimmingCharacters(in: .whitespaces), profile.isEmpty ? nil : profile)
+    }
+}
+
+/// workspaces.json could not be read at launch. A note in the sidebar, never an alert: an alert would take focus.
+private struct WorkspacesWarning: View {
+    let text: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+            Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(action: dismiss) { Image(systemName: "xmark") }
+                .buttonStyle(.borderless)
+                .help("Hide this note")
+        }
+        .padding(8)
+        .background(.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
     }
 }

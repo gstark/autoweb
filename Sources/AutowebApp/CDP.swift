@@ -19,7 +19,8 @@ struct FrameHandle: Hashable {
 /// default execution context `Runtime.enable` reports for each of them.
 @MainActor
 final class CDP {
-    private weak var view: AWBrowserView?
+    /// The tab's browser; nil while the tab is unloaded.
+    weak var view: AWBrowserView?
     /// Each session's default execution contexts by frame id; "" is the page's own session.
     private var contexts: [String: [String: Int]] = [:]
     /// Out-of-process iframes attached through the page's session, by session id.
@@ -52,11 +53,10 @@ final class CDP {
         var ready: Task<Void, Never>?
     }
 
-    init(view: AWBrowserView) {
-        self.view = view
-    }
+    init() {}
 
-    /// Turns on frame access, console capture, and network recording once per DevTools session.
+    /// Turns on frame access, console capture, network recording and the workspace clipboard once per DevTools
+    /// session.
     func start() async throws {
         if let started { return try await started.value }
         let task = Task { @MainActor in
@@ -64,6 +64,7 @@ final class CDP {
             async let network = self.send("Network.enable")
             async let target = self.send("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": false, "flatten": false])
             _ = try await (runtime, network, target)
+            try await self.installClipboardHook()
         }
         started = task
         do {
@@ -72,6 +73,17 @@ final class CDP {
             started = nil
             throw error
         }
+    }
+
+    /// Routes the page's clipboard (navigator.clipboard, execCommand copy and cut, copy, cut and paste events) through
+    /// the `__autowebClipboard` binding, so an agent's copy lands in the workspace clipboard and never on the Mac's.
+    /// The hook goes into every later document and into the one loaded now.
+    private func installClipboardHook() async throws {
+        let script = ClipboardScripts.hookScript()
+        _ = try await send("Runtime.addBinding", ["name": ClipboardScripts.defaultBindingName])
+        _ = try await send("Page.enable")
+        _ = try await send("Page.addScriptToEvaluateOnNewDocument", ["source": script])
+        _ = try? await send("Runtime.evaluate", ["expression": script], timeout: .seconds(5))
     }
 
     /// The agent went away (the browser closed or crashed): every waiting call fails, and the next start begins again.

@@ -23,8 +23,10 @@ if /usr/bin/pgrep -f "$app/Contents/MacOS/Autoweb" >/dev/null; then
     exit 1
 fi
 
-/usr/bin/swift build -c release >&2
-bin=$(/usr/bin/swift build -c release --show-bin-path)
+# The manifest decides from .cef whether the app targets exist. SwiftPM's shared manifest cache can hold an answer from
+# before .cef was linked (a `swift test` in a fresh worktree), so it is skipped.
+/usr/bin/swift build -c release --manifest-cache none >&2
+bin=$(/usr/bin/swift build -c release --manifest-cache none --show-bin-path)
 
 app_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw Resources/Info.plist)
 $test && app_id=$app_id.test
@@ -39,6 +41,8 @@ framework="$frameworks/Chromium Embedded Framework.framework"
 # markdown injects Defuddle into pages on demand; the app finds it through Bundle.main.
 /bin/cp -f Resources/defuddle.js Resources/defuddle-LICENSE "$contents/Resources/"
 /usr/bin/plutil -replace CFBundleIdentifier -string "$app_id" "$contents/Info.plist"
+# A test copy must never become the macOS handler for autoweb:// links.
+if $test; then /usr/bin/plutil -remove CFBundleURLTypes "$contents/Info.plist" 2>/dev/null || true; fi
 /bin/cp -f "$bin/AutowebApp" "$contents/MacOS/Autoweb"
 # The CLI ships inside the app so it finds the bundle it came with (three levels up from its own path). Not in
 # MacOS: macOS volumes ignore case by default, so MacOS/autoweb would overwrite MacOS/Autoweb.

@@ -492,7 +492,12 @@ extension Browser {
             try await keyEvent(tab, modifier, down: true, extra: held)
             if !instant { try await Task.sleep(for: .seconds(tab.motion.jitter(0.05, 0.015))) }
         }
-        try await keyEvent(tab, key, down: true, extra: held, commands: Keys.commands(key, modifiers: held | tab.heldModifiers))
+        // Chrome's own copy, cut and paste use the Mac's clipboard. An agent's go through the page's clipboard hook to
+        // the workspace's clipboard instead.
+        let commands = Keys.commands(key, modifiers: held | tab.heldModifiers)
+        let clipboardCommand = commands.first { Keys.clipboardCommands.contains($0) }
+        try await keyEvent(tab, key, down: true, extra: held, commands: commands.filter { !Keys.clipboardCommands.contains($0) })
+        if let clipboardCommand { try await runClipboardCommand(tab, clipboardCommand) }
         if !instant { try await Task.sleep(for: .seconds(tab.motion.keyHold())) }
         try await keyEvent(tab, key, down: false, extra: held)
         for modifier in modifiers.reversed() {
@@ -500,6 +505,35 @@ extension Browser {
             if !instant { try await Task.sleep(for: .seconds(tab.motion.jitter(0.04, 0.012))) }
             try await keyEvent(tab, modifier, down: false, extra: held)
         }
+        tab.workspace?.lastAgentInputAt = Date()
+    }
+
+    /// Copy and cut run the page's hooked execCommand, which hands the selection to the workspace clipboard; paste
+    /// sends a paste event to the focused element, which the hook fills from the workspace clipboard.
+    private func runClipboardCommand(_ tab: Tab, _ command: String) async throws {
+        workspaceInputMark(tab)
+        let script: String
+        if command == "paste" {
+            script = """
+                (() => {
+                  let el = document.activeElement;
+                  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+                  const target = el || document.body;
+                  const event = new ClipboardEvent('paste', { clipboardData: new DataTransfer(), bubbles: true, cancelable: true, composed: true });
+                  target.dispatchEvent(event);
+                  return true;
+                })()
+                """
+        } else {
+            script = "document.execCommand(\(WorkspaceClipboard.json(command)))"
+        }
+        _ = try await tab.cdp.evaluate(script, timeout: .seconds(5))
+        // The hook answers through the binding; the page inserts the pasted text a moment later.
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    /// The page's clipboard call that follows counts as the agent's, whatever the person did a moment before.
+    private func workspaceInputMark(_ tab: Tab) {
         tab.workspace?.lastAgentInputAt = Date()
     }
 
@@ -670,6 +704,9 @@ enum Keys {
 
     /// Chrome on macOS runs editing shortcuts as editor commands, not from the key itself, so Meta+a must name
     /// selectAll for the field to select its text.
+    /// The editing commands that would reach the Mac's clipboard.
+    static let clipboardCommands: Set<String> = ["copy", "cut", "paste"]
+
     static func commands(_ key: Key, modifiers: Int) -> [String] {
         guard modifiers & meta != 0, modifiers & (control | alt) == 0 else { return [] }
         switch (key.code, modifiers & shift != 0) {

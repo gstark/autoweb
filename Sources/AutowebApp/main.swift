@@ -3,9 +3,21 @@ import AutowebCore
 import CEFBridge
 import Darwin
 
+/// AWApplication's terminate: closes every browser at once, and nothing asks the delegate first. The workspaces are
+/// saved here, while every tab is still open.
+final class AutowebApplication: AWApplication {
+    var willQuit: (() -> Void)?
+
+    override func terminate(_ sender: Any?) {
+        willQuit?()
+        willQuit = nil
+        super.terminate(sender)
+    }
+}
+
 // CEF needs its CefAppProtocol subclass to be the shared application, so it must exist before anything else
 // touches NSApp.
-let app = AWApplication.shared
+let app = AutowebApplication.shared as! AutowebApplication
 let appDelegate = AppDelegate()
 app.delegate = appDelegate
 
@@ -73,8 +85,6 @@ let isSpike = isTestBundle && (testCDPPort > 0 || testExtensionPath != nil)
 let model = MainActor.assumeIsolated { BrowserModel() }
 let usageSampler = MainActor.assumeIsolated { UsageSampler() }
 let thumbnails = MainActor.assumeIsolated { ThumbnailStore(root: root) }
-// No tab survives a relaunch yet, so no saved picture belongs to an open tab.
-MainActor.assumeIsolated { thumbnails.pruneOrphans(keeping: []) }
 let mainWindow: MainWindow? = isSpike ? nil : MainActor.assumeIsolated {
     MainWindow(model: model, usage: usageSampler, thumbnails: thumbnails, frameKey: MainWindow.frameKey(root: resolvedRoot))
 }
@@ -116,6 +126,17 @@ if cdpPort > 0 {
     }
 }
 MainActor.assumeIsolated {
+    if !isSpike {
+        // Restored tabs stay unloaded: no browser and no renderer until one is shown or a command needs it.
+        browser.workspacesFile = root.appending(path: "workspaces.json")
+        // Pictures of tabs that did not come back are deleted; the restored tabs keep theirs.
+        thumbnails.pruneOrphans(keeping: browser.restoreWorkspaces())
+        model.onSaveNeeded = { browser.scheduleSave() }
+        browser.startLifecycle()
+    } else {
+        thumbnails.pruneOrphans(keeping: [])
+    }
+    app.willQuit = { MainActor.assumeIsolated { browser.prepareForQuit() } }
     if let mainWindow {
         mainWindow.browser = browser
         MainMenu.install(for: mainWindow)
