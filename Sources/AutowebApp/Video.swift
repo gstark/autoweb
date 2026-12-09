@@ -51,35 +51,3 @@ extension Browser {
         return folder.appendingPathComponent("demo-\(formatter.string(from: Date())).mp4").path
     }
 }
-
-/// `passkey list` and `passkey delete`, over the passkeys `PasskeyManager` keeps in `<root>/passkeys.json`.
-extension Browser {
-    /// Copies new and changed passkeys out of the virtual authenticators of every named profile's loaded tabs.
-    func syncPasskeys(_ workspaces: [Workspace]? = nil) async {
-        for workspace in workspaces ?? model.workspaces {
-            guard let profile = workspace.profileName else { continue }
-            for tab in workspace.tabs where tab.isAttached && !tab.isClosed {
-                await passkeys.syncFromTab(tab, profileName: profile)
-            }
-        }
-    }
-
-    func passkey(_ request: Request) async throws -> Response {
-        if let profile = request.profile { try ProfileStore.checkName(profile) }
-        // -p's profile, else the open workspace's named one, else every profile.
-        let profile = request.profile ?? model.workspace(named: request.workspace)?.profileName
-        await syncPasskeys()
-        if request.command == "passkey delete" {
-            let deleted = try passkeys.delete(idPrefix: request.args[0], profile: profile)
-            let tabs = model.workspaces.filter { $0.profileName == deleted.profile }.flatMap(\.tabs)
-            await passkeys.removeFromAuthenticators(deleted, tabs: tabs)
-            return Response(ok: true, sections: [.result("deleted passkey \(deleted.publicSummary())")])
-        }
-        let stored = try passkeys.store.list(profile: profile, rpId: request.options["rp"])
-        let scope = profile.map { "profile \($0)" } ?? "any profile"
-        let lines = stored.map { "- " + $0.publicSummary() }
-        return Response(ok: true, sections: [
-            Section("Passkeys", lines.isEmpty ? "no passkeys for \(scope)" : lines.joined(separator: "\n"), format: .lines),
-        ])
-    }
-}

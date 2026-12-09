@@ -3,15 +3,35 @@ import AutowebCore
 import CEFBridge
 import Darwin
 
-/// AWApplication's terminate: closes every browser at once, and nothing asks the delegate first. The workspaces are
-/// saved here, while every tab is still open.
+/// AWApplication's terminate: closes every browser at once, and nothing asks the delegate first. The workspaces,
+/// sessionStorage, passkeys and tab pictures are saved here first, while every tab is still open, whichever way the
+/// quit came (⌘Q, SIGTERM, `autoweb quit`).
 final class AutowebApplication: AWApplication {
-    var willQuit: (() -> Void)?
+    /// Nil until the browser exists, and again once the save has started.
+    var beforeQuit: (@MainActor () async -> Void)?
+    /// A page that never answers must not keep Autoweb from quitting.
+    static let saveDeadline: TimeInterval = 15
+    private var saving = false
+    private var closing = false
 
     override func terminate(_ sender: Any?) {
-        willQuit?()
-        willQuit = nil
-        super.terminate(sender)
+        // A second ⌘Q during the save would close the tabs before their state is read.
+        guard !saving else { return }
+        guard let beforeQuit else { return closeBrowsers() }
+        self.beforeQuit = nil
+        saving = true
+        Task { @MainActor in
+            await beforeQuit()
+            self.closeBrowsers()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.saveDeadline) { self.closeBrowsers() }
+    }
+
+    private func closeBrowsers() {
+        saving = false
+        guard !closing else { return }
+        closing = true
+        super.terminate(nil)
     }
 }
 
@@ -138,7 +158,8 @@ MainActor.assumeIsolated {
     } else {
         thumbnails.pruneOrphans(keeping: [])
     }
-    app.willQuit = { MainActor.assumeIsolated { browser.prepareForQuit() } }
+    app.beforeQuit = { await browser.gracefulQuit() }
+    appDelegate.terminateAfterLastWindowClosed = isSpike
     if let mainWindow {
         mainWindow.browser = browser
         MainMenu.install(for: mainWindow)
@@ -146,8 +167,11 @@ MainActor.assumeIsolated {
         appDelegate.onOpenLink = { mainWindow.open($0) }
     }
 }
-// orderBack shows the window without making it key or activating the app, so the person keeps their focus.
-window.orderBack(nil)
+// orderBack shows the window without making it key or activating the app, so the person keeps their focus. The main
+// window's showQuietly also starts CPU sampling and tab pictures, which run only while the window can be seen.
+MainActor.assumeIsolated {
+    if let mainWindow { mainWindow.showQuietly() } else { window.orderBack(nil) }
+}
 
 do {
     try SocketServer.serve(path: Autoweb.paths.socket) { request in

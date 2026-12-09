@@ -42,6 +42,8 @@ final class Browser {
     var restoring = false
     /// The last save ran and terminate closes the tabs now; nothing is saved or deleted after this.
     var quitting = false
+    /// The one quit save; set by the first of `autoweb quit`, ⌘Q or SIGTERM.
+    private var quitTask: Task<Void, Never>?
     /// Unloaded tabs that are loading now, so two callers share one load.
     var loadingTabs: [Int: Task<Void, Error>] = [:]
 
@@ -69,7 +71,7 @@ final class Browser {
         "cdp url", "cdp targets", "ext list", "ext load", "ext remove", "dashboard",
         "config get", "config set", "config unset", "config list",
     ]
-    static let known = Set(CommandRegistry.commands.map(\.name))
+    static let specs = Dictionary(uniqueKeysWithValues: CommandRegistry.commands.map { ($0.name, $0) })
     /// Without --timeout, the CLI waits 120 s for an answer, then 10 s more.
     static let defaultTimeout = 120
     /// How long a load may take when the request gives no --timeout.
@@ -96,16 +98,18 @@ final class Browser {
         let started = Date()
         beginActivity()
         defer { endActivity() }
-        if request.command == "fill", request.options["secret"] != nil, request.args.count == 2 {
-            secrets[request.workspace, default: []].insert(request.args[1])
-        }
+        noteSecrets(request)
         var response: Response
-        if !Self.known.contains(request.command) {
-            response = .failure(CommandRegistry.unknownCommand(request.command).description)
-        } else if Self.immediate.contains(request.command) {
-            response = await execute(request)
+        if let spec = Self.specs[request.command] {
+            if !Self.argumentCountFits(request, spec) {
+                response = .failure("usage: autoweb \(spec.usage)")
+            } else if Self.immediate.contains(request.command) {
+                response = await execute(request)
+            } else {
+                response = await enqueue(request)
+            }
         } else {
-            response = await enqueue(request)
+            response = .failure(CommandRegistry.unknownCommand(request.command).description)
         }
         if let known = secrets[request.workspace], !known.isEmpty {
             let redactor = SecretRedactor(known)
@@ -120,6 +124,32 @@ final class Browser {
         noteCommand(request)
         log(request, response, started: started)
         return response
+    }
+
+    /// The socket takes any JSON, not only what the CLI checked, and every command reads its arguments by index. The
+    /// CLI's own rewrites (pdf, state save, video start drop the file; fill --secret-cmd adds the text) stay in range.
+    static func argumentCountFits(_ request: Request, _ spec: CommandSpec) -> Bool {
+        request.args.count >= spec.minArgs && spec.maxArgs.map { request.args.count <= $0 } ?? true
+    }
+
+    /// Every secret the request carries is hidden from this workspace's replies from now on: a page or a request
+    /// log (`net show --req-headers`) can show it back, raw or as the Authorization header it became.
+    private func noteSecrets(_ request: Request) {
+        var found: [String] = []
+        if request.command == "fill", request.options["secret"] != nil, request.args.count >= 2 {
+            found.append(request.args[1])
+        }
+        if let password = request.options["basic-auth-password"], !password.isEmpty {
+            found.append(password)
+            if let user = request.options["basic-auth-user"] {
+                found.append(Data("\(user):\(password)".utf8).base64EncodedString())
+            }
+        }
+        if let password = request.options["proxy-password"], !password.isEmpty {
+            found.append(password)
+        }
+        guard !found.isEmpty else { return }
+        secrets[request.workspace, default: []].formUnion(found)
     }
 
     /// The Dashboard shows each tab's last agent command, and a picture of the tab after it.
@@ -178,6 +208,23 @@ final class Browser {
             later.deadline?.cancel()
         }
         return .failure(reason)
+    }
+
+    /// Everything a quit saves, while every tab is still open: `autoweb quit`, ⌘Q and SIGTERM all come here before
+    /// terminate closes the browsers. Runs once; a second caller waits for the first.
+    func gracefulQuit() async {
+        if let quitTask { return await quitTask.value }
+        let task = Task { @MainActor in
+            for name in self.waiting.keys {
+                self.cancelQueued(name, because: "Autoweb is quitting")
+            }
+            await self.captureSessionStorage()
+            await self.syncPasskeys()
+            self.prepareForQuit()
+            await self.thumbnails.flush()
+        }
+        quitTask = task
+        await task.value
     }
 
     /// Fails every command still queued for `workspace`; the running one ends when its tabs close.
@@ -259,6 +306,9 @@ final class Browser {
         if !Self.immediate.contains(request.command) {
             try await prepareCurrentTab(request)
             dismissForgottenDialogs(request)
+            for tab in model.workspace(named: request.workspace)?.tabs ?? [] where tab.cdp.hasPendingExtraHeaders {
+                await clearExtraHeaders(tab)
+            }
         }
         switch request.command {
         case "version":
@@ -348,15 +398,10 @@ final class Browser {
              "serve start", "serve install", "serve uninstall", "serve status":
             return .failure("the autoweb CLI runs \(request.command) itself; update the CLI if this app received it")
         case "quit":
-            for name in waiting.keys {
-                cancelQueued(name, because: "Autoweb is quitting")
-            }
-            // Saved now, while every tab is still open: terminate closes them all.
-            await captureSessionStorage()
-            await syncPasskeys()
-            prepareForQuit()
+            await gracefulQuit()
             // The reply goes out first: terminate closes every browser and the process exits soon after. The short
-            // delay lets the socket thread write the answer before CEF starts tearing down.
+            // delay lets the socket thread write the answer before CEF starts tearing down. Terminate finds the save
+            // already done.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 NSApp.terminate(nil)
             }
@@ -531,8 +576,18 @@ final class Browser {
         // A closed workspace gets no new tabs; should one slip through, it must never fall back to CEF's global context.
         let view = AWBrowserView(frame: tabContainer.bounds, url: url, profile: workspace.profile ?? AWProfile.ephemeral())
         // CreateBrowser only posted the creation, so the view is in the window before CEF attaches to it.
-        tabContainer.addSubview(view)
+        insertBelowDisplayed(view)
         return view
+    }
+
+    /// AWBrowserView hides an inactive view only once CEF attaches. Until then a new view on top would take the
+    /// person's clicks meant for the tab they see, so it goes under that tab's view.
+    private func insertBelowDisplayed(_ view: AWBrowserView) {
+        if let shown = model.displayedTab?.view, shown.superview === tabContainer {
+            tabContainer.addSubview(view, positioned: .below, relativeTo: shown)
+        } else {
+            tabContainer.addSubview(view)
+        }
     }
 
     /// `view` nil adds an unloaded tab (a restored one); `id` keeps a restored tab's number.
@@ -623,7 +678,7 @@ final class Browser {
     private func popup(from opener: Tab, url: String, userGesture: Bool) -> AWBrowserView? {
         guard userGesture, let workspace = opener.workspace, model.workspace(named: workspace.name) === workspace else { return nil }
         let view = AWBrowserView(forPopupWithFrame: tabContainer.bounds)
-        tabContainer.addSubview(view)
+        insertBelowDisplayed(view)
         let tab = add(view, url: url, to: workspace, after: opener)
         tab.isMuted = opener.isMuted
         scheduleSave()
@@ -821,9 +876,13 @@ final class Browser {
         let directory = profiles.directory(of: name)
         let onDisk = FileManager.default.fileExists(atPath: directory.path)
         let configured = profiles.config.profileNames.contains(name)
-        guard onDisk || configured || profiles.loaded(name) != nil else {
+        let hasPasskeys = !passkeys.list(profile: name).isEmpty
+        guard onDisk || configured || hasPasskeys || profiles.loaded(name) != nil else {
             throw Failure("there is no profile named \(name)")
         }
+        // The passkeys go first: they hold private keys, and an unreadable passkeys.json stops the delete before
+        // anything else of the profile is gone.
+        try passkeys.store.removeProfile(name)
         if configured { try profiles.config.removeProfile(name) }
         deleting.insert(name)
         defer { deleting.remove(name) }

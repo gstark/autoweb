@@ -35,9 +35,12 @@ extension Tab {
         do {
             if let out = armed?.out {
                 let target = try PrivateFile.validateTarget(out)
-                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // Chrome would write "name (1)" beside a file already there; -o names this exact file.
-                unlink(out)
+                // Missing folders are made 0700, like every other file autoweb writes; existing ones keep their mode.
+                try PrivateFile.createDirectory(target.deletingLastPathComponent())
+                // Chrome would write "name (1)" beside a file already there; -o names this exact file. Only a regular
+                // file goes: a symlink or folder put there since the check stays, and Chrome's write then fails.
+                var st = stat()
+                if lstat(out, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG { unlink(out) }
                 path = out
             } else {
                 path = try Self.managedDownloadPath(suggestedName.isEmpty ? (URL(string: url)?.lastPathComponent ?? "") : suggestedName)
@@ -57,6 +60,7 @@ extension Tab {
     }
 
     func downloadUpdated(id: UInt32, path: String, bytes: Int64, complete: Bool, canceled: Bool) {
+        if complete, !path.isEmpty { Self.makeOwnerOnly(path) }
         if let armed = workspace?.download, armed.id == id {
             if !path.isEmpty { armed.path = path }
             armed.bytes = bytes
@@ -67,6 +71,18 @@ extension Tab {
         }
         if complete { events.append("download finished: \(path) (\(bytes) bytes)") }
         if canceled { events.append("download canceled: \(path)") }
+    }
+
+    /// Chrome writes a download with the umask's mode (usually 0644). A downloaded file is often private (a bank
+    /// statement, an invoice), so it becomes 0600 like PDFs and screenshots. Through the open file, so a symlink
+    /// swapped in at `path` is never followed.
+    static func makeOwnerOnly(_ path: String) {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return }
+        fchmod(fd, 0o600)
     }
 
     /// `<root>/downloads/<name>`, in a folder only this user reads, never over a file already there.

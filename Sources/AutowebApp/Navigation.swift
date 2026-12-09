@@ -49,19 +49,20 @@ extension Browser {
         display(tab)
         try await tab.cdp.start()
         await tab.syncPendingStorageScript()
+        // An earlier open's headers must not ride along on this load.
+        await clearExtraHeaders(tab)
         if let login {
             try await tab.cdp.authorize(origin: login.origin, value: login.authorization)
         }
         if !headers.isEmpty {
+            tab.cdp.hasPendingExtraHeaders = true
             _ = try await tab.cdp.send("Network.setExtraHTTPHeaders", ["headers": headers])
         }
         tab.load(url)
         let outcome = await tab.waitForLoad(timeout: .seconds(loadSeconds(request)))
-        if !headers.isEmpty {
-            // Network.setExtraHTTPHeaders covers every later request of the tab, to any site; the headers were for
-            // this load alone. Keep Network enabled so `net` recording continues.
-            _ = try? await tab.cdp.send("Network.setExtraHTTPHeaders", ["headers": [String: String]()])
-        }
+        // The headers were for this load alone. A dialog that interrupted the load blocks the clear; the flag stays
+        // set, and the next command clears them once the dialog is answered.
+        await clearExtraHeaders(tab)
         noteRedirect(tab, asked: url, outcome)
         // Chrome ends a load the site answered with 401 as ERR_INVALID_AUTH_CREDENTIALS.
         if case .failed(-338, _)? = outcome {
@@ -71,6 +72,16 @@ extension Browser {
             return .failure(why, sections: context(tab, in: workspace))
         }
         return loadResponse(outcome, tab, in: workspace, request)
+    }
+
+    /// Clears the extra headers an earlier `open --header` left on the tab. The flag drops only when Chrome took the
+    /// clear: a dialog fails the call, and the headers would otherwise stay on every request, to any site.
+    /// Network stays enabled, so `net` recording continues.
+    func clearExtraHeaders(_ tab: Tab) async {
+        guard tab.cdp.hasPendingExtraHeaders, !tab.cdp.blockedByDialog else { return }
+        if (try? await tab.cdp.send("Network.setExtraHTTPHeaders", ["headers": [String: String]()], timeout: .seconds(5))) != nil {
+            tab.cdp.hasPendingExtraHeaders = false
+        }
     }
 
     /// `open` without a URL: the workspace's current tab as it is, or a blank one.

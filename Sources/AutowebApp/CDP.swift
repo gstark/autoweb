@@ -50,6 +50,9 @@ final class CDP {
     private var inflight: [ObjectIdentifier: Once] = [:]
     /// A JavaScript dialog holds the page: the renderer answers nothing until it closes, so calls fail at once.
     var blockedByDialog = false
+    /// `open --header` set Network.setExtraHTTPHeaders and nothing has cleared it yet. Chrome sends those headers on
+    /// every later request of the tab, to any site, until they are cleared.
+    var hasPendingExtraHeaders = false
     /// Focus emulation is on for this DevTools session (Input.swift).
     var inputReady = false
     /// The drag data Chrome handed over instead of starting a drag of its own (Input.setInterceptDrags).
@@ -106,6 +109,8 @@ final class CDP {
         inputReady = false
         interceptedDrag = nil
         authorizations = [:]
+        // A new DevTools session starts without extra headers.
+        hasPendingExtraHeaders = false
         mocks = []
         fetchEnabled = false
         adFilter = nil

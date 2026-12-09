@@ -146,6 +146,28 @@ private func passkey(_ id: String, profile: String = "work", rpId: String = "exa
     #expect(try store.list().map(\.profile) == ["work"])
 }
 
+@Test func passkeyStoreRemoveReturnsTheDeletedPasskey() throws {
+    let dir = TempDir("passkey-remove")
+    defer { dir.cleanup() }
+    let store = PasskeyStore(root: dir.url)
+    let target = passkey("abcdefgh-one", profile: "work", rpId: "github.com")
+    try store.upsert(target)
+    try store.upsert(passkey("abcdefgh-two", profile: "work"))
+    try store.upsert(passkey("short", profile: "home"))
+    // A full ID shorter than the prefix minimum still matches, and the removed passkey comes back whole.
+    #expect(try store.remove(id: "short")?.profile == "home")
+    // Too short for a prefix, empty, or in another profile: nothing is removed.
+    #expect(try store.remove(id: "abcdefg") == nil)
+    #expect(try store.remove(id: "") == nil)
+    #expect(try store.remove(id: "abcdefgh-one", profile: "home") == nil)
+    // More than one match throws and leaves the file as it was.
+    #expect(throws: Failure.self) { try store.remove(id: "abcdefgh") }
+    #expect(try store.list().count == 2)
+    #expect(try store.remove(id: "abcdefgh-o", profile: "work") == target)
+    #expect(try store.list().map(\.id) == ["abcdefgh-two"])
+    #expect(mode(store.file.path) == 0o600)
+}
+
 @Test func passkeyStoreRemovesAProfile() throws {
     let dir = TempDir("passkey-remove-profile")
     defer { dir.cleanup() }

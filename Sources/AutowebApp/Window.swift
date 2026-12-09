@@ -355,8 +355,13 @@ extension MainWindow {
         if (try? browser?.extensions.remove(id)) == nil { NSSound.beep() }
     }
 
+    /// The open tabs' authenticators lose the passkey too, so the next sync cannot write it back. The file changes
+    /// before this returns, because the Settings list reads it again right after.
     func deletePasskey(_ id: String, profile: String) {
-        if (try? PasskeyStore(root: Autoweb.root).delete(id: id, profile: profile)) != true { NSSound.beep() }
+        guard let browser, let deleted = try? browser.passkeys.delete(idPrefix: id, profile: profile) else {
+            return NSSound.beep()
+        }
+        Task { await browser.forgetInOpenTabs(deleted) }
     }
 
     // MARK: Find

@@ -123,25 +123,31 @@ public struct PasskeyStore: Sendable {
     }
 
     /// Deletes the passkey whose ID is `id`, or starts with `id` when that is at least `minimumPrefixLength`
-    /// characters. `profile` limits the search to one profile. False when nothing matches; throws when the ID or
-    /// prefix matches more than one passkey.
+    /// characters, and returns it. `profile` limits the search to one profile. Nil when nothing matches; throws when
+    /// the ID or prefix matches more than one passkey.
     @discardableResult
-    public func delete(id: String, profile: String? = nil) throws -> Bool {
-        guard !id.isEmpty else { return false }
+    public func remove(id: String, profile: String? = nil) throws -> StoredPasskey? {
+        guard !id.isEmpty else { return nil }
         var all = try load()
         let inScope = all.indices.filter { profile == nil || all[$0].profile == profile }
         var matches = inScope.filter { all[$0].id == id }
         if matches.isEmpty, id.count >= Self.minimumPrefixLength {
             matches = inScope.filter { all[$0].id.hasPrefix(id) }
         }
-        guard !matches.isEmpty else { return false }
+        guard !matches.isEmpty else { return nil }
         guard matches.count == 1 else {
             let names = matches.map { "\(all[$0].id) (\(all[$0].rpId), profile \(all[$0].profile))" }.joined(separator: ", ")
             throw Failure("\(id) matches \(matches.count) passkeys: \(names)")
         }
-        all.remove(at: matches[0])
+        let removed = all.remove(at: matches[0])
         try save(all)
-        return true
+        return removed
+    }
+
+    /// `remove`, as whether anything matched.
+    @discardableResult
+    public func delete(id: String, profile: String? = nil) throws -> Bool {
+        try remove(id: id, profile: profile) != nil
     }
 
     /// Deletes every passkey of `profile`, for `profile delete`. Returns how many it deleted, and leaves the file

@@ -192,14 +192,22 @@ extension Browser {
             }
             try await tab.cdp.start()
             await tab.syncPendingStorageScript()
+            var restoreScript: String?
             if let items = tab.savedSessionStorage, !items.isEmpty, let origin = Tab.webOrigin(of: url) {
                 let source = SavedWorkspacesStore.sessionStorageRestoreScript(items, origin: origin)
-                _ = try? await tab.cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5))
+                let reply = try? await tab.cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5))
+                restoreScript = reply?["identifier"] as? String
             }
             if tab.zoom != 1 { view.zoomLevel = Self.zoomLevel(for: tab.zoom) }
-            guard url != "about:blank", !url.isEmpty else { return }
-            tab.load(url)
-            _ = await tab.waitForLoad(timeout: .seconds(Self.defaultLoadSeconds))
+            if url != "about:blank", !url.isEmpty {
+                tab.load(url)
+                _ = await tab.waitForLoad(timeout: .seconds(Self.defaultLoadSeconds))
+            }
+            // The saved sessionStorage is for this first load alone. Left in, the script would run on every later
+            // document of the origin and bring back what a logout or the page itself cleared.
+            if let restoreScript {
+                _ = try? await tab.cdp.send("Page.removeScriptToEvaluateOnNewDocument", ["identifier": restoreScript], timeout: .seconds(5))
+            }
         }
         loadingTabs[tab.id] = task
         try await task.value
@@ -238,7 +246,8 @@ extension Browser {
 
     /// Closes tabs unused for `close-unused-days` of running time, unloads tabs idle for `unload-minutes` (a quarter
     /// of that under memory pressure), and freezes other hidden idle pages. The displayed tab, a tab waiting on the
-    /// person, and every tab of a workspace with a command running are left alone.
+    /// person, a tab that records a video (unloading would end the recording), and every tab of a workspace with a
+    /// command running are left alone.
     func sweep(underPressure: Bool) {
         guard !quitting else { return }
         let now = Date()
@@ -247,7 +256,7 @@ extension Browser {
         for workspace in model.workspaces where !workspace.isWorking {
             let config = effectiveConfig(for: workspace)
             for tab in workspace.tabs where !tab.isClosed && tab.dialog == nil && tab.askMessage == nil
-                && tab.loginChallenge == nil && loadingTabs[tab.id] == nil {
+                && tab.loginChallenge == nil && loadingTabs[tab.id] == nil && tab.recorder == nil {
                 let shown = windowSeen && tab.id == model.displayedTabID
                 if shown { continue }
                 if activeClock.isExpired(lastActiveAt: tab.lastActiveMark, closeUnusedDays: config.closeUnusedDays) {
