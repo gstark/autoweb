@@ -114,7 +114,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | **Files & state** | `upload`, `download`, `cookie`, `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
 | **Debugging & CDP** | `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
 | **Emulation & media** | `viewport get\|resize\|emulate`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |
-| **App & remote** | `ws list\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `mcp`, `serve`, `install`, `update` |
+| **App & remote** | `ws list\|status\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `mcp`, `serve`, `install`, `update` |
 
 ---
 

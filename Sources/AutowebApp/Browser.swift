@@ -261,6 +261,8 @@ final class Browser {
         case "tab close": return try await closeTab(request)
         case "ws list":
             return Response(ok: true, sections: [Section("Workspaces", workspaceLines(), format: .lines)])
+        case "ws status":
+            return try workspaceStatus(name: args.first)
         case "close": return Response(ok: true, sections: [.bare(await closeWorkspace(named: request.workspace))])
         case "ws close": return Response(ok: true, sections: [.bare(await closeWorkspace(named: args[0]))])
         case "ws close-all":
@@ -371,6 +373,69 @@ final class Browser {
             let current = workspace.currentTab.map { " " + $0.url + ($0.isUnloaded ? " (unloaded)" : "") } ?? ""
             return "- \(workspace.name): profile \(workspace.profileLabel), \(workspace.tabs.count) tab(s)\(current)"
         }.joined(separator: "\n")
+    }
+
+    private func workspaceStatus(name: String?) throws -> Response {
+        let targets: [Workspace]
+        if let name {
+            try WorkspaceName.validate(name)
+            guard let workspace = model.workspace(named: name) else {
+                throw Failure("no workspace named \(name)")
+            }
+            targets = [workspace]
+        } else {
+            targets = model.workspaces
+        }
+        let entries = targets.map(statusEntry(for:))
+        return Response(ok: true, sections: WorkspaceStatus.sections(for: entries, single: name != nil))
+    }
+
+    private func statusEntry(for workspace: Workspace) -> WorkspaceStatusEntry {
+        var unloadedTabs = 0
+        var frozenTabs = 0
+        var unreadConsoleErrors = 0
+        var failedRequests = 0
+        var lastCommandTab: Tab?
+
+        for tab in workspace.tabs {
+            if tab.isUnloaded { unloadedTabs += 1 }
+            // Read only already-loaded sessions; never wake an unloaded tab or thaw a frozen one.
+            if let session = tab.session {
+                if session.isFrozen { frozenTabs += 1 }
+                unreadConsoleErrors += session.unreadConsoleErrors
+                for req in session.networkRequests where req.errorText != nil || (req.status ?? 0) >= 400 {
+                    failedRequests += 1
+                }
+            }
+            if tab.lastCommand != nil {
+                let best = lastCommandTab?.lastCommandAt ?? .distantPast
+                let candidate = tab.lastCommandAt ?? .distantPast
+                if lastCommandTab == nil || candidate >= best {
+                    lastCommandTab = tab
+                }
+            }
+        }
+
+        let current = workspace.currentTab
+        let rawAsk = current?.askMessage ?? workspace.tabs.compactMap(\.askMessage).first
+        let workspaceSecrets = secrets[workspace.name] ?? []
+
+        let entry = WorkspaceStatusEntry(
+            name: workspace.name,
+            profile: workspace.profileLabel,
+            tabCount: workspace.tabs.count,
+            unloadedTabs: unloadedTabs,
+            frozenTabs: frozenTabs,
+            currentURL: current.flatMap { $0.url.isEmpty ? nil : $0.url },
+            currentTitle: current.flatMap { $0.title.isEmpty ? nil : $0.title },
+            isWorking: workspace.isWorking,
+            askQuestion: rawAsk,
+            unreadConsoleErrors: unreadConsoleErrors,
+            failedRequests: failedRequests,
+            lastCommand: lastCommandTab?.lastCommand,
+            lastCommandAt: lastCommandTab?.lastCommandAt.map(WorkspaceStatus.formatTimestamp)
+        )
+        return WorkspaceStatus.redact(entry, secrets: workspaceSecrets)
     }
 
     // MARK: Replies

@@ -171,6 +171,7 @@ enum CommandDescriptors {
         "close": immediate,
         "quit": immediate,
         "ws list": immediate,
+        "ws status": immediate,
         "ws close": immediate,
         "ws close-all": immediate,
         "profile list": immediate,

@@ -191,6 +191,68 @@ func runRuntimeSuite(_ args: SuiteArgs) {
         let list = cli.run("ws", "list").stdout
         return list.contains("no workspaces are open") ? nil : "ws list after close-all: \(list)"
     }())
+    check("ws-status", {
+        let empty = cli.run("ws", "status")
+        guard empty.status == 0, empty.stdout.contains("(no open workspaces)") else {
+            return "empty ws status: \(empty.status) \(empty.stdout) \(empty.stderr)"
+        }
+        let missing = cli.run("ws", "status", "nope")
+        guard missing.status != 0, missing.stderr.contains("no workspace named nope") else {
+            return "missing ws status: \(missing.status) \(missing.stdout) \(missing.stderr)"
+        }
+
+        let okOpen = cli.run("-w", "st-ok", "-p", "stprof", "open", at("/?b=stok"))
+        guard okOpen.status == 0 else { return "st-ok open: \(okOpen.stderr)" }
+        let errOpen = cli.run("-w", "st-err", "open", at("/status-err"))
+        guard errOpen.status == 0 else { return "st-err open: \(errOpen.stderr)" }
+        let waited = cli.run("-w", "st-err", "wait", "--text", "fetched")
+        guard waited.status == 0 else { return "st-err wait: \(waited.stderr)" }
+
+        let all = cli.run("ws", "status")
+        guard all.status == 0,
+              all.stdout.contains("- st-ok:"),
+              all.stdout.contains("profile stprof"),
+              all.stdout.contains("- st-err:"),
+              all.stdout.contains("console error"),
+              all.stdout.contains("failed request")
+        else {
+            return "ws status: \(all.status) \(all.stdout) \(all.stderr)"
+        }
+
+        let allJSON = cli.run("--json", "ws", "status")
+        guard allJSON.status == 0,
+              let allObj = try? JSONSerialization.jsonObject(with: Data(allJSON.stdout.utf8)) as? [String: Any],
+              allObj["ok"] as? Bool == true,
+              let lines = allObj["workspaces"] as? [String],
+              lines.count == 2,
+              lines.contains(where: { $0.contains("- st-ok:") && $0.contains("profile stprof") }),
+              lines.contains(where: { $0.contains("- st-err:") && $0.contains("console error") && $0.contains("failed request") })
+        else {
+            return "--json ws status: \(allJSON.status) \(allJSON.stdout) \(allJSON.stderr)"
+        }
+
+        let oneJSON = cli.run("--json", "ws", "status", "st-err")
+        guard oneJSON.status == 0,
+              let oneObj = try? JSONSerialization.jsonObject(with: Data(oneJSON.stdout.utf8)) as? [String: Any],
+              oneObj["ok"] as? Bool == true,
+              let ws = oneObj["workspace"] as? [String: String],
+              ws["name"] == "st-err",
+              ws["profile"] == "ephemeral",
+              ws["tabs"] == "1",
+              ws["unloaded tabs"] == "0",
+              ws["frozen tabs"] == "0",
+              (Int(ws["console errors"] ?? "") ?? 0) >= 1,
+              (Int(ws["failed requests"] ?? "") ?? 0) >= 1,
+              ws["last command"] == "wait",
+              !(ws["last command at"] ?? "").isEmpty
+        else {
+            return "--json ws status st-err: \(oneJSON.status) \(oneJSON.stdout) \(oneJSON.stderr)"
+        }
+
+        _ = cli.run("ws", "close", "st-ok")
+        _ = cli.run("ws", "close", "st-err")
+        return nil
+    }())
     ctx.sample("after-lifecycle")
 
     // MARK: One workspace runs its commands in order; others run alongside.
@@ -489,6 +551,15 @@ private func makeRuntimeOrigin() throws -> TestHTTPServer {
             return ("200 OK", "<!doctype html><title>slow \(id)</title>", htmlType)
         case "/popup":
             return ("200 OK", "<!doctype html><title>popup-opener</title><script>window.open('/?b=popup-child')</script>", htmlType)
+        case "/fail":
+            return ("500 Internal Server Error", "boom", "text/plain")
+        case "/status-err":
+            return ("200 OK", """
+                <!doctype html><title>status-err</title><body><script>
+                console.error('status boom');
+                fetch('/fail').then(function() { document.body.textContent = 'fetched'; });
+                </script></body>
+                """, htmlType)
         default:
             server?.record("\(now) get \(id)")
             return ("200 OK", "<!doctype html><title>origin \(id)</title>", htmlType)

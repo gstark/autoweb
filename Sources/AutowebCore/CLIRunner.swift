@@ -38,7 +38,7 @@ public protocol CLIFileBridge: AnyObject {
 /// secret binding, proxy password handling, file staging, the offline answer, the wait, redaction, caps and output.
 public enum CLIRunner {
     /// Commands that have nothing to do when the app is not running, so they never launch it.
-    static let offlineCommands: Set<String> = ["quit", "close", "ws close", "ws close-all", "ws list"]
+    static let offlineCommands: Set<String> = ["quit", "close", "ws close", "ws close-all", "ws list", "ws status"]
 
     public static func help(_ topic: [String]) -> Output.Rendered {
         do { return Output.Rendered(stdout: try CommandRegistry.help(topic) + "\n") } catch { return .failure("\(error)") }

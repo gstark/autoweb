@@ -34,6 +34,7 @@ autoweb -w fix-login close                          # when done; otherwise the w
 
 - Without `-p`, a workspace uses a fresh **ephemeral** profile in memory: cookies, logins and storage vanish on `close` or `quit`. Ephemeral profiles are extension-free by design.
 - With `-p <name>`, logins, cookies, localStorage, passkeys, proxies and installed MV3 extensions persist across runs and are shared concurrently by every workspace naming `-p <name>`.
+- `autoweb ws status [name]` prints a read-only health overview of one or all open workspaces (profile, active URL/title, working state, pending `ask`, unread console errors, failed network requests, unloaded/frozen tab counts, and last command) without waking unloaded tabs or waiting behind a busy workspace (`--json` for structured output).
 - `autoweb -w NAME config list` shows every setting (`autoplay`, `back-forward-cache`, `background-audio`, `images`, `unload`, `unload-minutes`, `close-unused-days`, `adblock`, `proxy`) and its source (`workspace > profile > global > default`).
 - Tabs left idle are frozen and unloaded after `unload-minutes` (default 30) to free memory; your next command reloads them transparently (keeping cookies, storage and history, but losing in-memory JS state). Use `config set unload off` if a workspace must stay live unseen.
 - Agent tabs are muted by default; `config set background-audio on` unmutes your workspace.

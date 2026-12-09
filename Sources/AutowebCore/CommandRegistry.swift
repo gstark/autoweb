@@ -205,6 +205,7 @@ public enum CommandRegistry {
         CommandSpec("tab select", "<index>", "switch to a tab", args: 1...1),
         CommandSpec("tab close", "[index]", "close a tab (default: the current one)", args: 0...1),
         CommandSpec("ws list", "the open workspaces"),
+        CommandSpec("ws status", "[name]", "health overview of one or all open workspaces (URL, errors, ask, unloaded tabs)", args: 0...1),
         CommandSpec("ws close", "<name>", "close a workspace", args: 1...1),
         CommandSpec("ws close-all", "close every workspace"),
         CommandSpec("profile list", "the named profiles"),
