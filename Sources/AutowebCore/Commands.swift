@@ -1,0 +1,409 @@
+/// The CLI's grammar: every command, every option, and the help built from them.
+///
+/// Command names. A flat verb is one word (`goto`). A noun-verb command is its words joined by single spaces, and that
+/// joined string is exactly what `Request.command` carries: `tab new`, `ws close-all`, `profile proxy set`. The app
+/// switches on these strings, so they never change once released.
+///
+/// Strictness. An unknown command, an unknown option, or an option passed to a command that does not read it fails with
+/// a pointer to help. Nothing is guessed: a near spelling (`key` for `keyup`) misleads an agent more than an error, and
+/// a dropped option (`fill e3 x --sumbit`) reports success without doing what was asked.
+
+public struct OptionSpec: Sendable {
+    public let name: String
+    public let short: String?
+    /// The value's placeholder in help; nil for a flag.
+    public let value: String?
+    public let summary: String
+
+    init(_ name: String, short: String? = nil, value: String? = nil, _ summary: String) {
+        (self.name, self.short, self.value, self.summary) = (name, short, value, summary)
+    }
+
+    var usage: String {
+        let long = "--\(name)" + (value.map { " <\($0)>" } ?? "")
+        return short.map { "\($0), \(long)" } ?? long
+    }
+}
+
+public struct CommandSpec: Sendable {
+    /// The canonical name, as sent in `Request.command`.
+    public let name: String
+    public let arguments: String
+    public let summary: String
+    public let minArgs: Int
+    /// nil for any number.
+    public let maxArgs: Int?
+    /// Options beyond the global ones.
+    public let options: [String]
+
+    /// A command that takes no arguments.
+    init(_ name: String, _ summary: String, options: [String] = []) {
+        self.init(name, "", summary, options: options)
+    }
+
+    init(_ name: String, _ arguments: String, _ summary: String, args: ClosedRange<Int>? = nil, atLeast: Int? = nil, options: [String] = []) {
+        self.name = name
+        self.arguments = arguments
+        self.summary = summary
+        self.minArgs = atLeast ?? args?.lowerBound ?? 0
+        self.maxArgs = atLeast == nil ? (args?.upperBound ?? 0) : nil
+        self.options = options
+    }
+
+    public var usage: String { arguments.isEmpty ? name : "\(name) \(arguments)" }
+}
+
+public enum CommandRegistry {
+    public static let globalOptions: [OptionSpec] = [
+        OptionSpec("workspace", short: "-w", value: "name", "the agent's set of tabs (default $AUTOWEB_WORKSPACE, else \"default\")"),
+        OptionSpec("profile", short: "-p", value: "name", "a named profile whose logins persist (default: a fresh one that keeps nothing)"),
+        OptionSpec("out", short: "-o", value: "path", "write the answer to a file instead of stdout; the CLI writes it, not the app"),
+        OptionSpec("raw", "print only the answer; notes and events go to stderr"),
+        OptionSpec("json", "print the reply as one JSON object: ok, error, then each section by name"),
+        OptionSpec("instant", "act at once instead of at human speed"),
+        OptionSpec("timeout", value: "seconds", "how long to wait for the app's answer"),
+        OptionSpec("help", short: "-h", "show help for the command"),
+    ]
+
+    public static let commandOptions: [OptionSpec] = [
+        OptionSpec("secret-cmd", value: "cmd", "read the secret from the first line a shell command prints (60 s limit)"),
+        OptionSpec("secret-file", value: "path", "read the secret from the first line of a file (4 KB limit)"),
+        OptionSpec("submit", "press Enter afterwards"),
+        OptionSpec("diff", "show only what changed since the last snapshot"),
+        OptionSpec("max-results", value: "n", "show at most n matches or entries"),
+        OptionSpec("full-page", "capture the whole page, not just the viewport"),
+        OptionSpec("text", value: "text", "wait until the page shows this text"),
+        OptionSpec("url", value: "text", "wait until the URL contains this text"),
+        OptionSpec("gone", "wait until the target disappears"),
+        OptionSpec("load", "wait until the page finishes loading"),
+        OptionSpec("filter", value: "text", "only requests whose URL contains this text"),
+        OptionSpec("domain", value: "domain", "only this domain and its subdomains"),
+        OptionSpec("path", value: "path", "the cookie path"),
+        OptionSpec("expires", value: "unix-seconds", "when the cookie expires (default: end of session)"),
+        OptionSpec("http-only", "hide the cookie from page scripts"),
+        OptionSpec("secure", "send the cookie over HTTPS only"),
+        OptionSpec("same-site", value: "Strict|Lax|None", "the cookie's SameSite policy"),
+    ]
+
+    static let secretOptions = ["secret-cmd", "secret-file"]
+
+    public static let commands: [CommandSpec] = [
+        CommandSpec("open", "[url]", "start the workspace, with -p to reuse a named profile's logins", args: 0...1),
+        CommandSpec("goto", "<url>", "load a URL in the current tab", args: 1...1),
+        CommandSpec("back", "go back in the tab's history"),
+        CommandSpec("forward", "go forward in the tab's history"),
+        CommandSpec("reload", "reload the current page"),
+        CommandSpec("history", "the tab's back-forward list", options: ["max-results"]),
+        CommandSpec("snapshot", "[target]", "the page (or one element) as a tree with [ref=eN] handles", args: 0...1, options: ["diff"]),
+        CommandSpec("find", "<text>", "snapshot lines containing text, with the lines around them", args: 1...1, options: ["max-results"]),
+        CommandSpec("markdown", "[target]", "the page's readable text as markdown", args: 0...1),
+        CommandSpec("eval", "<script>", "run JavaScript in the page and print the result (alias: js)", args: 1...1),
+        CommandSpec("click", "<target>", "click an element", args: 1...1),
+        CommandSpec("check", "<target>", "check a checkbox or radio button", args: 1...1),
+        CommandSpec("uncheck", "<target>", "uncheck a checkbox", args: 1...1),
+        CommandSpec("hover", "<target>", "move the pointer over an element", args: 1...1),
+        CommandSpec("drag", "<from> <to>", "drag one element onto another", args: 2...2),
+        CommandSpec("fill", "<target> <text>", "replace a field's text; --secret-cmd or --secret-file instead of text",
+                    args: 2...2, options: ["submit"] + secretOptions),
+        CommandSpec("select", "<target> <value>...", "choose options in a <select>", atLeast: 2),
+        CommandSpec("type", "<text>", "type text into the focused element", args: 1...1, options: ["submit"]),
+        CommandSpec("press", "<key>", "press a key or chord, such as Enter or Meta+a", args: 1...1),
+        CommandSpec("scroll", "<target> | <dx> <dy>", "scroll an element into view, or the page by pixels", args: 1...2),
+        CommandSpec("highlight", "<target>", "outline an element so a person can see it", args: 1...1),
+        CommandSpec("wait", "[target | ms]", "wait for an element, a pause, or --text, --url, --gone, --load", args: 0...1,
+                    options: ["text", "url", "gone", "load"]),
+        CommandSpec("upload", "<target> <file>...", "set files on a file input", atLeast: 2),
+        CommandSpec("download", "<target>", "click a link and save what it downloads (-o names the file)", args: 1...1),
+        CommandSpec("screenshot", "[target]", "save a PNG of the page or one element (-o names the file)", args: 0...1, options: ["full-page"]),
+        CommandSpec("pdf", "save the page as PDF (-o names the file)"),
+        CommandSpec("ask", "<question>", "ask the person at the browser and wait for the answer", args: 1...1),
+        CommandSpec("show", "show the workspace's window without taking focus"),
+        CommandSpec("close", "close the workspace and its tabs"),
+        CommandSpec("quit", "quit Autoweb"),
+        CommandSpec("version", "print the CLI's and the running app's versions"),
+        CommandSpec("help", "[command]", "show help", args: 0...3),
+
+        CommandSpec("mouse move", "<x> <y>", "move the pointer to viewport coordinates", args: 2...2),
+        CommandSpec("mouse down", "[button]", "press a mouse button (left, right, middle)", args: 0...1),
+        CommandSpec("mouse up", "[button]", "release a mouse button", args: 0...1),
+        CommandSpec("mouse click", "<x> <y>", "click at viewport coordinates", args: 2...2),
+        CommandSpec("mouse wheel", "<dx> <dy>", "scroll the wheel by pixels", args: 2...2),
+        CommandSpec("key down", "<key>", "hold a key down", args: 1...1),
+        CommandSpec("key up", "<key>", "release a key", args: 1...1),
+        CommandSpec("key press", "<key>", "press and release a key", args: 1...1),
+        CommandSpec("tab list", "the workspace's tabs"),
+        CommandSpec("tab new", "[url]", "open a tab", args: 0...1),
+        CommandSpec("tab select", "<index>", "switch to a tab", args: 1...1),
+        CommandSpec("tab close", "[index]", "close a tab (default: the current one)", args: 0...1),
+        CommandSpec("ws list", "the open workspaces"),
+        CommandSpec("ws close", "<name>", "close a workspace", args: 1...1),
+        CommandSpec("ws close-all", "close every workspace"),
+        CommandSpec("profile list", "the named profiles"),
+        CommandSpec("profile delete", "<name>", "delete a named profile and its data", args: 1...1),
+        CommandSpec("profile proxy set", "<name> <url>", "route a profile through socks5://, http:// or https://host:port",
+                    args: 2...2, options: secretOptions),
+        CommandSpec("profile proxy unset", "<name>", "remove a profile's proxy", args: 1...1),
+        CommandSpec("cdp url", "the DevTools endpoint for Playwright's connectOverCDP"),
+        CommandSpec("cdp targets", "the DevTools targets of the workspace"),
+        CommandSpec("ext list", "the profile's extensions"),
+        CommandSpec("ext load", "<path>", "load an unpacked extension into the profile", args: 1...1),
+        CommandSpec("ext remove", "<id>", "remove an extension from the profile", args: 1...1),
+        CommandSpec("net list", "the tab's network requests", options: ["filter"]),
+        CommandSpec("net get", "<id>", "one request with headers and body", args: 1...1),
+        CommandSpec("net clear", "forget the recorded requests"),
+        CommandSpec("console list", "the tab's console messages"),
+        CommandSpec("console clear", "forget the recorded console messages"),
+        CommandSpec("cookie list", "the profile's cookies", options: ["domain"]),
+        CommandSpec("cookie set", "<name> <value>", "set a cookie", args: 2...2,
+                    options: ["domain", "path", "expires", "http-only", "secure", "same-site"]),
+        CommandSpec("cookie delete", "<name>", "delete a cookie", args: 1...1, options: ["domain", "path"]),
+        CommandSpec("cookie clear", "delete cookies", options: ["domain"]),
+        CommandSpec("state save", "[file]", "save cookies and localStorage as Playwright storage state", args: 0...1),
+        CommandSpec("state load", "<file>", "load Playwright storage state", args: 1...1),
+        CommandSpec("dialog accept", "[text]", "accept the open dialog, answering a prompt with text", args: 0...1),
+        CommandSpec("dialog dismiss", "dismiss the open dialog"),
+        CommandSpec("dialog status", "describe the open dialog, if any"),
+        CommandSpec("viewport get", "the tab's viewport size"),
+        CommandSpec("viewport set", "<width> <height>", "resize the tab's viewport", args: 2...2),
+    ]
+
+    static let aliases = ["js": "eval"]
+    static let groupSummaries: [String: String] = [
+        "mouse": "pointer actions at viewport coordinates",
+        "key": "low-level keyboard actions",
+        "tab": "the workspace's tabs",
+        "ws": "workspaces",
+        "profile": "named profiles: logins and storage that persist",
+        "profile proxy": "a named profile's proxy",
+        "cdp": "Chrome DevTools Protocol access",
+        "ext": "Chrome extensions",
+        "net": "recorded network requests",
+        "console": "recorded console messages",
+        "cookie": "the profile's cookies",
+        "state": "Playwright storage state",
+        "dialog": "JavaScript dialogs",
+        "viewport": "the tab's viewport",
+    ]
+
+    static let byName = Dictionary(uniqueKeysWithValues: commands.map { ($0.name, $0) })
+    static let optionsByName = Dictionary(uniqueKeysWithValues: (globalOptions + commandOptions).map { ($0.name, $0) })
+    static let optionsByShort = Dictionary(uniqueKeysWithValues: globalOptions.compactMap { o in o.short.map { ($0, o) } })
+
+    public static var flatVerbs: [String] { commands.map(\.name).filter { !$0.contains(" ") } }
+    /// Top-level nouns, in registry order.
+    public static var nouns: [String] {
+        var seen: [String] = []
+        for spec in commands where spec.name.contains(" ") {
+            let noun = String(spec.name.prefix { $0 != " " })
+            if !seen.contains(noun) { seen.append(noun) }
+        }
+        return seen
+    }
+
+    /// The words after `group` that continue a command name: `tab` gives list, new, select, close.
+    static func verbs(of group: String) -> [String] {
+        var seen: [String] = []
+        for spec in commands where spec.name.hasPrefix(group + " ") {
+            let verb = String(spec.name.dropFirst(group.count + 1).prefix { $0 != " " })
+            if !seen.contains(verb) { seen.append(verb) }
+        }
+        return seen
+    }
+
+    static func isGroup(_ words: String) -> Bool { !verbs(of: words).isEmpty }
+
+    /// The command named by the leading words, and how many words it used.
+    static func resolve(_ words: [String]) throws -> (spec: CommandSpec, used: Int) {
+        guard let first = words.first else { throw Failure("missing command; run autoweb help") }
+        var name = aliases[first] ?? first
+        var used = 1
+        while true {
+            if let spec = byName[name] { return (spec, used) }
+            guard isGroup(name) else {
+                if used == 1 { throw unknownCommand(first) }
+                let group = words.prefix(used - 1).joined(separator: " ")
+                throw Failure("unknown \(group) command '\(words[used - 1])'; \(group) takes \(verbs(of: group).joined(separator: ", "))")
+            }
+            guard used < words.count else {
+                throw Failure("\(name) needs a command: \(verbs(of: name).joined(separator: ", ")); run autoweb help \(name)")
+            }
+            name += " " + words[used]
+            used += 1
+        }
+    }
+
+    public static func unknownCommand(_ name: String) -> Failure { Failure("unknown command '\(name)'; run autoweb help") }
+
+    /// The whole usage: global options, flat verbs and noun groups.
+    public static func overview() -> String {
+        func rows(_ pairs: [(String, String)]) -> [String] {
+            let width = (pairs.map(\.0.count).max() ?? 0) + 2
+            return pairs.map { "  " + $0.0.padding(toLength: width, withPad: " ", startingAt: 0) + $0.1 }
+        }
+        var lines = [
+            "autoweb \(Autoweb.version): drive Autoweb's Chromium browser from the shell. The app never takes focus.",
+            "",
+            "usage: autoweb [options] <command> [args]",
+            "       autoweb [options] <noun> <verb> [args]",
+            "",
+            "Targets: a snapshot ref (e12), role=button[name=\"Save\"], text=Save, or CSS.",
+            "",
+            "Options:",
+        ]
+        lines += rows(globalOptions.map { ($0.usage, $0.summary) })
+        lines += ["", "Commands:"]
+        lines += rows(commands.filter { !$0.name.contains(" ") }.map { ($0.usage, $0.summary) })
+        lines += ["", "Groups (autoweb help <noun> lists the verbs):"]
+        lines += rows(nouns.map { ("\($0) " + verbs(of: $0).joined(separator: "|"), groupSummaries[$0] ?? "") })
+        lines += [
+            "",
+            "`--` ends options, so text that starts with dashes can follow: autoweb type -- --verbose",
+            "Environment: AUTOWEB_ROOT=DIR runs a separate instance that keeps everything in DIR; AUTOWEB_APP points at Autoweb.app",
+        ]
+        return lines.joined(separator: "\n")
+    }
+
+    /// Help for a command (`goto`, `tab new`) or a group (`profile`, `profile proxy`).
+    public static func help(_ topic: [String]) throws -> String {
+        guard !topic.isEmpty else { return overview() }
+        let name = ([aliases[topic[0]] ?? topic[0]] + topic.dropFirst()).joined(separator: " ")
+        if let spec = byName[name] {
+            var lines = ["usage: autoweb \(spec.usage)", "  \(spec.summary)"]
+            if !spec.options.isEmpty {
+                lines += ["", "Options:"] + spec.options.compactMap { optionsByName[$0] }.map { "  \($0.usage)  \($0.summary)" }
+            }
+            lines += ["", "Global options (-w, -p, -o, --raw, --json, --instant, --timeout): autoweb help"]
+            return lines.joined(separator: "\n")
+        }
+        if isGroup(name) {
+            let specs = commands.filter { $0.name.hasPrefix(name + " ") }
+            let width = (specs.map(\.usage.count).max() ?? 0) + 2
+            return (["autoweb \(name): \(groupSummaries[name] ?? "")", ""]
+                + specs.map { "  " + $0.usage.padding(toLength: width, withPad: " ", startingAt: 0) + $0.summary }
+                + ["", "autoweb help \(name) <verb> shows one command's options."]).joined(separator: "\n")
+        }
+        _ = try resolve(topic)  // throws the same error a mistyped command would
+        throw unknownCommand(topic[0])
+    }
+}
+
+/// A parsed command line, ready to become a `Request`.
+public struct Invocation: Equatable, Sendable {
+    public var command: String
+    public var args: [String]
+    /// Command-specific options, flags as "".
+    public var options: [String: String]
+    public var workspace: String?
+    public var profile: String?
+    public var out: String?
+    public var raw = false
+    public var json = false
+    public var instant = false
+    public var timeout: Int?
+    public var secretCommand: String?
+    public var secretFile: String?
+
+    public init(command: String, args: [String] = [], options: [String: String] = [:]) {
+        (self.command, self.args, self.options) = (command, args, options)
+    }
+
+    /// The request the app receives. Output shape (`--raw`, `--json`, `-o`) stays in the CLI; `--instant` changes how
+    /// the app acts, so it travels.
+    public func request(defaultWorkspace: String) -> Request {
+        var options = self.options
+        if instant { options["instant"] = "" }
+        return Request(workspace: workspace ?? defaultWorkspace, profile: profile, command: command, args: args, options: options, timeout: timeout)
+    }
+}
+
+public enum ParsedInvocation: Equatable, Sendable {
+    /// Help on these topic words; empty for the overview.
+    case help([String])
+    case run(Invocation)
+}
+
+public enum CLIParser {
+    public static func parse(_ argv: [String]) throws -> ParsedInvocation {
+        var positional: [String] = []
+        var given: [String: String] = [:]
+        var input = argv[...]
+        while let arg = input.popFirst() {
+            if arg == "--" {
+                positional += input
+                break
+            }
+            if let option = CommandRegistry.optionsByShort[arg] {
+                if option.value == nil {
+                    given[option.name] = ""
+                } else {
+                    guard let value = input.popFirst() else { throw Failure("\(arg) needs a value") }
+                    given[option.name] = value
+                }
+            } else if arg.hasPrefix("--") {
+                let parts = arg.dropFirst(2).split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                guard let option = CommandRegistry.optionsByName[parts[0]] else {
+                    throw Failure("unknown option --\(parts[0]); run autoweb help. Text that starts with dashes goes after --: autoweb type -- --\(parts[0])")
+                }
+                if option.value == nil {
+                    guard parts.count == 1 else { throw Failure("--\(option.name) takes no value") }
+                    given[option.name] = ""
+                } else if parts.count == 2 {
+                    given[option.name] = parts[1]
+                } else {
+                    guard let value = input.popFirst() else { throw Failure("--\(option.name) needs a value") }
+                    given[option.name] = value
+                }
+            } else if arg.count > 1, arg.hasPrefix("-"), Double(arg) == nil {
+                throw Failure("unknown option \(arg); run autoweb help")
+            } else {
+                positional.append(arg)
+            }
+        }
+
+        if positional.first == "help" { return .help(Array(positional.dropFirst())) }
+        guard !positional.isEmpty else { return .help([]) }
+        if given["help"] != nil {
+            let words = (try? CommandRegistry.resolve(positional)).map { $0.spec.name.split(separator: " ").map(String.init) } ?? positional
+            return .help(words)
+        }
+
+        let (spec, used) = try CommandRegistry.resolve(positional)
+        var invocation = Invocation(command: spec.name, args: Array(positional.dropFirst(used)))
+        let globals = Set(CommandRegistry.globalOptions.map(\.name))
+        for (name, value) in given.sorted(by: { $0.key < $1.key }) {
+            switch name {
+            case "workspace": invocation.workspace = value
+            case "profile": invocation.profile = value
+            case "out": invocation.out = value
+            case "raw": invocation.raw = true
+            case "json": invocation.json = true
+            case "instant": invocation.instant = true
+            case "timeout":
+                guard let seconds = Int(value), seconds > 0 else { throw Failure("--timeout must be a whole number of seconds above 0") }
+                invocation.timeout = seconds
+            default:
+                guard !globals.contains(name), spec.options.contains(name) else {
+                    throw Failure("\(spec.name) does not take --\(name); run autoweb help \(spec.name)")
+                }
+                switch name {
+                case "secret-cmd": invocation.secretCommand = value
+                case "secret-file": invocation.secretFile = value
+                default: invocation.options[name] = value
+                }
+            }
+        }
+        if invocation.raw && invocation.json { throw Failure("use --raw or --json, not both") }
+        if invocation.secretCommand != nil && invocation.secretFile != nil { throw Failure("use --secret-cmd or --secret-file, not both") }
+
+        var minArgs = spec.minArgs, maxArgs = spec.maxArgs
+        // The secret takes the place of fill's text.
+        if spec.name == "fill", invocation.secretCommand != nil || invocation.secretFile != nil {
+            guard invocation.args.count == 1 else { throw Failure("use: autoweb fill <target> --secret-cmd CMD | --secret-file PATH (no text)") }
+            (minArgs, maxArgs) = (1, 1)
+        }
+        guard invocation.args.count >= minArgs, maxArgs.map({ invocation.args.count <= $0 }) ?? true else {
+            throw Failure("usage: autoweb \(spec.usage)")
+        }
+        return .run(invocation)
+    }
+}

@@ -1,0 +1,91 @@
+import Foundation
+
+/// One JSON line per command, for debugging autoweb itself. It must never hold a value that an agent typed, filled or
+/// evaluated, a query string (magic links and OAuth codes live there), a cookie value, an auth header or a proxy password.
+public enum CommandLog {
+    /// Commands whose arguments are text the agent supplied, with how many leading arguments are safe to keep
+    /// (`fill e3 <text>` keeps its target).
+    static let textCommands: [String: Int] = [
+        "type": 0, "eval": 0, "fill": 1, "select": 1, "dialog accept": 0, "cookie set": 1, "state load": 0, "key press": 1,
+    ]
+    /// Commands whose first argument is an address, so a query is cut even without a scheme.
+    static let urlCommands: Set<String> = ["open", "goto", "tab new"]
+    /// Options logged with their value; any other is logged as present only.
+    static let shownOptions: Set<String> = ["timeout", "text", "url", "max-results", "filter", "domain", "path", "out"]
+
+    public static func line(_ request: Request, ok: Bool, error: String?, at time: Date, seconds: Double) -> String {
+        let kept = textCommands[request.command].map { min($0, request.args.count) } ?? request.args.count
+        var replacements: [(raw: String, clean: String)] = []
+        var args = request.args.prefix(kept).enumerated().map { index, raw in
+            let clean = withoutSecrets(raw, isAddress: urlCommands.contains(request.command) && index == 0)
+            if clean != raw { replacements.append((raw, clean)) }
+            return clean
+        }
+        if request.args.count > kept {
+            args.append(SecretRedactor.mask)
+            for raw in request.args.dropFirst(kept) where !raw.isEmpty { replacements.append((raw, SecretRedactor.mask)) }
+        }
+        var entry: [String: Any] = [
+            "time": time.formatted(.iso8601),
+            "workspace": request.workspace,
+            "command": request.command,
+            "args": args,
+            "ms": Int(seconds * 1000),
+            "ok": ok,
+        ]
+        if let profile = request.profile { entry["profile"] = profile }
+        if !request.options.isEmpty {
+            entry["options"] = request.options.reduce(into: [String: String]()) { shown, option in
+                if option.value.isEmpty || shownOptions.contains(option.key) {
+                    shown[option.key] = withoutSecrets(option.value, isAddress: option.key == "url")
+                } else {
+                    shown[option.key] = SecretRedactor.mask
+                    replacements.append((option.value, SecretRedactor.mask))
+                }
+            }
+        }
+        if !ok, let error {
+            var line = error.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+            // A page can echo a rejected value back ("no option hunter2"): hide the longest first.
+            for pair in replacements.sorted(by: { $0.raw.count > $1.raw.count }) {
+                line = line.replacingOccurrences(of: pair.raw, with: pair.clean)
+            }
+            entry["error"] = scrub(line)
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static let headerPattern = try! NSRegularExpression(
+        pattern: #"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)(\s*:\s*).*$"#, options: [.anchorsMatchLines])
+    private static let fieldPattern = try! NSRegularExpression(
+        pattern: #"(?i)\b(token|access_token|refresh_token|id_token|code|password|passwd|pwd|secret|api_key|apikey|key|sid|session)=[^&\s;#]+"#)
+    private static let userinfoPattern = try! NSRegularExpression(pattern: #"://([^:/@\s]*):([^@/\s]+)@"#)
+    private static let noOptionPattern = try! NSRegularExpression(pattern: #"no option \S+"#)
+
+    /// Hides header values, credential-looking query and form fields, and URL passwords in free text such as an error.
+    public static func scrub(_ text: String) -> String {
+        var out = text
+        func replace(_ pattern: NSRegularExpression, _ template: String) {
+            out = pattern.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: template)
+        }
+        replace(headerPattern, "$1$2" + SecretRedactor.mask)
+        replace(fieldPattern, "$1=" + SecretRedactor.mask)
+        replace(userinfoPattern, "://$1:" + SecretRedactor.mask + "@")
+        replace(noOptionPattern, "no option " + SecretRedactor.mask)
+        return out
+    }
+
+    /// A URL keeps its scheme, host and path; its password and its query or fragment go.
+    static func withoutSecrets(_ text: String, isAddress: Bool) -> String {
+        let hasScheme = text.contains("://")
+        guard hasScheme || isAddress else { return text }
+        var out = text
+        if hasScheme {
+            out = userinfoPattern.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out),
+                                                           withTemplate: "://$1:" + SecretRedactor.mask + "@")
+        }
+        if let cut = out.firstIndex(where: { $0 == "?" || $0 == "#" }) { out = String(out[..<cut]) + "?…" }
+        return out
+    }
+}

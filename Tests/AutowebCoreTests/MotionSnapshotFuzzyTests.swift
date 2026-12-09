@@ -1,0 +1,119 @@
+import CoreGraphics
+import Foundation
+import Testing
+import AutowebCore
+
+@Test func seededMotionRepeatsExactly() {
+    var a = Motion(seed: 42), b = Motion(seed: 42)
+    let pa = a.path(from: .zero, to: CGPoint(x: 400, y: 300), targetSize: 40)
+    let pb = b.path(from: .zero, to: CGPoint(x: 400, y: 300), targetSize: 40)
+    #expect(pa.map(\.point) == pb.map(\.point))
+    #expect(pa.map(\.pause) == pb.map(\.pause))
+}
+
+@Test func pathEndsExactlyOnTargetWithSixtyHertzSteps() {
+    var motion = Motion(seed: 7)
+    let target = CGPoint(x: 512, y: 384)
+    let path = motion.path(from: CGPoint(x: 10, y: 10), to: target, targetSize: 30)
+    #expect(path.last?.point == target)
+    #expect(path.count > 5)
+    let total = path.map(\.pause).reduce(0, +)
+    #expect(total > 0.15 && total < 2)
+    // A human curve never jumps: no step is more than a third of the whole distance.
+    let distance = hypot(target.x - 10, target.y - 10)
+    var previous = CGPoint(x: 10, y: 10)
+    for step in path {
+        #expect(hypot(step.point.x - previous.x, step.point.y - previous.y) < distance / 3)
+        previous = step.point
+    }
+}
+
+@Test func tinyMovesAreOneStep() {
+    var motion = Motion(seed: 1)
+    let path = motion.path(from: CGPoint(x: 5, y: 5), to: CGPoint(x: 5.2, y: 5), targetSize: 20)
+    #expect(path.count == 1)
+}
+
+@Test func aimStaysInsideTheTarget() {
+    var motion = Motion(seed: 3)
+    for _ in 0..<500 {
+        let p = motion.aim(center: CGPoint(x: 100, y: 50), size: CGSize(width: 60, height: 20))
+        #expect(abs(p.x - 100) <= 24 && abs(p.y - 50) <= 8)
+    }
+}
+
+@Test func timingsStayInHumanBounds() {
+    var motion = Motion(seed: 9)
+    for _ in 0..<500 {
+        let key = motion.keyDelay(after: "a", next: "b")
+        #expect(key >= 0.06 && key <= 2)
+        let hold = motion.keyHold()
+        #expect(hold >= 0.06 && hold <= 0.2)
+        let dwell = motion.dwell()
+        #expect(dwell >= 0.04 && dwell <= 1)
+    }
+    let ticks = motion.wheelTicks(-500)
+    #expect(abs(ticks.map(\.delta).reduce(0, +) + 500) < 1e-9)
+    #expect(ticks.allSatisfy { $0.delta < 0 })
+}
+
+@Test func snapshotDiffShowsChangesUnderTheirParents() {
+    let old = """
+    - main
+      - heading "Cart" [level=1]
+      - list
+        - listitem "Apple"
+      - button "Checkout" [ref=e5]
+    """
+    let new = """
+    - main
+      - heading "Cart" [level=1]
+      - list
+        - listitem "Apple"
+        - listitem "Pear"
+      - button "Checkout" [ref=e5] [focused]
+    """
+    #expect(Snapshot.diff(from: old, to: new) == "  - main\n    - list\n+     - listitem \"Pear\"")
+    #expect(Snapshot.diff(from: old, to: old) == nil)
+    #expect(Snapshot.diff(from: "", to: "- a") == "+ - a")
+}
+
+@Test func snapshotFindKeepsMatchesWithAncestorsAndFollowers() throws {
+    let tree = """
+    - main
+      - form "Login"
+        - heading "Sign in"
+        - textbox "Email" [ref=e3]
+        - button "Go" [ref=e4]
+      - footer
+        - link "Help" [ref=e9]
+    """
+    let found = try #require(Snapshot.find("sign", in: tree, max: 10, after: 1))
+    #expect(found.matches == 1)
+    #expect(found.tree == "- main\n  - form \"Login\"\n    - heading \"Sign in\"\n    - textbox \"Email\" [ref=e3]")
+    #expect(Snapshot.find("nothing", in: tree, max: 10) == nil)
+    let capped = try #require(Snapshot.find("\"", in: tree, max: 1, after: 0))
+    #expect(capped.tree.hasSuffix("- (4 more; --max-results to see them)"))
+}
+
+@Test func snapshotRefLabel() {
+    let line: Substring = "  - button \"Save\" [ref=e12]"
+    #expect(Snapshot.refLabel(line)?.label == "button \"Save\"")
+    #expect(Snapshot.refLabel(line)?.ref == "e12")
+    #expect(Snapshot.refLabel("- text \"see [ref=e3]\"") == nil)
+    #expect(Snapshot.refLabel("- heading \"T\" [level=2] [ref=e7]")?.ref == "e7")
+}
+
+@Test func fuzzyMatchesWordsInOrder() {
+    #expect(Fuzzy.score("gh", "logging github") != nil)
+    #expect(Fuzzy.score("xyz", "github") == nil)
+    // Each word matches on its own; letters within a word must keep their order.
+    #expect(Fuzzy.score("hub git", "github") != nil)
+    #expect(Fuzzy.score("buh", "github") == nil)
+    #expect(Fuzzy.rank("gh", ["logging", "GitHub", "graph"]) == [1, 2])
+    #expect(Fuzzy.rank("", ["a", "b"]) == [0, 1])
+    // Starts of words beat letters in the middle.
+    #expect(Fuzzy.score("sb", "Save Button")! > Fuzzy.score("sb", "subscribe")!)
+    #expect(Fuzzy.step(0, by: -1, count: 3) == 2)
+    #expect(Fuzzy.step(2, by: 1, count: 3) == 0)
+}
