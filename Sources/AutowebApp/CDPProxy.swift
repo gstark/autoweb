@@ -32,6 +32,8 @@ final class CDPProxy: @unchecked Sendable {
     private let stateFile: URL
     private let lock = NSLock()
     private var browserPathValue: String?
+    private var learnTask: Task<Void, Never>?
+    private var stopped = false
     private var connections: [ObjectIdentifier: NWConnection] = [:]
 
     private static let session: URLSession = {
@@ -43,18 +45,21 @@ final class CDPProxy: @unchecked Sendable {
     }()
 
     /// Methods answered with `{}` without reaching Chrome.
-    static let noOps: Set<String> = ["Page.bringToFront", "Target.activateTarget"]
+    static var noOps: Set<String> { CDPMethodPolicy.noOps }
     /// Methods answered with an error without reaching Chrome.
-    static let refused: [String: String] = [
-        "Target.createTarget": "Autoweb opens tabs itself: use autoweb tab new, then find the page in /json/list",
-        "Browser.close": "Autoweb owns its browser: disconnect instead, or run autoweb quit",
-    ]
+    static var refused: [String: String] { CDPMethodPolicy.refused }
 
     /// `/devtools/browser/<id>` once CEF has answered `/json/version`.
     var browserPath: String? {
         lock.lock()
         defer { lock.unlock() }
         return browserPathValue
+    }
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
     }
 
     var url: String { "http://127.0.0.1:\(port)" }
@@ -76,7 +81,8 @@ final class CDPProxy: @unchecked Sendable {
         try proxy.listen()
         try proxy.writeState()
         // CEF opens its port while it starts; the browser's WebSocket path is known only once it answers.
-        Task.detached { await proxy.learnBrowserPath() }
+        let task = Task.detached { await proxy.learnBrowserPath() }
+        proxy.setLearnTask(task)
         return proxy
     }
 
@@ -100,52 +106,99 @@ final class CDPProxy: @unchecked Sendable {
     }
 
     func stop() {
-        listener.cancel()
         lock.lock()
+        stopped = true
+        let task = learnTask
+        learnTask = nil
         let open = Array(connections.values)
         connections = [:]
         lock.unlock()
+        task?.cancel()
+        listener.cancel()
         open.forEach { $0.cancel() }
         unlink(stateFile.path)
     }
 
     // MARK: Startup
 
+    private func setLearnTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        learnTask = task
+        lock.unlock()
+    }
+
     private func listen() throws {
         let ready = DispatchSemaphore(value: 0)
+        let stateLock = NSLock()
         var failure: Error?
+        var signalled = false
         listener.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                ready.signal()
+                stateLock.lock()
+                let shouldSignal = !signalled
+                signalled = true
+                stateLock.unlock()
+                if shouldSignal { ready.signal() }
             case .failed(let error):
-                failure = error
-                ready.signal()
+                stateLock.lock()
+                let shouldSignal = !signalled
+                if shouldSignal {
+                    failure = error
+                    signalled = true
+                }
+                stateLock.unlock()
+                if shouldSignal { ready.signal() }
             default:
                 break
             }
         }
         listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
         listener.start(queue: queue)
-        guard ready.wait(timeout: .now() + 5) == .success else { throw Failure("the CDP proxy did not start within 5 s") }
-        if let failure { throw Failure("the CDP proxy could not listen: \(failure)") }
-        guard let port = listener.port?.rawValue else { throw Failure("the CDP proxy has no port") }
+        guard ready.wait(timeout: .now() + 5) == .success else {
+            listener.stateUpdateHandler = nil
+            listener.cancel()
+            throw Failure("the CDP proxy did not start within 5 s")
+        }
+        stateLock.lock()
+        let listenFailure = failure
+        stateLock.unlock()
+        if let listenFailure {
+            listener.stateUpdateHandler = nil
+            listener.cancel()
+            throw Failure("the CDP proxy could not listen: \(listenFailure)")
+        }
+        guard let port = listener.port?.rawValue else {
+            listener.stateUpdateHandler = nil
+            listener.cancel()
+            throw Failure("the CDP proxy has no port")
+        }
         self.port = Int(port)
         listener.stateUpdateHandler = nil
     }
 
     private func writeState() throws {
+        // Serialize against stop() so a late background write can never resurrect cdp.json after unlink.
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped else { return }
         var state: [String: Any] = ["port": port, "url": url]
-        if let ws = browserWebSocketURL { state["wsUrl"] = ws }
+        if let path = browserPathValue { state["wsUrl"] = "ws://127.0.0.1:\(port)\(path)" }
         let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys, .withoutEscapingSlashes])
         try PrivateFile.write(data, toPath: stateFile.path)
     }
 
     private func learnBrowserPath() async {
         let deadline = Date().addingTimeInterval(30)
-        while Date() < deadline {
+        while Date() < deadline, !isStopped, !Task.isCancelled {
             if let version = try? await upstreamJSON("/json/version") as? [String: Any],
                let ws = version["webSocketDebuggerUrl"] as? String, let path = URLComponents(string: ws)?.path {
+                guard !isStopped, !Task.isCancelled else { return }
                 setBrowserPath(path)
                 try? writeState()
                 return
@@ -183,29 +236,56 @@ final class CDPProxy: @unchecked Sendable {
             }
         }
         connection.start(queue: queue)
-        readHead(connection, buffer: Data()) { [weak self] head, rest in
+        readHead(connection) { [weak self] head, rest in
             guard let self else { return connection.cancel() }
             guard let head else { return connection.cancel() }
             self.route(head, rest: rest, on: connection)
         }
     }
 
-    /// Reads up to the blank line that ends an HTTP head, 64 KB at most.
-    private func readHead(_ connection: NWConnection, buffer: Data, _ done: @escaping (HTTPHead?, Data) -> Void) {
+    /// Reads up to the blank line that ends an HTTP head, 64 KB at most, within 10 s so a stalled loopback client
+    /// cannot hold an NWConnection open forever.
+    private func readHead(_ connection: NWConnection, _ done: @escaping (CDPHTTPHead?, Data) -> Void) {
+        var finished = false
+        var timeout: DispatchWorkItem?
+        let finish: (CDPHTTPHead?, Data) -> Void = { head, rest in
+            guard !finished else { return }
+            finished = true
+            timeout?.cancel()
+            timeout = nil
+            done(head, rest)
+        }
+        let work = DispatchWorkItem {
+            // Both this timer and NWConnection's receive callbacks run serially on `queue`.
+            finish(nil, Data())
+        }
+        timeout = work
+        queue.asyncAfter(deadline: .now() + 10, execute: work)
+        readHeadChunk(connection, buffer: Data(), isFinished: { finished }, finish: finish)
+    }
+
+    private func readHeadChunk(
+        _ connection: NWConnection,
+        buffer: Data,
+        isFinished: @escaping () -> Bool,
+        finish: @escaping (CDPHTTPHead?, Data) -> Void
+    ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard !isFinished() else { return }
             var buffer = buffer
             if let data { buffer.append(data) }
             if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
-                let head = HTTPHead(String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self))
-                return done(head, Data(buffer[end.upperBound...]))
+                let head = CDPHTTPHead(String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self))
+                return finish(head, Data(buffer[end.upperBound...]))
             }
-            if error != nil || isComplete || buffer.count > 65536 { return done(nil, Data()) }
-            self?.readHead(connection, buffer: buffer, done)
+            if error != nil || isComplete || buffer.count > 65536 { return finish(nil, Data()) }
+            guard let self else { return finish(nil, Data()) }
+            self.readHeadChunk(connection, buffer: buffer, isFinished: isFinished, finish: finish)
         }
     }
 
-    private func route(_ head: HTTPHead, rest: Data, on connection: NWConnection) {
-        guard isLoopbackHost(head.headers["host"]) else {
+    private func route(_ head: CDPHTTPHead, rest: Data, on connection: NWConnection) {
+        guard CDPHTTPHead.isLoopbackHost(head.headers["host"]) else {
             return respond(connection, status: "403 Forbidden", body: "Host must be 127.0.0.1 or localhost\n")
         }
         guard head.method == "GET" || head.method == "PUT" else {
@@ -218,7 +298,7 @@ final class CDPProxy: @unchecked Sendable {
                 return respond(connection, status: "400 Bad Request", body: "expected a WebSocket upgrade\n")
             }
             // A web page always sends Origin; CDP clients do not. Chrome refuses such pages as well.
-            guard head.headers["origin"] == nil else {
+            guard CDPHTTPHead.isAllowedWebSocketOrigin(head.headers["origin"]) else {
                 return respond(connection, status: "403 Forbidden", body: "WebSocket connections with an Origin are refused\n")
             }
             return relay(connection, path: path, key: key, rest: rest)
@@ -248,17 +328,6 @@ final class CDPProxy: @unchecked Sendable {
         }
     }
 
-    private func isLoopbackHost(_ host: String?) -> Bool {
-        guard let host else { return false }
-        let name: Substring
-        if host.hasPrefix("[") {
-            name = host.split(separator: "]").first.map { $0.dropFirst() } ?? ""
-        } else {
-            name = host.split(separator: ":").first ?? ""
-        }
-        return ["127.0.0.1", "localhost", "::1"].contains(name.lowercased())
-    }
-
     private func respond(_ connection: NWConnection, status: String, body: String, type: String = "text/plain; charset=UTF-8") {
         let bytes = Data(body.utf8)
         let head = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(bytes.count)\r\nConnection: close\r\n\r\n"
@@ -270,7 +339,9 @@ final class CDPProxy: @unchecked Sendable {
     // MARK: JSON endpoints
 
     private func upstreamJSON(_ path: String) async throws -> Any {
-        let url = URL(string: "http://127.0.0.1:\(upstreamPort)\(path)")!
+        guard let url = URL(string: "http://127.0.0.1:\(upstreamPort)\(path)") else {
+            throw Failure("invalid upstream CDP URL for path \(path)")
+        }
         let (data, _) = try await Self.session.data(from: url)
         return try JSONSerialization.jsonObject(with: data)
     }
@@ -307,7 +378,10 @@ final class CDPProxy: @unchecked Sendable {
     // MARK: WebSocket relay
 
     private func relay(_ client: NWConnection, path: String, key: String, rest: Data) {
-        let upstream = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(upstreamPort))!, using: .tcp)
+        guard let rawPort = UInt16(exactly: upstreamPort), let nwPort = NWEndpoint.Port(rawValue: rawPort) else {
+            return respond(client, status: "502 Bad Gateway", body: "invalid upstream CDP port\n")
+        }
+        let upstream = NWConnection(host: "127.0.0.1", port: nwPort, using: .tcp)
         track(upstream)
         let pair = RelayPair(client: client, upstream: upstream)
         upstream.stateUpdateHandler = { [weak self] state in
@@ -318,7 +392,7 @@ final class CDPProxy: @unchecked Sendable {
                 let handshake = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(self?.upstreamPort ?? 0)\r\nUpgrade: websocket\r\n"
                     + "Connection: Upgrade\r\nSec-WebSocket-Key: \(key)\r\nSec-WebSocket-Version: 13\r\n\r\n"
                 upstream.send(content: Data(handshake.utf8), completion: .contentProcessed { _ in })
-                self?.readHead(upstream, buffer: Data()) { head, upstreamRest in
+                self?.readHead(upstream) { head, upstreamRest in
                     guard let head, head.statusCode == 101 else {
                         self?.respond(client, status: "502 Bad Gateway", body: "CEF refused the WebSocket for \(path)\n")
                         return upstream.cancel()
@@ -337,39 +411,14 @@ final class CDPProxy: @unchecked Sendable {
     }
 }
 
-/// One request or response head.
-struct HTTPHead {
-    let raw: String
-    let method: String
-    let target: String
-    let statusCode: Int?
-    /// Lowercased names.
-    let headers: [String: String]
-
-    init?(_ raw: String) {
-        let lines = raw.components(separatedBy: "\r\n")
-        let first = lines.first?.split(separator: " ", maxSplits: 2).map(String.init) ?? []
-        guard first.count >= 2 else { return nil }
-        self.raw = raw
-        method = first[0]
-        target = first[1]
-        statusCode = first[0].hasPrefix("HTTP/") ? Int(first[1]) : nil
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-        }
-        self.headers = headers
-    }
-}
-
 /// A client's WebSocket and CEF's, relayed one whole frame at a time on the proxy's queue. Whole frames keep a reply
 /// the proxy writes itself from landing inside a frame from CEF.
 private final class RelayPair: @unchecked Sendable {
     private let client: NWConnection
     private let upstream: NWConnection
-    private var fromClient = FrameBuffer()
-    private var fromUpstream = FrameBuffer()
+    private var fromClient = CDPFrameBuffer()
+    private var fromUpstream = CDPFrameBuffer()
+    private var clientAssembler = CDPClientMessageAssembler()
     private var closed = false
 
     init(client: NWConnection, upstream: NWConnection) {
@@ -417,105 +466,30 @@ private final class RelayPair: @unchecked Sendable {
     }
 
     private func drainUpstream() {
-        while let frame = fromUpstream.next(decode: false) {
-            client.send(content: frame.raw, completion: .contentProcessed { _ in })
+        do {
+            while let frame = try fromUpstream.next(decode: false) {
+                client.send(content: frame.raw, completion: .contentProcessed { _ in })
+            }
+        } catch {
+            close()
         }
     }
 
     private func drainClient() {
-        while let frame = fromClient.next() {
-            if let reply = Self.answer(frame) {
-                client.send(content: WebSocketFrame.text(reply), completion: .contentProcessed { _ in })
-            } else {
-                upstream.send(content: frame.raw, completion: .contentProcessed { _ in })
+        do {
+            while let frame = try fromClient.next() {
+                guard let action = try clientAssembler.ingest(frame) else { continue }
+                switch action {
+                case .replyToClient(let data):
+                    client.send(content: data, completion: .contentProcessed { _ in })
+                case .forwardToUpstream(let frames):
+                    for raw in frames {
+                        upstream.send(content: raw, completion: .contentProcessed { _ in })
+                    }
+                }
             }
+        } catch {
+            close()
         }
-    }
-
-    /// The reply the proxy gives itself, or nil to pass the message on.
-    private static func answer(_ frame: WebSocketFrame) -> Data? {
-        guard frame.isFinalText, let message = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
-              let method = message["method"] as? String, let id = message["id"] else { return nil }
-        var reply: [String: Any] = ["id": id]
-        if CDPProxy.noOps.contains(method) {
-            reply["result"] = [String: Any]()
-        } else if let reason = CDPProxy.refused[method] {
-            reply["error"] = ["code": -32000, "message": reason]
-        } else {
-            return nil
-        }
-        if let session = message["sessionId"] { reply["sessionId"] = session }
-        return try? JSONSerialization.data(withJSONObject: reply)
-    }
-}
-
-/// One WebSocket frame (RFC 6455) with its bytes as they came.
-struct WebSocketFrame {
-    let raw: Data
-    let fin: Bool
-    let opcode: UInt8
-    /// Unmasked.
-    let payload: Data
-
-    var isFinalText: Bool { fin && opcode == 1 }
-
-    /// An unmasked, unfragmented text frame, as a server sends one.
-    static func text(_ payload: Data) -> Data {
-        var frame = Data([0x81])
-        switch payload.count {
-        case ..<126:
-            frame.append(UInt8(payload.count))
-        case ..<65536:
-            frame.append(126)
-            frame.append(UInt8(payload.count >> 8))
-            frame.append(UInt8(payload.count & 0xff))
-        default:
-            frame.append(127)
-            for shift in stride(from: 56, through: 0, by: -8) { frame.append(UInt8((UInt64(payload.count) >> UInt64(shift)) & 0xff)) }
-        }
-        return frame + payload
-    }
-}
-
-/// Bytes from one side of a WebSocket, cut into whole frames.
-struct FrameBuffer {
-    private var data = Data()
-
-    mutating func append(_ bytes: Data) { data.append(bytes) }
-
-    /// The next whole frame, or nil until more bytes arrive. With `decode`, a final text frame comes with its unmasked
-    /// payload; no other frame does, because the relay reads nothing else.
-    mutating func next(decode: Bool = true) -> WebSocketFrame? {
-        let bytes = [UInt8](data.prefix(14))
-        guard bytes.count >= 2 else { return nil }
-        let masked = bytes[1] & 0x80 != 0
-        var length = UInt64(bytes[1] & 0x7f)
-        var offset = 2
-        if length == 126 {
-            guard bytes.count >= 4 else { return nil }
-            length = UInt64(bytes[2]) << 8 | UInt64(bytes[3])
-            offset = 4
-        } else if length == 127 {
-            guard bytes.count >= 10 else { return nil }
-            length = bytes[2..<10].reduce(0) { $0 << 8 | UInt64($1) }
-            offset = 10
-        }
-        let maskOffset = offset
-        if masked { offset += 4 }
-        guard UInt64(data.count) >= UInt64(offset) + length else { return nil }
-        let start = data.startIndex
-        let total = offset + Int(length)
-        let raw = Data(data[start..<(start + total)])
-        data = Data(data[(start + total)...])
-        let fin = bytes[0] & 0x80 != 0, opcode = bytes[0] & 0x0f
-        guard decode, fin, opcode == 1 else {
-            return WebSocketFrame(raw: raw, fin: fin, opcode: opcode, payload: Data())
-        }
-        var payload = [UInt8](raw[(raw.startIndex + offset)...])
-        if masked {
-            let mask = [UInt8](raw[maskOffset..<(maskOffset + 4)])
-            for index in payload.indices { payload[index] ^= mask[index & 3] }
-        }
-        return WebSocketFrame(raw: raw, fin: fin, opcode: opcode, payload: Data(payload))
     }
 }

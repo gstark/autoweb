@@ -934,8 +934,12 @@ extension Browser {
             throw Failure("a DevTools method is Domain.method, such as Runtime.evaluate; not '\(method)'")
         }
         // Raising the window would take the person's focus, whichever channel asks.
-        if CDPProxy.noOps.contains(method) {
+        if CDPMethodPolicy.noOps.contains(method) {
             return Response(ok: true, sections: [.result("{}", format: .json)] + context(tab, in: workspace))
+        }
+        // Autoweb owns its tabs and process, so direct CDP calls enforce the same refusals as the WebSocket proxy.
+        if let reason = CDPMethodPolicy.refused[method] {
+            throw Failure(reason)
         }
         var params: JSONObject = [:]
         if request.args.count > 1 {
