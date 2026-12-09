@@ -10,8 +10,31 @@ final class ConfigStore {
         var proxy: ProxySpec?
     }
 
+    /// An unpacked extension that `ext load` installed. CEF loads unpacked extensions only at startup, through
+    /// `--load-extension`, and loads each one into every persistent profile: `profiles` records what the person asked
+    /// for (`["*"]` for every profile), not a limit CEF applies.
+    struct ExtensionRecord: Codable, Equatable {
+        var id: String
+        var name: String
+        var version: String
+        var manifestVersion: Int
+        var sourcePath: String
+        var stagedPath: String
+        var profiles: [String]
+    }
+
     struct Config: Codable, Equatable {
         var profiles: [String: ProfileConfig] = [:]
+        var extensions: [ExtensionRecord] = []
+
+        init() {}
+
+        /// A file from before a key existed still loads; a missing key is its empty default.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            profiles = try container.decodeIfPresent([String: ProfileConfig].self, forKey: .profiles) ?? [:]
+            extensions = try container.decodeIfPresent([ExtensionRecord].self, forKey: .extensions) ?? []
+        }
     }
 
     private let file: URL
@@ -47,6 +70,12 @@ final class ConfigStore {
     func removeProfile(_ profile: String) throws {
         var updated = config
         updated.profiles[profile] = nil
+        try save(updated)
+    }
+
+    func setExtensions(_ extensions: [ExtensionRecord]) throws {
+        var updated = config
+        updated.extensions = extensions
         try save(updated)
     }
 

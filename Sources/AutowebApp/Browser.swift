@@ -12,6 +12,9 @@ final class Browser {
     private let tabContainer: NSView
     private let profiles: ProfileStore
     private let logsFolder: URL
+    let extensions: ExtensionStore
+    /// The local DevTools endpoint; nil when it could not start.
+    var cdpProxy: CDPProxy?
     private var nextTabID = 1
 
     /// Each workspace's last queued command; the next one starts when it ends.
@@ -35,6 +38,7 @@ final class Browser {
     static let immediate: Set<String> = [
         "version", "ws list", "close", "ws close", "ws close-all", "quit",
         "profile list", "profile delete", "profile proxy set", "profile proxy unset",
+        "cdp url", "cdp targets", "ext list", "ext load", "ext remove",
     ]
     static let known = Set(CommandRegistry.commands.map(\.name))
     /// Without --timeout, the CLI waits 120 s for an answer, then 10 s more.
@@ -44,8 +48,10 @@ final class Browser {
     static let closeTimeout: Duration = .seconds(5)
     static let profileReleaseDelay: Duration = .seconds(2)
 
-    init(model: BrowserModel, window: NSWindow, tabContainer: NSView, profiles: ProfileStore, logsFolder: URL) {
+    init(model: BrowserModel, window: NSWindow, tabContainer: NSView, profiles: ProfileStore, extensions: ExtensionStore,
+         logsFolder: URL) {
         self.model = model
+        self.extensions = extensions
         self.window = window
         self.tabContainer = tabContainer
         self.profiles = profiles
@@ -288,6 +294,18 @@ final class Browser {
             return try setProxy(args[0], url: args[1], password: request.options["proxy-password"])
         case "profile proxy unset":
             return try unsetProxy(args[0])
+        case "cdp url":
+            return try await cdpURL(request)
+        case "cdp targets":
+            return try await cdpTargets(request)
+        case "cdp call":
+            return try await cdpCall(request)
+        case "ext list":
+            return extensionList()
+        case "ext load":
+            return try loadExtension(request)
+        case "ext remove":
+            return try removeExtension(args[0])
         default:
             return .failure("command '\(request.command)' is not implemented yet")
         }
@@ -702,5 +720,122 @@ final class Browser {
             try profiles.apply(nil, to: profile)
         }
         return Response(ok: true, sections: [.result(had ? "profile \(name) goes direct" : "profile \(name) had no proxy; it goes direct")])
+    }
+}
+
+// MARK: - DevTools and extensions
+
+extension Browser {
+    /// The tab's DevTools target id. A page target's id is its main frame's id, which Page.getFrameTree names.
+    func targetID(of tab: Tab) async -> String? {
+        if let id = tab.targetID { return id }
+        guard tab.isAttached, !tab.isClosed,
+              let tree = try? await tab.cdp.send("Page.getFrameTree", timeout: .seconds(3)),
+              let frame = (tree["frameTree"] as? JSONObject)?["frame"] as? JSONObject,
+              let id = frame["id"] as? String else { return nil }
+        tab.targetID = id
+        return id
+    }
+
+    /// Every open tab by target id, for the CDP proxy's /json/list.
+    func cdpTabMap() async -> [String: CDPTabInfo] {
+        var map: [String: CDPTabInfo] = [:]
+        for workspace in model.workspaces {
+            for tab in workspace.tabs {
+                if let id = await targetID(of: tab) { map[id] = CDPTabInfo(workspace: workspace.name, tabID: tab.id) }
+            }
+        }
+        return map
+    }
+
+    private func requireProxy() throws -> CDPProxy {
+        guard let cdpProxy else { throw Failure("the local DevTools endpoint did not start; see Autoweb's log") }
+        return cdpProxy
+    }
+
+    fileprivate func cdpURL(_ request: Request) async throws -> Response {
+        let proxy = try requireProxy()
+        var fields = ["- Browser: \(proxy.browserWebSocketURL ?? "not ready yet; ask again in a moment")"]
+        if let workspace = model.workspace(named: request.workspace) {
+            fields.append("- Targets: \(proxy.url)/json/list?workspace=\(workspace.name)")
+            if let tab = workspace.currentTab, let id = await targetID(of: tab) {
+                fields.append("- Tab: \(tab.id)")
+                fields.append("- Page: \(proxy.pageWebSocketURL(id))")
+            }
+        }
+        fields.append("- Note: Page.bringToFront is a no-op here, so a client never raises Autoweb")
+        return Response(ok: true, sections: [.result(proxy.url), Section("CDP", fields.joined(separator: "\n"), format: .fields)])
+    }
+
+    fileprivate func cdpTargets(_ request: Request) async throws -> Response {
+        let proxy = try requireProxy()
+        let workspaces = model.workspace(named: request.workspace).map { [$0] } ?? model.workspaces
+        var lines: [String] = []
+        for workspace in workspaces {
+            for tab in workspace.tabs {
+                let id = await targetID(of: tab)
+                let current = workspace.currentTabID == tab.id ? " (current)" : ""
+                lines.append("- tab \(tab.id)\(current) in \(workspace.name): target \(id ?? "unknown"), "
+                    + "\(tab.title.isEmpty ? "untitled" : tab.title) <\(tab.url)>"
+                    + (id.map { " \(proxy.pageWebSocketURL($0))" } ?? ""))
+            }
+        }
+        return Response(ok: true, sections: [Section("Targets", lines.isEmpty ? "no tabs are open" : lines.joined(separator: "\n"), format: .lines)])
+    }
+
+    fileprivate func cdpCall(_ request: Request) async throws -> Response {
+        let workspace = try existingWorkspace(request)
+        guard let tab = workspace.currentTab else { throw Failure("workspace \(workspace.name) has no current tab") }
+        let method = request.args[0]
+        guard method.wholeMatch(of: #/[A-Za-z]+\.[A-Za-z]+/#) != nil else {
+            throw Failure("a DevTools method is Domain.method, such as Runtime.evaluate; not '\(method)'")
+        }
+        // Raising the window would take the person's focus, whichever channel asks.
+        if CDPProxy.noOps.contains(method) {
+            return Response(ok: true, sections: [.result("{}", format: .json)] + context(tab, in: workspace))
+        }
+        var params: JSONObject = [:]
+        if request.args.count > 1 {
+            guard let object = (try? JSONSerialization.jsonObject(with: Data(request.args[1].utf8))) as? JSONObject else {
+                throw Failure("the params must be a JSON object, such as '{\"expression\":\"1+1\"}'")
+            }
+            params = object
+        }
+        let result = try await tab.cdp.send(method, params, timeout: .seconds(loadSeconds(request)))
+        let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes])
+        return Response(ok: true, sections: [.result(String(decoding: data, as: UTF8.self), format: .json)] + context(tab, in: workspace))
+    }
+
+    fileprivate func extensionList() -> Response {
+        let lines = extensions.records.map { record in
+            let profiles = record.profiles == ["*"] ? "every persistent profile" : "profile " + record.profiles.joined(separator: ", ")
+            let state = extensions.isActive(record.id) ? "active" : "inactive until Autoweb restarts"
+            return "- \(record.id): \(record.name) \(record.version) (manifest v\(record.manifestVersion)), \(profiles), \(state); "
+                + "source \(record.sourcePath)"
+        }
+        return Response(ok: true, sections: [Section("Extensions", lines.isEmpty ? "no extensions are installed" : lines.joined(separator: "\n"), format: .lines)])
+    }
+
+    fileprivate func loadExtension(_ request: Request) throws -> Response {
+        if let profile = request.profile { try ProfileStore.checkName(profile) }
+        // The CLI makes the path absolute; the app's own working directory means nothing to the caller.
+        guard request.args[0].hasPrefix("/") else { throw Failure("ext load needs an absolute path, not '\(request.args[0])'") }
+        let record = try extensions.load(request.args[0], profile: request.profile)
+        let fields = [
+            "- ID: \(record.id)",
+            "- Name: \(record.name)",
+            "- Staged: \(record.stagedPath)",
+            "- Profiles: \(record.profiles.joined(separator: ", "))",
+            "- Note: \(ExtensionStore.restartNote)",
+            "- Note: Chrome loads an unpacked extension into every persistent profile and the global context, never into an ephemeral one",
+        ]
+        return Response(ok: true, sections: [Section("Extension", fields.joined(separator: "\n"), format: .fields)])
+    }
+
+    fileprivate func removeExtension(_ id: String) throws -> Response {
+        let active = extensions.isActive(id)
+        let record = try extensions.remove(id)
+        let note = active ? "; this session keeps it loaded until Autoweb restarts" : ""
+        return Response(ok: true, sections: [.bare("removed extension \(record.id) (\(record.name))\(note)")])
     }
 }

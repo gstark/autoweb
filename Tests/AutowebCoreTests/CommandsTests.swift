@@ -340,3 +340,33 @@ private func error(_ argv: String...) -> String? {
     #expect(ask.timeout == 120)
     #expect(error("ask") == "usage: autoweb ask <question> [target]")
 }
+
+@Test func cdpAndExtCommandsParse() throws {
+    #expect(try run("cdp", "url").command == "cdp url")
+    #expect(try run("-w", "a", "cdp", "targets").command == "cdp targets")
+
+    let call = try run("cdp", "call", "Runtime.evaluate", #"{"expression":"1+1"}"#)
+    #expect(call.command == "cdp call")
+    #expect(call.args == ["Runtime.evaluate", #"{"expression":"1+1"}"#])
+    #expect(try run("cdp", "call", "Page.reload").args == ["Page.reload"])
+    #expect(error("cdp", "call") != nil)
+    #expect(error("cdp", "call", "A.b", "{}", "extra") != nil)
+    #expect(error("cdp", "url", "x") != nil)
+
+    let load = try run("-p", "work", "ext", "load", "./my-ext")
+    #expect(load.command == "ext load")
+    #expect(load.args == ["./my-ext"])
+    #expect(load.profile == "work")
+    #expect(error("ext", "load") != nil)
+    #expect(try run("ext", "list").command == "ext list")
+    #expect(try run("ext", "remove", "my-ext").args == ["my-ext"])
+    #expect(error("ext", "remove") != nil)
+}
+
+@Test func cdpCallParamsStayOutOfTheLog() throws {
+    let request = Request(workspace: "w", command: "cdp call",
+                          args: ["Runtime.evaluate", #"{"expression":"'hunter2'"}"#], options: [:])
+    let line = CommandLog.line(request, ok: true, error: nil, at: Date(timeIntervalSince1970: 0), seconds: 0)
+    #expect(line.contains("Runtime.evaluate"))
+    #expect(!line.contains("hunter2"))
+}

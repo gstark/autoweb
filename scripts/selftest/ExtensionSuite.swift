@@ -4,8 +4,8 @@ import Foundation
 
 // Our own MV3 test extension (scripts/selftest/extension), loaded through the .test-only AUTOWEB_TEST_LOAD_EXTENSION
 // hook: its service worker, its content script in each kind of request context, its declarativeNetRequest rule, and
-// no Chrome toolbar or extension UI in the window. The extension may load in some contexts only, so each context is
-// reported on its own.
+// no Chrome toolbar or extension UI in the window. It must run in the global context and a persistent profile, and
+// never in an ephemeral one.
 func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
     print("== extensions")
     let tempBase = "/tmp/aw-selftest-ext-\(getpid())"
@@ -181,10 +181,17 @@ func runExtensionSuite(appPath: String, appID: String, extensionPath: String) {
     check("ext-content-script-global", global.contentScript ? nil : describe(global))
     let persistent = results[1]
     check("ext-content-script-persistent", persistent.contentScript ? nil : describe(persistent))
-    // An ephemeral profile is an off-the-record context, and Chrome runs an extension there only when it is allowed
-    // in incognito. Whether ephemeral profiles get extensions is still a product decision, so this is reported, not
-    // asserted.
-    print("NOTE ephemeral profile (not asserted): \(describe(results[2]))")
+    // An ephemeral profile is an off-the-record context, and Autoweb keeps it free of extensions by design: the page
+    // loads, no content script runs, and no extension rule blocks the page's script.
+    let ephemeral = results[2]
+    check("ext-ephemeral-no-extension", {
+        if let loadError = ephemeral.loadError { return "the ephemeral page did not load: \(loadError)" }
+        if ephemeral.contentScript { return "the content script ran: \(describe(ephemeral))" }
+        if !ephemeral.blockedScriptRan || ephemeral.blockedRequests == 0 {
+            return "an extension rule blocked the page's script: \(describe(ephemeral))"
+        }
+        return nil
+    }())
 
     // 4. Wherever the extension runs, its rule blocks the script before the request leaves the browser.
     let loaded = results.filter(\.contentScript)

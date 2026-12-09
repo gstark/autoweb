@@ -36,10 +36,12 @@ guard let ownershipLock = Autoweb.lockOwnership(of: Autoweb.paths.socket) else {
 }
 Autoweb.markRoot(root)
 
-// Production will expose CDP through its own proxy later, so a raw debugging port must never open outside .test builds.
-let cdpPort: Int32 = isTestBundle
+// The CDP and extension selftests read CEF's raw port at a number they chose. Every other launch gives CEF a loopback
+// port that only the CDP proxy names; agents and Playwright connect to the proxy (cdp.json, autoweb cdp url).
+let testCDPPort: Int32 = isTestBundle
     ? (ProcessInfo.processInfo.environment["AUTOWEB_TEST_CDP_PORT"].flatMap(Int32.init) ?? 0)
     : 0
+let cdpPort: Int32 = testCDPPort > 0 ? testCDPPort : (CDPProxy.freeLoopbackPort().map(Int32.init) ?? 0)
 
 // CEF resolves symlinks in a profile's cache path but not in root_cache_path, and then rejects the profile as
 // outside the root (/private/tmp is not under /tmp) and keeps it in memory. A resolved root matches both.
@@ -49,21 +51,25 @@ let resolvedRoot = realpath(root.path, nil).map { pointer in
     return URL(filePath: String(cString: pointer))
 } ?? root
 let cefRoot = resolvedRoot.appending(path: "cef")
-// Test-only for now: the product's ext load command will decide how extensions are installed per profile. Until then
-// the selftest needs a way to load its own extension at startup.
+// The extension selftest loads its own extension, as is, beside the ones ext load installed.
 let testExtensionPath: String? = isTestBundle
     ? ProcessInfo.processInfo.environment["AUTOWEB_TEST_LOAD_EXTENSION"].flatMap { $0.isEmpty ? nil : $0 }
     : nil
+let config = ConfigStore(file: Autoweb.paths.configFile)
+let extensions = ExtensionStore(config: config, folder: root.appending(path: "extensions"))
+// Chrome reads the list once, here: ext load and ext remove take effect at the next launch.
+let extensionPaths = extensions.startupPaths() + (testExtensionPath.map { [$0] } ?? [])
 guard AWCEFRuntime.start(
-    rootCachePath: cefRoot.path, remoteDebuggingPort: cdpPort, unpackedExtensionPath: testExtensionPath) else {
+    rootCachePath: cefRoot.path, remoteDebuggingPort: cdpPort,
+    unpackedExtensionPath: extensionPaths.isEmpty ? nil : extensionPaths.joined(separator: ",")) else {
     die("CEF failed to start")
 }
-let profiles = ProfileStore(cacheRoot: cefRoot, config: ConfigStore(file: Autoweb.paths.configFile))
+let profiles = ProfileStore(cacheRoot: cefRoot, config: config)
 
 // The CDP and extension selftests drive a fixed example.com browser through TestControl in a plain window whose
 // content is that browser alone. Every other launch, test builds included, gets the full window, starts empty and
 // leaves its tabs to the CLI and the person.
-let isSpike = isTestBundle && (cdpPort > 0 || testExtensionPath != nil)
+let isSpike = isTestBundle && (testCDPPort > 0 || testExtensionPath != nil)
 let model = MainActor.assumeIsolated { BrowserModel() }
 let mainWindow: MainWindow? = isSpike ? nil : MainActor.assumeIsolated {
     MainWindow(model: model, frameKey: MainWindow.frameKey(root: resolvedRoot))
@@ -93,7 +99,16 @@ let testControl: TestControl? = {
 // Top-level code runs on the main thread, but Swift does not treat it as the main actor.
 let browser = MainActor.assumeIsolated {
     Browser(model: model, window: window, tabContainer: mainWindow?.tabContainer ?? window.contentView!,
-            profiles: profiles, logsFolder: Autoweb.paths.logsFolder)
+            profiles: profiles, extensions: extensions, logsFolder: Autoweb.paths.logsFolder)
+}
+let cdpStateFile = root.appending(path: "cdp.json")
+if cdpPort > 0 {
+    do {
+        let proxy = try CDPProxy.start(upstreamPort: Int(cdpPort), stateFile: cdpStateFile) { await browser.cdpTabMap() }
+        MainActor.assumeIsolated { browser.cdpProxy = proxy }
+    } catch {
+        FileHandle.standardError.write(Data("autoweb: the CDP proxy did not start: \(error)\n".utf8))
+    }
 }
 MainActor.assumeIsolated {
     if let mainWindow {
@@ -125,6 +140,7 @@ AWCEFRuntime.runMessageLoop()
 sigtermSource.cancel()
 // A CLI that finds no socket file knows at once that nobody serves; the lock goes with the process.
 unlink(Autoweb.paths.socket)
+MainActor.assumeIsolated { browser.cdpProxy?.stop() }
 AWCEFRuntime.shutdown()
 _ = ownershipLock
 FileHandle.standardError.write(Data("autoweb: shutdown\n".utf8))

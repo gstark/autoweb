@@ -14,7 +14,8 @@ namespace {
 
 class AWApp : public CefApp {
  public:
-  explicit AWApp(std::string extension_path) : extension_path_(std::move(extension_path)) {}
+  AWApp(std::string extension_path, bool remote_debugging)
+      : extension_path_(std::move(extension_path)), remote_debugging_(remote_debugging) {}
 
   void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
     // Chrome style reads "Chromium Safe Storage" from the login keychain to encrypt cookies. That item belongs to
@@ -23,6 +24,10 @@ class AWApp : public CefApp {
     if (process_type.empty()) {
       command_line->AppendSwitch("use-mock-keychain");
       DisableFeature(command_line, "HttpsFirstBalancedModeAutoEnable");
+      // Chrome binds its debugging server to 127.0.0.1 already; this keeps it there if that default ever changes.
+      if (remote_debugging_) {
+        command_line->AppendSwitchWithValue("remote-debugging-address", "127.0.0.1");
+      }
       if (!extension_path_.empty()) {
         command_line->AppendSwitchWithValue("load-extension", extension_path_);
       }
@@ -41,6 +46,7 @@ class AWApp : public CefApp {
   }
 
   const std::string extension_path_;
+  const bool remote_debugging_;
 
   IMPLEMENT_REFCOUNTING(AWApp);
 };
@@ -66,7 +72,8 @@ class AWApp : public CefApp {
   if (port > 0) {
     settings.remote_debugging_port = port;
   }
-  CefRefPtr<CefApp> app = new AWApp(extensionPath ? std::string(extensionPath.UTF8String) : std::string());
+  CefRefPtr<CefApp> app =
+      new AWApp(extensionPath ? std::string(extensionPath.UTF8String) : std::string(), port > 0);
   return CefInitialize(mainArgs, settings, app, nullptr) ? YES : NO;
 }
 

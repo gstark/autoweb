@@ -152,6 +152,8 @@ final class Tab {
     var canGoBack = false
     var canGoForward = false
     var isClosed = false
+    /// The tab's DevTools target id, which is its main frame's id, once Browser.targetID(of:) has asked.
+    @ObservationIgnored var targetID: String?
     /// The agent's question while it waits for the person (the ask bar); nil when nobody waits.
     private(set) var askMessage: String?
     /// A site's HTTP login waiting for the person (the login bar).

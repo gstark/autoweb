@@ -24,8 +24,8 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
 @interface AWCEFRuntime : NSObject
 
 // Loads the CEF framework and initializes CEF. Returns NO if either step fails.
-// Pass remoteDebuggingPort 0 to keep raw CDP disabled.
-// unpackedExtensionPath: an unpacked extension directory that Chrome loads at startup, or nil. Test builds only.
+// Pass remoteDebuggingPort 0 to keep raw CDP disabled. A port above 0 listens on 127.0.0.1 only.
+// unpackedExtensionPath: comma-separated unpacked extension directories that Chrome loads at startup, or nil.
 + (BOOL)startWithRootCachePath:(NSString *)path
            remoteDebuggingPort:(int)port
          unpackedExtensionPath:(nullable NSString *)extensionPath
