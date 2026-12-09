@@ -2,10 +2,9 @@
 
 #include <crt_externs.h>
 
-#include "AWClient.h"
+#include <string>
 
 #include "include/cef_app.h"
-#include "include/cef_browser.h"
 #include "include/wrapper/cef_library_loader.h"
 
 // The framework must stay loaded until after CefShutdown.
@@ -21,10 +20,21 @@ class AWApp : public CefApp {
     // keychain keeps CEF out of the login keychain. An empty process_type is the browser process.
     if (process_type.empty()) {
       command_line->AppendSwitch("use-mock-keychain");
+      DisableFeature(command_line, "HttpsFirstBalancedModeAutoEnable");
     }
   }
 
  private:
+  // Chrome turns on balanced HTTPS-First Mode by itself. That mode loads an http:// URL as https:// and is meant to
+  // fall back to http:// when https fails, but in an Alloy-style browser the fallback never comes: the load fails
+  // with ERR_BLOCKED_BY_CLIENT, so an HTTP-only site never opens and an http:// load through a proxy becomes a
+  // CONNECT. Without the mode, http:// loads as asked; HSTS still upgrades the sites that require https. Setting
+  // https_upgrades.policy.upgrades_enabled or https_first_mode_incognito_enabled to false does not stop it.
+  static void DisableFeature(CefRefPtr<CefCommandLine> command_line, const std::string& feature) {
+    std::string features = command_line->GetSwitchValue("disable-features");
+    command_line->AppendSwitchWithValue("disable-features", features.empty() ? feature : features + "," + feature);
+  }
+
   IMPLEMENT_REFCOUNTING(AWApp);
 };
 
@@ -61,21 +71,6 @@ class AWApp : public CefApp {
   CefShutdown();
   delete libraryLoader;
   libraryLoader = nullptr;
-}
-
-+ (void)createBrowserInView:(NSView *)parent url:(NSString *)url {
-  NSSize size = parent.bounds.size;
-  CefWindowInfo windowInfo;
-  windowInfo.SetAsChild((__bridge CefWindowHandle)parent,
-                        CefRect(0, 0, static_cast<int>(size.width), static_cast<int>(size.height)));
-  // CEF 158 refuses Chrome style for a browser with a parent_view ("Chrome style is not supported for this
-  // browser", browser_host_create.cc:249) and falls back to Alloy. Asking for Alloy states that and skips the error.
-  windowInfo.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
-  CefBrowserSettings browserSettings;
-  if (!CefBrowserHost::CreateBrowser(windowInfo, AWClient::Shared(), url.UTF8String, browserSettings, nullptr,
-                                     nullptr)) {
-    std::fprintf(stderr, "autoweb: CreateBrowser failed url=%s\n", url.UTF8String);
-  }
 }
 
 @end

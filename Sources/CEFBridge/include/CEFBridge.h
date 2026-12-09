@@ -20,8 +20,37 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (void)shutdown;
 
-// Creates a browser that fills parent and follows its size.
-+ (void)createBrowserInView:(NSView *)parent url:(NSString *)url NS_SWIFT_NAME(createBrowser(in:url:));
+@end
+
+// One CEF request context: its own cookies, storage, cache and proxy. Browsers given the same AWProfile share them.
+@interface AWProfile : NSObject
+
+// cachePath must be a direct child of the runtime's root cache path: CEF rejects a path outside it, and Chrome's
+// profile manager rejects one nested deeper.
++ (instancetype)persistentProfileWithCachePath:(NSString *)cachePath NS_SWIFT_NAME(persistent(cachePath:));
+// Keeps everything in memory; nothing is written under the cache path.
++ (instancetype)ephemeralProfile NS_SWIFT_NAME(ephemeral());
+
+- (instancetype)init NS_UNAVAILABLE;
+
+// server: a proxy URL such as http://127.0.0.1:8080 or socks5://127.0.0.1:1080; nil means direct.
+// Returns NO with a message when the URL is not a proxy URL or CEF refuses the preference.
+- (BOOL)setProxyServer:(nullable NSString *)server error:(NSString *_Nullable *_Nullable)error;
+
+@end
+
+// A view that holds one browser, which fills it and follows its size.
+@interface AWBrowserView : NSView
+
+// profile nil means CEF's global context. The view starts inactive: it hides as soon as CEF creates its browser.
+- (instancetype)initWithFrame:(NSRect)frame url:(NSString *)url profile:(nullable AWProfile *)profile;
+
+- (instancetype)initWithFrame:(NSRect)frame NS_UNAVAILABLE;
+- (nullable instancetype)initWithCoder:(NSCoder *)coder NS_UNAVAILABLE;
+
+// Shows or hides the view. Chromium follows the view, so a hidden page reports document.visibilityState 'hidden'.
+// It never changes the key window, the first responder or the active app.
+@property(nonatomic, getter=isActive) BOOL active;
 
 @end
 

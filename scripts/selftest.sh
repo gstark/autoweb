@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds a throwaway test copy of Autoweb.app and runs the background-input selftest against it.
+# Builds a throwaway test copy of Autoweb.app and runs the selftest suites against it.
+#   scripts/selftest.sh [DIR]   both suites; SUITE=focus or SUITE=profiles runs one; KEEP=1 keeps DIR.
 set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -13,4 +14,5 @@ cleanup() {
 trap cleanup EXIT
 
 app=$("$root/scripts/build.sh" --test "$dir")
-/usr/bin/swift "$root/scripts/selftest.swift" "$app" "$root/scripts/testpage.html"
+/usr/bin/swiftc -O -o "$dir/selftest" "$root"/scripts/selftest/*.swift
+"$dir/selftest" "$app" "$root/scripts/testpage.html"

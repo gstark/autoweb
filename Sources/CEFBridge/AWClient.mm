@@ -1,5 +1,7 @@
 #import <AppKit/AppKit.h>
 
+#import "AWBridgePrivate.h"
+
 #include "AWClient.h"
 
 #include <cstdio>
@@ -20,8 +22,8 @@ void AWClient::CloseAllBrowsers() {
     CefQuitMessageLoop();
     return;
   }
-  // CloseBrowser(false) lets unload handlers run. DoClose then detaches the browser view and closes the window,
-  // leading to OnBeforeClose.
+  // CloseBrowser(false) lets unload handlers run. DoClose then detaches each browser's view, leading to
+  // OnBeforeClose.
   const auto browsers = browsers_;
   for (const auto& browser : browsers) {
     browser->GetHost()->CloseBrowser(false);
@@ -90,24 +92,28 @@ bool AWClient::OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser,
   return true;
 }
 
+// The browser's own view is a direct subview of the AWBrowserView that created it.
+static AWBrowserView* OwnerView(NSView* browserView) {
+  NSView* parent = browserView.superview;
+  return [parent isKindOfClass:[AWBrowserView class]] ? (AWBrowserView*)parent : nil;
+}
+
 void AWClient::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
   browsers_.push_back(browser);
-  // CEF sizes the child view once from the bounds in CefWindowInfo. Without this mask it keeps that size when the
-  // window resizes.
   NSView* view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
-  view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  [OwnerView(view) attachBrowser:browser];
 }
 
 bool AWClient::DoClose(CefRefPtr<CefBrowser> browser) {
-  // Returning false makes CEF send performClose: to the parent NSWindow, which only hides it because main.swift
-  // holds a strong reference to the window with isReleasedWhenClosed = false. Without removing the child NSView,
-  // CEF never tears down the Alloy browser host or calls OnBeforeClose, so the message loop never exits.
-  // Dispatch teardown to the next turn of the main queue so it does not re-enter CEF while DoClose is on the stack.
+  // Returning false makes CEF send performClose: to the parent NSWindow, which would close every other browser's
+  // window too. Returning true alone leaves the Alloy browser host alive and the quit hangs: CEF tears it down and
+  // calls OnBeforeClose only after its NSView leaves the view hierarchy. Remove the view on the next turn of the
+  // main queue so it does not re-enter CEF while DoClose is on the stack. The window stays open.
   NSView* view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
   dispatch_async(dispatch_get_main_queue(), ^{
-    NSWindow* window = view.window;
+    AWBrowserView* owner = OwnerView(view);
     [view removeFromSuperview];
-    [window close];
+    [owner detachBrowser];
   });
   return true;
 }
@@ -123,7 +129,8 @@ void AWClient::OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> fram
   if (!frame->IsMain()) {
     return;
   }
-  std::fprintf(stderr, "autoweb: load-end status=%d url=%s\n", httpStatusCode, frame->GetURL().ToString().c_str());
+  std::fprintf(stderr, "autoweb: load-end browser=%d status=%d url=%s\n", browser->GetIdentifier(), httpStatusCode,
+               frame->GetURL().ToString().c_str());
 }
 
 void AWClient::OnLoadError(CefRefPtr<CefBrowser> browser,
@@ -131,6 +138,6 @@ void AWClient::OnLoadError(CefRefPtr<CefBrowser> browser,
                            ErrorCode errorCode,
                            const CefString& errorText,
                            const CefString& failedUrl) {
-  std::fprintf(stderr, "autoweb: load-error code=%d url=%s text=%s\n", static_cast<int>(errorCode),
-               failedUrl.ToString().c_str(), errorText.ToString().c_str());
+  std::fprintf(stderr, "autoweb: load-error browser=%d code=%d url=%s text=%s\n", browser->GetIdentifier(),
+               static_cast<int>(errorCode), failedUrl.ToString().c_str(), errorText.ToString().c_str());
 }

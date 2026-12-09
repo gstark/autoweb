@@ -34,10 +34,19 @@ let cdpPort: Int32 = isTestBundle
     ? (ProcessInfo.processInfo.environment["AUTOWEB_TEST_CDP_PORT"].flatMap(Int32.init) ?? 0)
     : 0
 
-guard AWCEFRuntime.start(rootCachePath: root.appending(path: "cef").path, remoteDebuggingPort: cdpPort) else {
+// CEF resolves symlinks in a profile's cache path but not in root_cache_path, and then rejects the profile as
+// outside the root (/private/tmp is not under /tmp) and keeps it in memory. A resolved root matches both.
+// realpath, because URL.resolvingSymlinksInPath() turns /private/tmp back into /tmp.
+let resolvedRoot = realpath(root.path, nil).map { pointer in
+    defer { free(pointer) }
+    return URL(filePath: String(cString: pointer))
+} ?? root
+let cefRoot = resolvedRoot.appending(path: "cef")
+guard AWCEFRuntime.start(rootCachePath: cefRoot.path, remoteDebuggingPort: cdpPort) else {
     FileHandle.standardError.write(Data("autoweb: CEF failed to start\n".utf8))
     exit(1)
 }
+let profiles = ProfileStore(cacheRoot: cefRoot)
 
 let window = NSWindow(
     contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
@@ -48,7 +57,12 @@ window.title = "Autoweb"
 // Swift holds the window; AppKit must not release it a second time on close.
 window.isReleasedWhenClosed = false
 window.center()
-AWCEFRuntime.createBrowser(in: window.contentView!, url: "https://example.com")
+// The main browser uses CEF's global context.
+let mainView = AWBrowserView(frame: window.contentView!.bounds, url: "https://example.com", profile: nil)
+window.contentView!.addSubview(mainView)
+mainView.isActive = true
+// Held in a global because the notification center does not retain its observer.
+let testControl = TestControl.start(window: window, mainView: mainView, profiles: profiles)
 // orderBack shows the window without making it key or activating the app, so the person keeps their focus.
 window.orderBack(nil)
 
