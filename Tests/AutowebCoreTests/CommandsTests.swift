@@ -370,3 +370,20 @@ private func error(_ argv: String...) -> String? {
     #expect(line.contains("Runtime.evaluate"))
     #expect(!line.contains("hunter2"))
 }
+
+@Test func dashboardParses() throws {
+    let open = try run("dashboard")
+    #expect(open.command == "dashboard")
+    #expect(open.args.isEmpty)
+    #expect(open.options.isEmpty)
+
+    #expect(try run("dashboard", "--hide").options == ["hide": ""])
+
+    let export = try run("dashboard", "-o", "grid.png")
+    #expect(export.command == "dashboard")
+    #expect(export.out == "grid.png")
+    #expect(export.options.isEmpty)
+
+    #expect(error("dashboard", "extra") != nil)
+    #expect(error("dashboard", "--full-page") != nil)
+}

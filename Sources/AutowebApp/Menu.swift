@@ -10,6 +10,8 @@ enum MainMenu {
         let app = submenu(bar, "Autoweb")
         app.addItem(withTitle: "About Autoweb", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
+        item(app, "Settings…", #selector(MainWindow.showSettings(_:)), ",", main)
+        app.addItem(.separator())
         app.addItem(withTitle: "Hide Autoweb", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let others = app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         others.keyEquivalentModifierMask = [.command, .option]
@@ -33,9 +35,22 @@ enum MainMenu {
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(.separator())
+        item(edit, "Find…", #selector(MainWindow.showFind(_:)), "f", main)
+        item(edit, "Find Next", #selector(MainWindow.findNext(_:)), "g", main)
+        item(edit, "Find Previous", #selector(MainWindow.findPrevious(_:)), "g", main, [.command, .shift])
 
         let view = submenu(bar, "View")
         item(view, "Toggle Sidebar", #selector(MainWindow.toggleSidebar(_:)), "s", main)
+        item(view, "Dashboard", #selector(MainWindow.toggleDashboard(_:)), "d", main)
+        view.addItem(.separator())
+        item(view, "Zoom In", #selector(MainWindow.zoomIn(_:)), "+", main)
+        // ⌘= is ⌘+ without Shift on most layouts.
+        let zoomInEquals = item(view, "Zoom In", #selector(MainWindow.zoomIn(_:)), "=", main)
+        zoomInEquals.isHidden = true
+        zoomInEquals.allowsKeyEquivalentWhenHidden = true
+        item(view, "Zoom Out", #selector(MainWindow.zoomOut(_:)), "-", main)
+        item(view, "Actual Size", #selector(MainWindow.actualSize(_:)), "0", main)
         view.addItem(.separator())
         item(view, "Reload Page", #selector(MainWindow.reloadPage(_:)), "r", main)
         item(view, "Back", #selector(MainWindow.goBack(_:)), "[", main)

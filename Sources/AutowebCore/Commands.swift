@@ -105,6 +105,7 @@ public enum CommandRegistry {
         OptionSpec("single-page", "fit the page onto a single PDF page"),
         OptionSpec("color-scheme", value: "mode", "emulate prefers-color-scheme: dark, light, or auto"),
         OptionSpec("device", value: "preset", "emulate a device preset: iphone or off"),
+        OptionSpec("hide", "close the Dashboard"),
     ]
 
     static let secretOptions = ["secret-cmd", "secret-file"]
@@ -145,6 +146,8 @@ public enum CommandRegistry {
         CommandSpec("ask", "<question> [target]", "ask the person at the browser and wait for Done or a condition", args: 1...2,
                     options: ["text", "url"]),
         CommandSpec("show", "show the workspace's window without taking focus"),
+        CommandSpec("dashboard", "show every tab as a thumbnail grid, --hide to close it, or -o to save the grid as a PNG",
+                    options: ["hide"]),
         CommandSpec("close", "close the workspace and its tabs"),
         CommandSpec("quit", "quit Autoweb"),
         CommandSpec("version", "print the CLI's and the running app's versions"),

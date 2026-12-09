@@ -55,8 +55,8 @@ struct DashboardView: View {
             if let usageLine {
                 Text(usageLine).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
             }
+            // ⌘D is the View menu's toggle, so no shortcut here.
             Button("Close", action: onDismiss)
-                .keyboardShortcut("d", modifiers: .command)
                 .help("Close the Dashboard (⌘D)")
         }
         .padding(.horizontal, 16).padding(.vertical, 10)

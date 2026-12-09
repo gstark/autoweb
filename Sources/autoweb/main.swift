@@ -123,7 +123,7 @@ if invocation.command == "profile proxy set" {
 // otherwise raise a macOS privacy prompt for Autoweb.app). Binary output goes to a path the app is given.
 var writeAnswerTo = invocation.out.map(absolute)
 switch invocation.command {
-case "screenshot", "download":
+case "screenshot", "download", "dashboard":
     if let path = writeAnswerTo { invocation.options["out"] = path }
     writeAnswerTo = nil
 case "pdf":

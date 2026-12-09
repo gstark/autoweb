@@ -13,6 +13,7 @@ struct SidebarView: View {
             AddressPill(model: model) { window.openAddressPalette(newTab: false) }
                 .padding(.horizontal, 10).padding(.bottom, 8)
             tabList
+            UsageFooter(usage: window.usage, model: model) { window.toggleDashboard(nil) }
         }
         .ignoresSafeArea(.container, edges: .top)
     }
@@ -57,6 +58,30 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .environment(\.defaultMinListRowHeight, 22)
+    }
+}
+
+/// Autoweb's CPU and memory, with the breakdown per process group on hover, and the Dashboard's button.
+private struct UsageFooter: View {
+    let usage: UsageSampler
+    let model: BrowserModel
+    let toggleDashboard: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "gauge.with.dots.needle.33percent").foregroundStyle(.secondary)
+            Text(usage.summary ?? "Measuring…")
+                .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
+                .help(usage.tooltip ?? "CPU and memory of Autoweb and its helper processes")
+            Spacer(minLength: 0)
+            Button(action: toggleDashboard) {
+                Image(systemName: "square.grid.2x2").symbolVariant(model.dashboardOpen ? .fill : .none)
+            }
+            .buttonStyle(.borderless)
+            .help("Dashboard (⌘D)")
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 12).frame(height: 30)
     }
 }
 

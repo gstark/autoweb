@@ -9,6 +9,8 @@ final class FindBarState {
     var query = ""
     var activeMatch = 0
     var totalMatches = 0
+    /// Bumped by ⌘F, so the field takes the keyboard even when the bar is already open.
+    var focusRequest = 0
 
     /// The counter text: empty with no query, "No matches", or "N of M".
     var counter: String {
@@ -24,6 +26,7 @@ struct FindBar: View {
     let onNext: () -> Void
     let onPrevious: () -> Void
     let onClose: () -> Void
+    @FocusState private var fieldFocused: Bool
 
     var body: some View {
         HStack(spacing: 6) {
@@ -31,6 +34,7 @@ struct FindBar: View {
             TextField("Find on page", text: $state.query)
                 .textFieldStyle(.plain)
                 .frame(width: 170)
+                .focused($fieldFocused)
                 .onSubmit(onNext)
                 .onKeyPress(.return, phases: .down) { press in
                     press.modifiers.contains(.shift) ? onPrevious() : onNext()
@@ -58,5 +62,7 @@ struct FindBar: View {
         .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
         .fixedSize()
         .onExitCommand(perform: onClose)
+        .onAppear { fieldFocused = true }
+        .onChange(of: state.focusRequest) { fieldFocused = true }
     }
 }

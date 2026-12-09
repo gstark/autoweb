@@ -11,6 +11,14 @@ final class BrowserModel {
     private(set) var displayedTabID: Int?
     /// Tab IDs, the most recently displayed first, for the ⌃⇥ switcher. Closed tabs drop out in `recentTabs`.
     private(set) var mruTabIDs: [Int] = []
+    /// The Dashboard covers the content area (⌘D, `autoweb dashboard`).
+    var dashboardOpen = false
+    /// 0 is a responsive grid, 1...6 a fixed count of columns.
+    var dashboardColumns = 0
+    /// The Settings tab covers the content area (⌘,, `autoweb://settings`).
+    var settingsShown = false
+    var settingsSection: SettingsSection = .general
+    var appearance = SettingsAppearance()
 
     /// Called after the displayed tab changes, with the new ID.
     @ObservationIgnored var onDisplay: ((Int?) -> Void)?
@@ -152,6 +160,11 @@ final class Tab {
     var canGoBack = false
     var canGoForward = false
     var isClosed = false
+    /// The last agent command on this tab and when it ended, for the Dashboard.
+    var lastCommand: String?
+    var lastCommandAt: Date?
+    /// The person's page zoom (⌘+, ⌘-, ⌘0); 1 is actual size.
+    @ObservationIgnored var zoom = 1.0
     /// The tab's DevTools target id, which is its main frame's id, once Browser.targetID(of:) has asked.
     @ObservationIgnored var targetID: String?
     /// The agent's question while it waits for the person (the ask bar); nil when nobody waits.

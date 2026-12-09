@@ -71,8 +71,12 @@ let profiles = ProfileStore(cacheRoot: cefRoot, config: config)
 // leaves its tabs to the CLI and the person.
 let isSpike = isTestBundle && (testCDPPort > 0 || testExtensionPath != nil)
 let model = MainActor.assumeIsolated { BrowserModel() }
+let usageSampler = MainActor.assumeIsolated { UsageSampler() }
+let thumbnails = MainActor.assumeIsolated { ThumbnailStore(root: root) }
+// No tab survives a relaunch yet, so no saved picture belongs to an open tab.
+MainActor.assumeIsolated { thumbnails.pruneOrphans(keeping: []) }
 let mainWindow: MainWindow? = isSpike ? nil : MainActor.assumeIsolated {
-    MainWindow(model: model, frameKey: MainWindow.frameKey(root: resolvedRoot))
+    MainWindow(model: model, usage: usageSampler, thumbnails: thumbnails, frameKey: MainWindow.frameKey(root: resolvedRoot))
 }
 let window: NSWindow = mainWindow?.window ?? {
     let window = NSWindow(
@@ -99,7 +103,8 @@ let testControl: TestControl? = {
 // Top-level code runs on the main thread, but Swift does not treat it as the main actor.
 let browser = MainActor.assumeIsolated {
     Browser(model: model, window: window, tabContainer: mainWindow?.tabContainer ?? window.contentView!,
-            profiles: profiles, extensions: extensions, logsFolder: Autoweb.paths.logsFolder)
+            profiles: profiles, extensions: extensions, usageSampler: usageSampler, thumbnails: thumbnails,
+            logsFolder: Autoweb.paths.logsFolder)
 }
 let cdpStateFile = root.appending(path: "cdp.json")
 if cdpPort > 0 {
@@ -115,6 +120,7 @@ MainActor.assumeIsolated {
         mainWindow.browser = browser
         MainMenu.install(for: mainWindow)
         appDelegate.onReopen = { mainWindow.showForPerson(nil) }
+        appDelegate.onOpenLink = { mainWindow.open($0) }
     }
 }
 // orderBack shows the window without making it key or activating the app, so the person keeps their focus.

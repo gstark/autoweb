@@ -249,6 +249,8 @@ extension MainWindow: NSTextFieldDelegate {
                 closePalette(restore: false)
             }
             return false
+        case .otherMouseDown:
+            return handleSideButton(event)
         case .keyDown:
             break
         default:
@@ -259,7 +261,14 @@ extension MainWindow: NSTextFieldDelegate {
             stepRecentTabs(back: flags.contains(.shift))
             return true
         }
-        guard let palette else { return false }
+        guard let palette else {
+            // Esc closes the find bar wherever the keyboard is in the window.
+            if event.keyCode == 53, flags.isEmpty, find.isOpen {
+                closeFind()
+                return true
+            }
+            return false
+        }
         // A key still being composed by an input method belongs to the field.
         if (paletteField.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
         switch event.keyCode {

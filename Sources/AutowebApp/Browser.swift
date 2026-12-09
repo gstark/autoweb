@@ -13,6 +13,10 @@ final class Browser {
     private let profiles: ProfileStore
     private let logsFolder: URL
     let extensions: ExtensionStore
+    /// CPU and memory for the sidebar and the Dashboard; samples only while the window can be seen.
+    let usageSampler: UsageSampler
+    /// The Dashboard's tab pictures.
+    let thumbnails: ThumbnailStore
     /// The local DevTools endpoint; nil when it could not start.
     var cdpProxy: CDPProxy?
     private var nextTabID = 1
@@ -38,7 +42,7 @@ final class Browser {
     static let immediate: Set<String> = [
         "version", "ws list", "close", "ws close", "ws close-all", "quit",
         "profile list", "profile delete", "profile proxy set", "profile proxy unset",
-        "cdp url", "cdp targets", "ext list", "ext load", "ext remove",
+        "cdp url", "cdp targets", "ext list", "ext load", "ext remove", "dashboard",
     ]
     static let known = Set(CommandRegistry.commands.map(\.name))
     /// Without --timeout, the CLI waits 120 s for an answer, then 10 s more.
@@ -49,8 +53,10 @@ final class Browser {
     static let profileReleaseDelay: Duration = .seconds(2)
 
     init(model: BrowserModel, window: NSWindow, tabContainer: NSView, profiles: ProfileStore, extensions: ExtensionStore,
-         logsFolder: URL) {
+         usageSampler: UsageSampler, thumbnails: ThumbnailStore, logsFolder: URL) {
         self.model = model
+        self.usageSampler = usageSampler
+        self.thumbnails = thumbnails
         self.extensions = extensions
         self.window = window
         self.tabContainer = tabContainer
@@ -81,8 +87,18 @@ final class Browser {
             response.sections = redactor.hide(in: response.sections)
             response.error = response.error.map { redactor.hide(in: $0) }
         }
+        noteCommand(request)
         log(request, response, started: started)
         return response
+    }
+
+    /// The Dashboard shows each tab's last agent command, and a picture of the tab after it.
+    private func noteCommand(_ request: Request) {
+        guard !Self.immediate.contains(request.command), let tab = model.workspace(named: request.workspace)?.currentTab,
+              !tab.isClosed else { return }
+        tab.lastCommand = request.command
+        tab.lastCommandAt = Date()
+        thumbnails.scheduleCapture(for: tab)
     }
 
     private func enqueue(_ request: Request) async -> Response {
@@ -276,6 +292,8 @@ final class Browser {
             return Response(ok: true, sections: [.bare(names.isEmpty ? "no workspaces were open" : "closed \(names.count) workspace(s): \(names.joined(separator: ", "))")])
         case "show":
             return show(request)
+        case "dashboard":
+            return try await dashboard(request)
         case "quit":
             for name in waiting.keys {
                 cancelQueued(name, because: "Autoweb is quitting")
@@ -476,6 +494,7 @@ final class Browser {
     /// Takes a closed tab out of its workspace: a close that autoweb asked for, or one the page made itself
     /// (window.close()). A workspace left with no tabs closes too.
     private func forget(_ tab: Tab) {
+        thumbnails.forget(tabID: tab.id, deleteFile: true)
         guard let workspace = tab.workspace, let index = workspace.tabs.firstIndex(where: { $0 === tab }) else { return }
         workspace.tabs.remove(at: index)
         if workspace.currentTabID == tab.id {
@@ -640,6 +659,18 @@ final class Browser {
     func personLoad(_ url: String, in tab: Tab) {
         tab.load(url)
         display(tab)
+        thumbnails.scheduleCapture(for: tab)
+    }
+
+    /// A web link another app handed over: a new tab in the `user` workspace, which opens ephemeral when needed.
+    func personOpenLink(_ url: URL) {
+        let name = "user"
+        let workspace = model.workspace(named: name) ?? (try? createWorkspace(name: name, profileName: nil))
+        guard let workspace else { return }
+        let tab = makeTab(in: workspace, url: url.absoluteString)
+        if workspace.currentTabID == nil { workspace.currentTabID = tab.id }
+        display(tab)
+        thumbnails.scheduleCapture(for: tab)
     }
 
     func personClose(_ tab: Tab) {
@@ -837,5 +868,64 @@ extension Browser {
         let record = try extensions.remove(id)
         let note = active ? "; this session keeps it loaded until Autoweb restarts" : ""
         return Response(ok: true, sections: [.bare("removed extension \(record.id) (\(record.name))\(note)")])
+    }
+}
+
+// MARK: - Dashboard
+
+extension Browser {
+    /// Every open tab as the Dashboard draws it, in sidebar order.
+    func dashboardTiles() -> [DashboardTileData] {
+        model.workspaces.flatMap { workspace in
+            workspace.tabs.map { tab in
+                DashboardTileData(
+                    id: tab.id, workspaceName: workspace.name, profileLabel: workspace.profileLabel,
+                    title: tab.title, url: tab.url, isDisplayed: tab.id == model.displayedTabID,
+                    isWorking: workspace.isWorking && tab.id == workspace.currentTabID, askMessage: tab.askMessage,
+                    isUnloaded: false, isMuted: false, lastCommand: tab.lastCommand, lastCommandAt: tab.lastCommandAt,
+                    thumbnail: thumbnails[tab.id])
+            }
+        }
+    }
+
+    /// `dashboard` opens the grid, `--hide` closes it, `-o` draws it offscreen into a PNG. None of them moves the
+    /// window or activates the app.
+    fileprivate func dashboard(_ request: Request) async throws -> Response {
+        if request.options["hide"] != nil {
+            guard request.options["out"] == nil else { throw Failure("use either --hide or -o, not both") }
+            let wasOpen = model.dashboardOpen
+            model.dashboardOpen = false
+            return Response(ok: true, sections: [.bare(wasOpen ? "closed the Dashboard" : "the Dashboard was not open")])
+        }
+        if let out = request.options["out"] {
+            _ = try PrivateFile.validateTarget(out)
+            // A fresh picture of every tab; a tab that cannot give one keeps its last picture or none.
+            let tabs = model.allTabs.filter { $0.isAttached && !$0.isClosed }
+            await withTaskGroup(of: Void.self) { group in
+                for tab in tabs {
+                    group.addTask { await self.thumbnails.capture(tab: tab) }
+                }
+            }
+            let tiles = dashboardTiles()
+            guard let png = DashboardExporter.renderPNG(tiles: tiles, columns: model.dashboardColumns) else {
+                throw Failure("could not draw the Dashboard")
+            }
+            try PrivateFile.write(png, toPath: out)
+            let pictures = tiles.filter { $0.thumbnail != nil }.count
+            let fields = ["- Tiles: \(tiles.count)", "- Pictures: \(pictures)", "- Bytes: \(png.count)"]
+            return Response(ok: true, sections: [.result(out), Section("Dashboard", fields.joined(separator: "\n"), format: .fields)])
+        }
+        model.settingsShown = false
+        model.dashboardOpen = true
+        let tiles = dashboardTiles()
+        let lines = tiles.map { tile in
+            let title = tile.title.isEmpty ? "(untitled)" : tile.title
+            let last = tile.lastCommand.map { ", last command \($0)" } ?? ""
+            return "- tab \(tile.id) in \(tile.workspaceName): \(title) <\(tile.url)>\(last)"
+        }
+        return Response(ok: true, sections: [
+            .bare("the Dashboard is open with \(tiles.count) tile(s)"),
+            Section("Tiles", lines.isEmpty ? "no tabs are open" : lines.joined(separator: "\n"), format: .lines),
+        ])
     }
 }
