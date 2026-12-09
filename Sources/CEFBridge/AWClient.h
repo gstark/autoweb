@@ -16,6 +16,7 @@ class AWClient : public CefClient,
                  public CefDialogHandler,
                  public CefDisplayHandler,
                  public CefDownloadHandler,
+                 public CefFindHandler,
                  public CefFocusHandler,
                  public CefJSDialogHandler,
                  public CefLifeSpanHandler,
@@ -30,6 +31,7 @@ class AWClient : public CefClient,
   CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
@@ -63,6 +65,14 @@ class AWClient : public CefClient,
   void OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
                          CefRefPtr<CefDownloadItem> download_item,
                          CefRefPtr<CefDownloadItemCallback> callback) override;
+
+  // CefFindHandler
+  void OnFindResult(CefRefPtr<CefBrowser> browser,
+                    int identifier,
+                    int count,
+                    const CefRect& selectionRect,
+                    int activeMatchOrdinal,
+                    bool finalUpdate) override;
 
   // CefFocusHandler
   bool OnSetFocus(CefRefPtr<CefBrowser> browser, FocusSource source) override;

@@ -138,6 +138,12 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
                  paramsJSON:(NSString *)paramsJSON;
 - (void)browserViewDidDetachDevTools:(AWBrowserView *)view;
 
+// Find in page
+- (void)browserView:(AWBrowserView *)view
+    didUpdateFindCount:(NSInteger)count
+    activeMatchOrdinal:(NSInteger)activeMatchOrdinal
+           finalUpdate:(BOOL)finalUpdate;
+
 @end
 
 // A view that holds one browser, which fills it and follows its size.
@@ -172,6 +178,14 @@ typedef void (^AWAuthCompletion)(NSString *_Nullable username, NSString *_Nullab
 - (void)goForward;
 - (void)reloadIgnoringCache:(BOOL)ignoreCache;
 - (void)stopLoad;
+
+// Find in page
+- (void)findText:(NSString *)text forward:(BOOL)forward matchCase:(BOOL)matchCase findNext:(BOOL)findNext;
+- (void)stopFindingClearSelection:(BOOL)clearSelection;
+
+// Zoom and audio
+@property(nonatomic) double zoomLevel;
+@property(nonatomic, getter=isAudioMuted) BOOL audioMuted;
 
 // Closes only this browser without quitting the message loop.
 - (void)closeBrowserForce:(BOOL)force;

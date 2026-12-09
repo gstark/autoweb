@@ -285,6 +285,23 @@ void AWClient::OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
   }
 }
 
+void AWClient::OnFindResult(CefRefPtr<CefBrowser> browser,
+                            int identifier,
+                            int count,
+                            const CefRect& selectionRect,
+                            int activeMatchOrdinal,
+                            bool finalUpdate) {
+  AWBrowserView* owner = LookupView(browser->GetIdentifier());
+  id<AWBrowserViewDelegate> delegate = owner.delegate;
+  if (owner && delegate &&
+      [delegate respondsToSelector:@selector(browserView:didUpdateFindCount:activeMatchOrdinal:finalUpdate:)]) {
+    [delegate browserView:owner
+        didUpdateFindCount:static_cast<NSInteger>(count)
+        activeMatchOrdinal:static_cast<NSInteger>(activeMatchOrdinal)
+               finalUpdate:(finalUpdate ? YES : NO)];
+  }
+}
+
 bool AWClient::OnSetFocus(CefRefPtr<CefBrowser> browser, FocusSource source) {
   // Block navigation-driven focus requests so page loads never steal focus from the person's active app.
   // Allow FOCUS_SOURCE_SYSTEM so clicking directly into the Autoweb window still lets a person type.

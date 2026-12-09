@@ -120,6 +120,7 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   BOOL _canGoBack;
   BOOL _canGoForward;
   BOOL _isLoading;
+  BOOL _desiredAudioMuted;
 }
 
 - (void)commonInit {
@@ -250,6 +251,47 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   }
 }
 
+- (void)findText:(NSString*)text forward:(BOOL)forward matchCase:(BOOL)matchCase findNext:(BOOL)findNext {
+  if (!_browser || !_browser->GetHost() || !text) {
+    return;
+  }
+  _browser->GetHost()->Find(text.UTF8String, forward ? true : false, matchCase ? true : false,
+                            findNext ? true : false);
+}
+
+- (void)stopFindingClearSelection:(BOOL)clearSelection {
+  if (_browser && _browser->GetHost()) {
+    _browser->GetHost()->StopFinding(clearSelection ? true : false);
+  }
+}
+
+- (double)zoomLevel {
+  if (_browser && _browser->GetHost()) {
+    return _browser->GetHost()->GetZoomLevel();
+  }
+  return 0.0;
+}
+
+- (void)setZoomLevel:(double)zoomLevel {
+  if (_browser && _browser->GetHost()) {
+    _browser->GetHost()->SetZoomLevel(zoomLevel);
+  }
+}
+
+- (BOOL)isAudioMuted {
+  if (_browser && _browser->GetHost()) {
+    return _browser->GetHost()->IsAudioMuted() ? YES : NO;
+  }
+  return _desiredAudioMuted;
+}
+
+- (void)setAudioMuted:(BOOL)audioMuted {
+  _desiredAudioMuted = audioMuted;
+  if (_browser && _browser->GetHost()) {
+    _browser->GetHost()->SetAudioMuted(audioMuted ? true : false);
+  }
+}
+
 - (void)closeBrowserForce:(BOOL)force {
   if (_browser && _browser->GetHost()) {
     _browser->GetHost()->CloseBrowser(force ? true : false);
@@ -264,6 +306,9 @@ class AWDevToolsObserver : public CefDevToolsMessageObserver {
   NSView* view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
   view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   self.hidden = !_active;
+  if (_desiredAudioMuted) {
+    browser->GetHost()->SetAudioMuted(true);
+  }
 }
 
 - (void)detachBrowser {
