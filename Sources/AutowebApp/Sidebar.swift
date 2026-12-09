@@ -1,4 +1,5 @@
 import AppKit
+import AutowebCore
 import SwiftUI
 
 /// From the window's top edge: back, forward, reload and new tab beside the traffic lights, the displayed tab's
@@ -82,7 +83,7 @@ private struct UsageFooter: View {
                 .help(usage.tooltip ?? "CPU and memory of Autoweb and its helper processes")
             Spacer(minLength: 0)
             Button(action: toggleDashboard) {
-                Image(systemName: "square.grid.2x2").symbolVariant(model.dashboardOpen ? .fill : .none)
+                Image(systemName: "square.grid.2x2").symbolVariant(model.isDashboardOpen ? .fill : .none)
             }
             .buttonStyle(.borderless)
             .help("Dashboard (⌘D)")
@@ -119,7 +120,7 @@ private struct AddressPill: View {
         Button(action: open) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                Text(shown.isEmpty ? "Search or enter address" : Self.short(shown))
+                Text(shown.isEmpty ? "Search or enter address" : URLDisplay.short(shown))
                     .foregroundStyle(shown.isEmpty ? .secondary : .primary)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
@@ -130,13 +131,6 @@ private struct AddressPill: View {
         }
         .buttonStyle(.plain)
         .help(shown.isEmpty ? "Open an address (⌘L)" : shown)
-    }
-
-    /// The host and path, without the scheme or a trailing slash.
-    static func short(_ url: String) -> String {
-        guard let components = URLComponents(string: url), let host = components.host, !host.isEmpty else { return url }
-        let path = components.path == "/" ? "" : components.path
-        return host + path
     }
 }
 
@@ -207,13 +201,20 @@ private struct TabRow: View {
     var body: some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 0) {
-                Text(title).lineLimit(1).truncationMode(.tail)
-                if !tab.title.isEmpty, !tab.url.isEmpty, tab.url != "about:blank" {
-                    Text(AddressPill.short(tab.url)).font(.caption2).foregroundStyle(.secondary)
+                Text(URLDisplay.tabTitle(title: tab.title, url: tab.url)).lineLimit(1).truncationMode(.tail)
+                let address = URLDisplay.short(tab.url)
+                if !tab.title.isEmpty, !address.isEmpty {
+                    Text(address).font(.caption2).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
             }
+            .opacity(tab.isUnloaded ? 0.55 : 1)
             Spacer(minLength: 0)
+            if tab.isUnloaded {
+                Image(systemName: "moon.zzz").font(.system(size: 10)).foregroundStyle(.tertiary)
+                    .help("Not loaded, to save memory: loads when opened")
+                    .accessibilityLabel("Not loaded")
+            }
             ActivityDot(asking: tab.askMessage, working: working)
             ZStack {
                 if hovering {
@@ -225,11 +226,6 @@ private struct TabRow: View {
             .frame(width: 14)
         }
         .onHover { hovering = $0 }
-    }
-
-    private var title: String {
-        if !tab.title.isEmpty { return tab.title }
-        return tab.url.isEmpty || tab.url == "about:blank" ? "New Tab" : AddressPill.short(tab.url)
     }
 }
 

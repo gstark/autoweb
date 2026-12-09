@@ -20,7 +20,7 @@ extension Browser {
     /// While the Dashboard can be seen: new pictures for the stale tabs among `ids` (every stale tab when nil). A tab
     /// still loading gets a follow-up chain, since a picture now would show half a page.
     func refreshStaleThumbnails(_ ids: Set<Int>? = nil) {
-        guard model.dashboardOpen, thumbnails.isVisible else { return }
+        guard model.isDashboardOpen, thumbnails.isVisible else { return }
         let wanted = ids ?? thumbnails.staleTabIDs
         let tabs = model.allTabs.filter { wanted.contains($0.id) && $0.isAttached && !$0.isClosed }
         var settled: [Tab] = []
@@ -42,8 +42,8 @@ extension Browser {
     func dashboard(_ request: Request) async throws -> Response {
         if request.options["hide"] != nil {
             guard request.options["out"] == nil else { throw Failure("use either --hide or -o, not both") }
-            let wasOpen = model.dashboardOpen
-            model.dashboardOpen = false
+            let wasOpen = model.isDashboardOpen
+            if wasOpen { model.modal = .none }
             return Response(ok: true, sections: [.bare(wasOpen ? "closed the Dashboard" : "the Dashboard was not open")])
         }
         if let out = request.options["out"] {
@@ -56,7 +56,8 @@ extension Browser {
                 }
             }
             let tiles = dashboardTiles()
-            guard let png = DashboardExporter.renderPNG(tiles: tiles, columns: model.dashboardColumns) else {
+            guard let png = DashboardExporter.renderPNG(tiles: tiles, columns: model.dashboardColumns,
+                                                         theme: model.appearance.theme) else {
                 throw Failure("could not draw the Dashboard")
             }
             try PrivateFile.write(png, toPath: out)
@@ -65,8 +66,7 @@ extension Browser {
             return Response(ok: true, sections: [.result(out), Section("Dashboard", fields.joined(separator: "\n"), format: .fields)],
                             artifactPath: out)
         }
-        model.settingsShown = false
-        model.dashboardOpen = true
+        model.modal = .dashboard
         refreshStaleThumbnails()
         let tiles = dashboardTiles()
         let lines = tiles.map { tile in

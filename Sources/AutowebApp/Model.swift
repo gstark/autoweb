@@ -11,13 +11,18 @@ final class BrowserModel {
     private(set) var displayedTabID: Int?
     /// Tab IDs, the most recently displayed first, for the ⌃⇥ switcher. Closed tabs drop out in `recentTabs`.
     private(set) var mruTabIDs: [Int] = []
-    /// The Dashboard covers the content area (⌘D, `autoweb dashboard`).
-    var dashboardOpen = false
+    /// What covers the content area: the Dashboard (⌘D, `autoweb dashboard`) or Settings (⌘,, `autoweb://settings`).
+    /// One value, so the two can never both be open.
+    var modal: ContentModal = .none {
+        didSet { if case .settings(let section) = modal { lastSettingsSection = section } }
+    }
+    /// The section Settings opens on next: the one the person left it on.
+    var lastSettingsSection: SettingsSection = .general
+    /// Bumped whenever config, extensions or passkeys change, from the window or the CLI, so an open Settings tab
+    /// reads them again.
+    var settingsRevision = 0
     /// 0 is a responsive grid, 1...6 a fixed count of columns.
     var dashboardColumns = 0
-    /// The Settings tab covers the content area (⌘,, `autoweb://settings`).
-    var settingsShown = false
-    var settingsSection: SettingsSection = .general
     var appearance = SettingsAppearance()
     /// Why `workspaces.json` could not be read at launch; the sidebar shows it, and nothing is saved this run.
     var workspacesProblem: String?
@@ -27,6 +32,18 @@ final class BrowserModel {
 
     /// Called when anything `workspaces.json` keeps may have changed (a tab, a URL, a title, the displayed tab).
     @ObservationIgnored var onSaveNeeded: (() -> Void)?
+
+    var isDashboardOpen: Bool { modal == .dashboard }
+    var isSettingsShown: Bool { if case .settings = modal { true } else { false } }
+    var hasModal: Bool { modal != .none }
+    var activeSettingsSection: SettingsSection {
+        if case .settings(let section) = modal { return section }
+        return lastSettingsSection
+    }
+
+    func nextWorkspaceName() -> String {
+        WorkspaceName.nextAvailable(taking: Set(workspaces.map(\.name)))
+    }
 
     func workspace(named name: String) -> Workspace? {
         workspaces.first { $0.name == name }
@@ -67,6 +84,11 @@ final class BrowserModel {
         workspaces.removeAll { $0 === workspace }
         workspace.releaseProfile()
     }
+}
+
+/// What covers the content area over the tabs.
+enum ContentModal: Equatable {
+    case none, dashboard, settings(SettingsSection)
 }
 
 /// An agent's set of tabs on one profile. Commands for a workspace run one at a time (Browser's queue).

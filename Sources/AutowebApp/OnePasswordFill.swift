@@ -40,7 +40,7 @@ extension Browser {
 extension MainWindow {
     /// ⌘\: the displayed tab's page.
     @objc func autofillWithOnePassword(_ sender: Any?) {
-        guard let tab = displayedTab, !model.dashboardOpen, !model.settingsShown else { NSSound.beep(); return }
+        guard let tab = displayedTab, !model.hasModal else { NSSound.beep(); return }
         openOnePassword(for: tab)
     }
 
@@ -60,6 +60,7 @@ extension MainWindow {
             onComplete: { [weak self] in self?.closeOnePassword() },
             onCancel: { [weak self] in self?.closeOnePassword() })
         let panel = OnePasswordPickerPanel(picker: picker)
+        panel.appearance = model.appearance.theme.nsAppearance
         onePasswordPanel = panel
         panel.present(over: window)
         picker.load()

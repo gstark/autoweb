@@ -1,4 +1,5 @@
 import AppKit
+import AutowebCore
 import SwiftUI
 
 /// One tab as the Dashboard shows it. A value, so the grid also renders offscreen for `autoweb dashboard -o`.
@@ -27,6 +28,8 @@ struct DashboardView: View {
     var onClose: (Int) -> Void = { _ in }
     var onToggleMute: (Int) -> Void = { _ in }
     var onDismiss: () -> Void = {}
+    /// Room above the header for the window's see-through title bar; the background still reaches the top.
+    var topInset: CGFloat = 0
 
     /// The tile order while the pointer is over the grid, so a tile does not move away just as it is clicked.
     @State private var frozen: [Int]?
@@ -37,6 +40,8 @@ struct DashboardView: View {
             Divider()
             grid
         }
+        .padding(.top, topInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -111,7 +116,7 @@ private struct DashboardTile: View {
         VStack(alignment: .leading, spacing: 6) {
             thumbnail
             HStack(spacing: 6) {
-                Text(title).lineLimit(1).truncationMode(.tail)
+                Text(URLDisplay.tabTitle(title: tile.title, url: tile.url)).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
                 if tile.isMuted {
                     Image(systemName: "speaker.slash.fill").font(.system(size: 10)).foregroundStyle(.secondary)
@@ -192,24 +197,27 @@ private struct DashboardTile: View {
                 }
             }
     }
-
-    private var title: String {
-        if !tile.title.isEmpty { return tile.title }
-        return tile.url.isEmpty || tile.url == "about:blank" ? "New Tab" : tile.url
-    }
 }
 
 /// `autoweb dashboard -o grid.png`: the grid drawn offscreen from the view tree, so no Screen Recording permission.
 enum DashboardExporter {
     @MainActor
-    static func renderPNG(tiles: [DashboardTileData], columns: Int, width: CGFloat = 1280, height: CGFloat = 820) -> Data? {
+    static func renderPNG(tiles: [DashboardTileData], columns: Int, theme: SettingsTheme = .system,
+                          width: CGFloat = 1280, height: CGFloat = 820) -> Data? {
         let rect = NSRect(x: 0, y: 0, width: width, height: height)
         let view = NSHostingView(rootView: DashboardView(tiles: tiles, columns: .constant(columns), usageLine: nil)
-            .frame(width: width, height: height))
+            .frame(width: width, height: height)
+            .preferredColorScheme(theme.colorScheme))
         view.frame = rect
-        view.layoutSubtreeIfNeeded()
-        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: rect) else { return nil }
-        view.cacheDisplay(in: rect, to: bitmap)
-        return bitmap.representation(using: .png, properties: [:])
+        // Offscreen, the view is in no window, so it takes the theme only from here; the dynamic colors resolve
+        // against the drawing appearance.
+        view.appearance = theme.nsAppearance
+        var bitmap: NSBitmapImageRep?
+        (theme.nsAppearance ?? NSApp.effectiveAppearance).performAsCurrentDrawingAppearance {
+            view.layoutSubtreeIfNeeded()
+            bitmap = view.bitmapImageRepForCachingDisplay(in: rect)
+            if let bitmap { view.cacheDisplay(in: rect, to: bitmap) }
+        }
+        return bitmap?.representation(using: .png, properties: [:])
     }
 }

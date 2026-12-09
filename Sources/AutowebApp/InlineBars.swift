@@ -5,16 +5,19 @@ extension MainWindow {
     /// The ask bar floats over the bottom of the content area. Its host is always in place and sizes to its SwiftUI
     /// content, so with no bar it is empty and zero-sized and takes no clicks. Showing the bar changes only the model:
     /// no window is ordered, made key or activated, and no field takes the keyboard.
-    func installInlineBars() {
+    /// Hidden while there is no question or the Dashboard or Settings covers the page.
+    func installAskBar() -> NSView {
         let ask = NSHostingView(rootView: AskBarHost(model: model) { [weak self] in self?.openOnePassword(for: $0) })
         ask.translatesAutoresizingMaskIntoConstraints = false
-        contentArea.addSubview(ask, positioned: .above, relativeTo: tabContainer)
+        ask.isHidden = true
+        contentArea.addSubview(ask)
         ask.sizingOptions = [.intrinsicContentSize]
         NSLayoutConstraint.activate([
             ask.centerXAnchor.constraint(equalTo: contentArea.centerXAnchor),
             ask.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor, constant: -16),
             ask.widthAnchor.constraint(lessThanOrEqualTo: contentArea.widthAnchor, constant: -32),
         ])
+        return ask
     }
 }
 
@@ -23,7 +26,7 @@ private struct AskBarHost: View {
     let onePassword: (Tab) -> Void
 
     var body: some View {
-        if let tab = model.displayedTab, let message = tab.askMessage {
+        if !model.hasModal, let tab = model.displayedTab, let message = tab.askMessage {
             AskBar(message: message, onePassword: { onePassword(tab) }) { tab.completeAsk() }
         }
     }

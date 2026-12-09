@@ -58,6 +58,8 @@ final class ConfigStore {
     private(set) var configFile: ConfigFile
     /// True when `config.json` existed on disk (or could not be read) and failed to parse; proxy checks fail closed.
     private(set) var loadFailed: Bool
+    /// Called after every write, so an open Settings tab shows what the CLI or the person changed.
+    var onChange: (() -> Void)?
 
     init(file: URL) {
         self.file = file
@@ -143,6 +145,7 @@ final class ConfigStore {
             configFile = ConfigFile()
             loadFailed = true
         }
+        onChange?()
     }
 
     private static func object(_ data: Data?) throws -> [String: Any] {
@@ -172,13 +175,6 @@ private struct Lenient<Value: Decodable>: Decodable {
 
 extension Browser {
     func configCommand(_ request: Request) async throws -> Response {
-        let response = try configNow(request)
-        // `adblock` takes effect on the tabs before the reply, so the next command's page is already filtered.
-        if request.command != "config get", request.command != "config list" { await syncAdBlock() }
-        return response
-    }
-
-    private func configNow(_ request: Request) throws -> Response {
         if request.command == "config list" {
             let (workspace, profile) = try configTarget(request)
             let file = config.hierarchy()
@@ -206,13 +202,40 @@ extension Browser {
                 value = .proxy(spec)
             }
             let scope = try configScope(request)
-            try setConfig(key, value, scope: scope)
+            try await applyConfig(key, value, scope: scope)
             return Response(ok: true, sections: [.result("\(key)=\(value.displayValue) for \(scope)")])
         default:
             let scope = try configScope(request)
-            try setConfig(key, nil, scope: scope)
+            try await applyConfig(key, nil, scope: scope)
             return Response(ok: true, sections: [.result("removed \(key) from \(scope)")])
         }
+    }
+
+    /// `adblock` takes effect on the tabs before this returns, so the next command's page is already filtered.
+    func applyConfig(_ key: ConfigKey, _ value: ConfigValue?, scope: ConfigScope) async throws {
+        try setConfig(key, value, scope: scope)
+        if key == .adblock { await syncAdBlock() }
+    }
+
+    /// The Settings tab's change to a global value. It returns at once; the tabs' filters follow a moment later.
+    func setGlobalConfigFromUI(_ key: ConfigKey, rawValue: String?) throws {
+        let value = try rawValue.map { try ConfigValue.validate(key: key, rawValue: $0, requireCompleteProxyCredentials: true) }
+        try setConfig(key, value, scope: .global)
+        if key == .adblock { Task { await self.syncAdBlock() } }
+    }
+
+    func removeExtensionFromUI(_ id: String) throws {
+        _ = try extensions.remove(id)
+    }
+
+    /// What the Settings tab lists: the global values from memory, the extensions and the stored passkeys.
+    func settingsState() -> SettingsState {
+        SettingsState(
+            globalValues: config.hierarchy().global,
+            extensions: extensions.records.map {
+                SettingsExtensionItem(id: $0.id, name: $0.name, version: $0.version, path: $0.sourcePath)
+            },
+            passkeys: passkeys.list().map(SettingsPasskeyItem.init))
     }
 
     /// Writes one setting and applies what takes effect at once: a profile's proxy, and the tabs' mute.

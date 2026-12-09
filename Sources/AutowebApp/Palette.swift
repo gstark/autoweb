@@ -260,9 +260,16 @@ extension MainWindow: NSTextFieldDelegate {
             return true
         }
         guard let palette else {
-            // Esc closes the find bar wherever the keyboard is in the window.
-            if event.keyCode == 53, flags.isEmpty, find.isOpen {
-                closeFind()
+            guard event.keyCode == 53, flags.isEmpty else { return false }
+            // An input method still composing takes Esc to cancel the composition.
+            if (window.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
+            // Esc closes the Dashboard or Settings first, then the find bar, wherever the keyboard is in the window.
+            if model.hasModal {
+                model.modal = .none
+                return true
+            }
+            if find.isOpen {
+                closeFind(restoreResponder: true)
                 return true
             }
             return false
@@ -294,8 +301,8 @@ extension MainWindow: NSTextFieldDelegate {
 
     private func tabItems(_ tabs: [Tab]) -> [Palette.Item] {
         tabs.map { tab in
-            let host = URL(string: tab.url)?.host() ?? (tab.url == "about:blank" ? "" : tab.url)
-            let title = tab.title.isEmpty ? (host.isEmpty ? "New Tab" : host) : tab.title
+            let host = URLDisplay.host(tab.url)
+            let title = URLDisplay.tabTitle(title: tab.title, url: tab.url)
             let detail = [host, tab.workspace?.name ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
             return Palette.Item(id: tab.id, title: title, detail: detail)
         }

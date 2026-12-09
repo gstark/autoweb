@@ -1,3 +1,4 @@
+import AppKit
 import AutowebCore
 import SwiftUI
 
@@ -34,23 +35,28 @@ struct SettingsPasskeyItem: Identifiable, Equatable {
 enum SettingsTheme: String, CaseIterable, Identifiable {
     case system, light, dark
     var id: Self { self }
-}
 
-enum SettingsSidebarSide: String, CaseIterable, Identifiable {
-    case left, right
-    var id: Self { self }
-}
+    /// nil follows the Mac's own setting.
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
 
-enum SettingsDashboardDensity: String, CaseIterable, Identifiable {
-    case compact, regular, spacious
-    var id: Self { self }
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
 }
 
 /// Window-level look. The owner stores it; the Settings tab only edits it.
 struct SettingsAppearance: Equatable {
     var theme: SettingsTheme = .system
-    var sidebarSide: SettingsSidebarSide = .left
-    var dashboardDensity: SettingsDashboardDensity = .regular
 }
 
 /// What the Settings tab shows. A key missing from `globalValues` uses its built-in default.
@@ -66,13 +72,19 @@ struct SettingsView: View {
     @Binding var section: SettingsSection
     @Binding var appearance: SettingsAppearance
     let state: SettingsState
-    /// Sets the global value for a key, or clears it (back to the default) with nil.
-    let onSetConfig: (ConfigKey, String?) -> Void
+    /// Sets the global value for a key, or clears it (back to the default) with nil. false when the value was refused.
+    let onSetConfig: (ConfigKey, String?) -> Bool
     /// Removes the extension with this id.
     let onRemoveExtension: (String) -> Void
     /// Deletes the passkey with this id from this profile.
     let onDeletePasskey: (String, String) -> Void
     let onClose: () -> Void
+    /// Room above the header for the window's see-through title bar; the background still reaches the top.
+    var topInset: CGFloat = 0
+
+    /// Only the keys the running app applies. `autoplay`, `back-forward-cache`, `images` and a global `proxy` are
+    /// left out until something reads them at runtime: a control that changes nothing would mislead.
+    static let editableGlobalKeys: [ConfigKey] = [.backgroundAudio, .unload, .unloadMinutes, .closeUnusedDays, .adblock]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -81,7 +93,9 @@ struct SettingsView: View {
             Form { content }
                 .formStyle(.grouped)
         }
-        .frame(minWidth: 520, minHeight: 420)
+        .padding(.top, topInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
         .onExitCommand(perform: onClose)
     }
 
@@ -114,7 +128,7 @@ struct SettingsView: View {
 
     private var general: some View {
         Section {
-            ForEach(ConfigKey.allCases, id: \.self) { key in
+            ForEach(Self.editableGlobalKeys, id: \.self) { key in
                 ConfigRow(key: key, value: state.globalValues[key]) { onSetConfig(key, $0) }
             }
         } header: {
@@ -130,12 +144,6 @@ struct SettingsView: View {
         Section("Appearance") {
             Picker("Theme", selection: $appearance.theme) {
                 ForEach(SettingsTheme.allCases) { Text($0.rawValue.capitalized).tag($0) }
-            }
-            Picker("Sidebar", selection: $appearance.sidebarSide) {
-                ForEach(SettingsSidebarSide.allCases) { Text($0.rawValue.capitalized).tag($0) }
-            }
-            Picker("Dashboard density", selection: $appearance.dashboardDensity) {
-                ForEach(SettingsDashboardDensity.allCases) { Text($0.rawValue.capitalized).tag($0) }
             }
         }
     }
@@ -190,7 +198,7 @@ struct SettingsView: View {
 private struct ConfigRow: View {
     let key: ConfigKey
     let value: ConfigValue?
-    let set: (String?) -> Void
+    let set: (String?) -> Bool
     @State private var draft = ""
 
     var body: some View {
@@ -205,7 +213,7 @@ private struct ConfigRow: View {
     @ViewBuilder private var control: some View {
         switch key.valueKind {
         case .toggle:
-            Picker("", selection: Binding(get: { value?.boolValue }, set: { set($0.map { $0 ? "on" : "off" }) })) {
+            Picker("", selection: Binding(get: { value?.boolValue }, set: { _ = set($0.map { $0 ? "on" : "off" }) })) {
                 Text("Default (\(key.defaultDisplayValue))").tag(Bool?.none)
                 Text("On").tag(Bool?.some(true))
                 Text("Off").tag(Bool?.some(false))
@@ -217,13 +225,25 @@ private struct ConfigRow: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: key.valueKind == .proxy ? 200 : 70)
                     .multilineTextAlignment(key.valueKind == .proxy ? .leading : .trailing)
-                    .onSubmit { set(draft.trimmingCharacters(in: .whitespaces).isEmpty ? nil : draft) }
+                    .onSubmit(submit)
                 if value != nil {
-                    Button("Reset") { set(nil) }
+                    Button("Reset") { _ = set(nil) }
                 }
             }
             .onAppear { draft = value?.displayValue ?? "" }
             .onChange(of: value) { draft = value?.displayValue ?? "" }
+        }
+    }
+
+    /// A refused value goes back to the stored one at once, so the field never shows text that is not in effect.
+    private func submit() {
+        let trimmed = draft.trimmingCharacters(in: .whitespaces)
+        if !set(trimmed.isEmpty ? nil : trimmed) {
+            draft = value?.displayValue ?? ""
+        } else if trimmed.isEmpty {
+            draft = ""
+        } else if let normalized = try? ConfigValue.validate(key: key, rawValue: trimmed).displayValue {
+            draft = normalized
         }
     }
 }

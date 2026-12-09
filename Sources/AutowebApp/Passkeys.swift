@@ -10,6 +10,11 @@ import Foundation
 final class PasskeyManager {
     let store: PasskeyStore
     private var authenticators: [Int: String] = [:]
+    /// Passkeys deleted while their removal from the open tabs is still under way, as "<profile>\0<id>". A sync in
+    /// that window would read them from an authenticator and write them back.
+    private var pendingDeletions: Set<String> = []
+    /// Called when passkeys.json gains, changes or loses a passkey.
+    var onChange: (() -> Void)?
 
     init(file: URL) {
         let root = file.hasDirectoryPath ? file : file.deletingLastPathComponent()
@@ -56,9 +61,11 @@ final class PasskeyManager {
         let existing = (try? store.list(profile: profileName)) ?? []
         let existingByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
         let now = Date()
+        var changed = false
 
         for raw in rawCredentials {
-            guard var incoming = StoredPasskey(cdpCredential: raw, profile: profileName, createdAt: now) else {
+            guard var incoming = StoredPasskey(cdpCredential: raw, profile: profileName, createdAt: now),
+                  !pendingDeletions.contains(Self.deletionKey(profile: profileName, id: incoming.id)) else {
                 continue
             }
             if let current = existingByID[incoming.id] {
@@ -68,9 +75,20 @@ final class PasskeyManager {
                 incoming.createdAt = current.createdAt
                 if incoming == current { continue }
             }
-            try? store.upsert(incoming)
+            if (try? store.upsert(incoming)) != nil { changed = true }
         }
+        if changed { onChange?() }
     }
+
+    func beginPendingDeletion(_ passkey: StoredPasskey) {
+        pendingDeletions.insert(Self.deletionKey(profile: passkey.profile, id: passkey.id))
+    }
+
+    func finishPendingDeletion(_ passkey: StoredPasskey) {
+        pendingDeletions.remove(Self.deletionKey(profile: passkey.profile, id: passkey.id))
+    }
+
+    private static func deletionKey(profile: String, id: String) -> String { "\(profile)\0\(id)" }
 
     /// Takes a deleted passkey out of the virtual authenticators of `tabs`, so the next sync cannot bring it back.
     func removeFromAuthenticators(_ passkey: StoredPasskey, tabs: [Tab]) async {
@@ -94,7 +112,10 @@ final class PasskeyManager {
 
     /// Deletes the single passkey matching `idPrefix` (within `profile`, if given) and returns it.
     func delete(idPrefix: String, profile: String? = nil) throws -> StoredPasskey {
-        if let removed = try store.remove(id: idPrefix, profile: profile) { return removed }
+        if let removed = try store.remove(id: idPrefix, profile: profile) {
+            onChange?()
+            return removed
+        }
         if idPrefix.count < PasskeyStore.minimumPrefixLength {
             throw Failure("no passkey matches '\(idPrefix)' (prefixes must be at least \(PasskeyStore.minimumPrefixLength) characters)")
         }
@@ -115,10 +136,12 @@ extension Browser {
     }
 
     /// Deletes a stored passkey and takes it out of the open tabs' authenticators too: left there, the next sync
-    /// would write it back to passkeys.json.
+    /// would write it back to passkeys.json. Syncs that run meanwhile skip it.
     @discardableResult
     func deletePasskey(id: String, profile: String?) async throws -> StoredPasskey {
         let deleted = try passkeys.delete(idPrefix: id, profile: profile)
+        passkeys.beginPendingDeletion(deleted)
+        defer { passkeys.finishPendingDeletion(deleted) }
         await forgetInOpenTabs(deleted)
         return deleted
     }

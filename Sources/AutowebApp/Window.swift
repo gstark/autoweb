@@ -38,8 +38,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let thumbnails: ThumbnailStore
     /// The ⌘F bar over the displayed tab.
     let find = FindBarState()
-    /// The Dashboard, the Settings tab and the find bar, each over the tabs; hidden while closed.
-    private var panelHosts: [NSView] = []
+    /// Over the tabs, bottom to top: the find bar, the ask bar, then the Dashboard or Settings. Each is hidden while it
+    /// has nothing to show, so it takes no clicks; the palette goes on top of them all while it is open.
+    private var findBarHost: NSView!
+    private var askBarHost: NSView!
+    private var modalHost: NSView!
+    /// The tab the find bar searched last, so its highlights go even after another tab is shown.
+    private weak var findTab: Tab?
+    /// Who had the keyboard before ⌘F.
+    private var findReturn: NSResponder?
+    /// A link opened while another app was active: LaunchServices often activates Autoweb a moment later, and the
+    /// window comes forward then. `open -g` never activates Autoweb, so nothing moves.
+    private var pendingDeepLinkRaiseDeadline: ContinuousClock.Instant?
     /// Browser adds each tab's AWBrowserView here.
     let tabContainer = NSView()
     /// Set once Browser exists; the sidebar, menus and palette act through it.
@@ -52,10 +62,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
     let paletteField = PaletteField()
     /// Who had the keyboard before the palette opened.
     var paletteReturn: NSResponder?
-    private var keyMonitor: Any?
+    /// nonisolated(unsafe) so deinit, which is not on the main actor, can remove it.
+    nonisolated(unsafe) private var keyMonitor: Any?
     /// The person's 1Password picker while it is open.
     var onePasswordPanel: OnePasswordPickerPanel?
     private let frameKey: String
+    /// Beside the frame, per root, so a test root never changes the person's own theme.
+    private let themeKey: String
+    /// The theme in UserDefaults; written only when the person changes it, so a test leaves no key behind.
+    private var persistedTheme: SettingsTheme
 
     static let defaultSize = NSSize(width: 1280, height: 820)
 
@@ -66,6 +81,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
         self.usage = usage
         self.thumbnails = thumbnails
         self.frameKey = frameKey
+        themeKey = frameKey.hasSuffix(".windowFrame")
+            ? String(frameKey.dropLast(".windowFrame".count)) + ".theme" : frameKey + ".theme"
+        if let saved = UserDefaults.standard.string(forKey: themeKey).flatMap(SettingsTheme.init(rawValue:)) {
+            model.appearance.theme = saved
+        }
+        persistedTheme = model.appearance.theme
         window = NonActivatingWindow(
             contentRect: NSRect(origin: .zero, size: Self.defaultSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -88,8 +109,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
             tabContainer.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor),
             tabContainer.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor),
         ])
-        installInlineBars()
-        installPanels()
+        findBarHost = installFindBar()
+        askBarHost = installAskBar()
+        modalHost = installModal()
 
         let sidebarHost = NSHostingController(rootView: SidebarView(model: model, window: self))
         // The sidebar reaches the window's top edge, so its buttons sit beside the traffic lights.
@@ -127,12 +149,20 @@ final class MainWindow: NSObject, NSWindowDelegate {
         window.delegate = self
         NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged(_:)),
                                                name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(appBecameActive(_:)),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .leftMouseDown, .otherMouseDown]) { [weak self] event in
             // Local monitors run on the main thread.
             nonisolated(unsafe) let seen = event
             let handled = MainActor.assumeIsolated { self?.handleKey(seen) ?? false }
             return handled ? nil : event
         }
+        trackUIState()
+    }
+
+    deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        NotificationCenter.default.removeObserver(self)
     }
 
     /// For a launch or an agent's `show`: on screen behind every other window, never key, never activating.
@@ -143,12 +173,18 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     /// CPU sampling and tab pictures run only while some of the window can be seen: not hidden, minimized or covered.
     func updateVisibility() {
-        let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        let visible = window.isVisiblyOnScreen
         usage.setVisible(visible)
         thumbnails.setVisible(visible)
     }
 
     @objc private func visibilityChanged(_ notification: Notification) { updateVisibility() }
+
+    @objc private func appBecameActive(_ notification: Notification) {
+        guard let deadline = pendingDeepLinkRaiseDeadline else { return }
+        pendingDeepLinkRaiseDeadline = nil
+        if ContinuousClock.now <= deadline { showForPerson(nil) }
+    }
 
     /// The person's own Show Browser or Dock click. Only while Autoweb is already the active app does the window come
     /// forward; otherwise it stays behind, as for an agent.
@@ -189,15 +225,23 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     var displayedTab: Tab? { model.displayedTab }
 
-    @objc func goBack(_ sender: Any?) { displayedTab?.view?.goBack() }
-    @objc func goForward(_ sender: Any?) { displayedTab?.view?.goForward() }
-    @objc func reloadPage(_ sender: Any?) { displayedTab?.view?.reloadIgnoringCache(false) }
+    /// The tab shown under no Dashboard or Settings: the one the person's page actions apply to.
+    private var actionTab: Tab? { model.hasModal ? nil : displayedTab }
+
+    @objc func goBack(_ sender: Any?) { if let tab = actionTab { browser?.personGoBack(tab) } }
+    @objc func goForward(_ sender: Any?) { if let tab = actionTab { browser?.personGoForward(tab) } }
+    @objc func reloadPage(_ sender: Any?) { if let tab = actionTab { browser?.personReload(tab) } }
     @objc func openLocation(_ sender: Any?) { openAddressPalette(newTab: false) }
     @objc func newTab(_ sender: Any?) { openAddressPalette(newTab: true) }
     @objc func toggleSidebar(_ sender: Any?) { split.toggleSidebar(sender) }
 
     /// ⌘W closes a sheet or other window in front first, as in any Mac app.
     @objc func closeTab(_ sender: Any?) {
+        // A sheet's close button would only order it out and leave the window waiting on it.
+        if let sheet = window.attachedSheet, NSApp.keyWindow === sheet {
+            window.endSheet(sheet)
+            return
+        }
         if let front = NSApp.keyWindow, front !== window {
             front.performClose(sender)
             return
@@ -208,8 +252,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     func show(_ id: Int) {
         closePalette(restore: false)
-        model.dashboardOpen = false
-        model.settingsShown = false
+        closeFind(restoreResponder: false)
+        model.modal = .none
         browser?.personShow(id)
     }
 
@@ -236,12 +280,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     @objc func newWorkspace(_ sender: Any?) {
         guard window.attachedSheet == nil else { return }
         let sheet = NonActivatingWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 180),
-                                        styleMask: [.titled], backing: .buffered, defer: false)
+                                        styleMask: [.titled, .closable], backing: .buffered, defer: false)
         sheet.isReleasedWhenClosed = false
-        let taken = Set(model.workspaces.map(\.name))
-        let suggested = (1...).lazy.map { "workspace-\($0)" }.first { !taken.contains($0) }!
+        sheet.appearance = model.appearance.theme.nsAppearance
         sheet.contentView = NSHostingView(rootView: NewWorkspaceForm(
-            name: suggested,
+            name: model.nextWorkspaceName(),
             create: { [weak self, weak sheet] name, profile in
                 guard let self, let browser = self.browser else { return "Autoweb is not ready yet" }
                 do {
@@ -262,114 +305,136 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
 // MARK: - Dashboard, Settings, find, zoom and links
 
+extension NSWindow {
+    /// Some of the window can be seen: not hidden, minimized or covered.
+    var isVisiblyOnScreen: Bool { isVisible && !isMiniaturized && occlusionState.contains(.visible) }
+}
+
 extension MainWindow {
-    /// Each panel's host always sits over the tabs and is hidden while its panel is closed, so it takes no clicks.
-    fileprivate func installPanels() {
-        let dashboard = NSHostingView(rootView: DashboardPanel(model: model, window: self))
-        let settings = NSHostingView(rootView: SettingsPanel(model: model, window: self))
-        let findBar = NSHostingView(rootView: FindBarHost(window: self))
-        findBar.sizingOptions = [.intrinsicContentSize]
-        // The constraints size the panels; their content, empty while closed, must never size the window.
-        dashboard.sizingOptions = []
-        settings.sizingOptions = []
-        for host in [settings, dashboard, findBar] as [NSView] {
-            host.translatesAutoresizingMaskIntoConstraints = false
-            host.isHidden = true
-            contentArea.addSubview(host, positioned: .above, relativeTo: tabContainer)
-        }
-        for panel in [settings, dashboard] as [NSView] {
-            NSLayoutConstraint.activate([
-                // Below the see-through title bar, whose band takes clicks for dragging the window.
-                panel.topAnchor.constraint(equalTo: contentArea.topAnchor, constant: 38),
-                panel.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor),
-                panel.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor),
-                panel.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor),
-            ])
-        }
+    /// Pinned to the top right, sized by its SwiftUI content.
+    fileprivate func installFindBar() -> NSView {
+        let host = NSHostingView(rootView: FindBarHost(window: self))
+        host.sizingOptions = [.intrinsicContentSize]
+        host.translatesAutoresizingMaskIntoConstraints = false
+        host.isHidden = true
+        contentArea.addSubview(host)
         NSLayoutConstraint.activate([
-            findBar.topAnchor.constraint(equalTo: contentArea.topAnchor, constant: 44),
-            findBar.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor, constant: -16),
+            host.topAnchor.constraint(equalTo: contentArea.topAnchor, constant: 44),
+            host.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor, constant: -16),
         ])
-        panelHosts = [dashboard, settings, findBar]
-        trackPanels()
+        return host
     }
 
-    /// Shows and hides the hosts as the model changes, and applies the theme.
-    private func trackPanels() {
-        withObservationTracking {
-            let (dashboard, settings, findBar) = (panelHosts[0], panelHosts[1], panelHosts[2])
-            dashboard.isHidden = !model.dashboardOpen
-            settings.isHidden = !model.settingsShown || model.dashboardOpen
-            findBar.isHidden = !find.isOpen || model.dashboardOpen || model.settingsShown
-            switch model.appearance.theme {
-            case .system: window.appearance = nil
-            case .light: window.appearance = NSAppearance(named: .aqua)
-            case .dark: window.appearance = NSAppearance(named: .darkAqua)
-            }
+    /// The Dashboard or Settings over the whole content area, the title bar's band included, so no strip of the live
+    /// page shows above it. The panels inset their own controls below that band, which drags the window.
+    fileprivate func installModal() -> NSView {
+        let host = NSHostingView(rootView: ModalPanel(model: model, window: self))
+        host.safeAreaRegions = []
+        // The constraints size it; its content, empty while closed, must never size the window.
+        host.sizingOptions = []
+        host.translatesAutoresizingMaskIntoConstraints = false
+        host.isHidden = true
+        contentArea.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.topAnchor.constraint(equalTo: contentArea.topAnchor),
+            host.bottomAnchor.constraint(equalTo: contentArea.bottomAnchor),
+            host.leadingAnchor.constraint(equalTo: contentArea.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: contentArea.trailingAnchor),
+        ])
+        return host
+    }
+
+    /// Shows and hides the hosts as the model changes, closes a find bar whose tab is gone from view, and applies the
+    /// theme. A hidden NSHostingView takes no clicks, so a bar with nothing to show never blocks the page.
+    fileprivate func trackUIState() {
+        let findIsStale = withObservationTracking {
+            modalHost.isHidden = !model.hasModal
+            findBarHost.isHidden = !find.isOpen || model.hasModal
+            askBarHost.isHidden = model.hasModal || model.displayedTab?.askMessage == nil
+            applyTheme(model.appearance.theme)
+            // An agent's display, a closed tab or `autoweb dashboard` moved the page out from under the bar.
+            return find.isOpen && (model.hasModal || model.displayedTabID == nil || findTab?.id != model.displayedTabID)
         } onChange: { [weak self] in
-            Task { @MainActor in self?.trackPanels() }
+            Task { @MainActor in self?.trackUIState() }
         }
+        // After tracking, so closing the bar is a change the next round sees.
+        if findIsStale { closeFind(restoreResponder: false) }
+    }
+
+    private func applyTheme(_ theme: SettingsTheme) {
+        if theme != persistedTheme {
+            persistedTheme = theme
+            if theme == .system {
+                UserDefaults.standard.removeObject(forKey: themeKey)
+            } else {
+                UserDefaults.standard.set(theme.rawValue, forKey: themeKey)
+            }
+        }
+        window.appearance = theme.nsAppearance
+        window.attachedSheet?.appearance = theme.nsAppearance
+        onePasswordPanel?.appearance = theme.nsAppearance
     }
 
     // MARK: Dashboard
 
     @objc func toggleDashboard(_ sender: Any?) {
         closePalette(restore: false)
-        model.dashboardOpen.toggle()
-        if model.dashboardOpen { model.settingsShown = false }
+        if model.isDashboardOpen {
+            model.modal = .none
+        } else {
+            closeFind(restoreResponder: false)
+            model.modal = .dashboard
+        }
         browser?.refreshStaleThumbnails()
     }
 
     // MARK: Settings
 
-    @objc func showSettings(_ sender: Any?) { openSettings(model.settingsSection) }
+    @objc func showSettings(_ sender: Any?) { openSettings(model.activeSettingsSection) }
 
     func openSettings(_ section: SettingsSection) {
         closePalette(restore: false)
-        model.settingsSection = section
-        model.dashboardOpen = false
-        model.settingsShown = true
+        closeFind(restoreResponder: false)
+        model.modal = .settings(section)
     }
 
-    /// What the Settings tab lists now: the global config values, the extensions and the stored passkeys.
-    func settingsState() -> SettingsState {
-        let file = FileManager.default.contents(atPath: Autoweb.paths.configFile.path).flatMap(ConfigFile.read)
-        let extensions = (browser?.extensions.records ?? []).map {
-            SettingsExtensionItem(id: $0.id, name: $0.name, version: $0.version, path: $0.sourcePath)
-        }
-        let passkeys = ((try? PasskeyStore(root: Autoweb.root).list()) ?? []).map(SettingsPasskeyItem.init)
-        return SettingsState(globalValues: file?.global ?? [:], extensions: extensions, passkeys: passkeys)
-    }
-
-    /// Sets or clears one global config value. A value that does not parse is dropped; the row shows the old one.
-    func setGlobalConfig(_ key: ConfigKey, _ raw: String?) {
+    /// Sets or clears one global config value. false, with a beep, when the value does not parse; the row then shows
+    /// the old value again.
+    func setGlobalConfig(_ key: ConfigKey, _ raw: String?) -> Bool {
         do {
             guard let browser else { throw Failure("Autoweb is not ready yet") }
-            let value = try raw.map { try ConfigValue.validate(key: key, rawValue: $0, requireCompleteProxyCredentials: true) }
-            try browser.setConfig(key, value, scope: .global)
+            try browser.setGlobalConfigFromUI(key, rawValue: raw)
+            return true
+        } catch {
+            NSSound.beep()
+            return false
+        }
+    }
+
+    func removeExtension(_ id: String) {
+        do {
+            guard let browser else { throw Failure("Autoweb is not ready yet") }
+            try browser.removeExtensionFromUI(id)
         } catch {
             NSSound.beep()
         }
     }
 
-    func removeExtension(_ id: String) {
-        if (try? browser?.extensions.remove(id)) == nil { NSSound.beep() }
-    }
-
-    /// The open tabs' authenticators lose the passkey too, so the next sync cannot write it back. The file changes
-    /// before this returns, because the Settings list reads it again right after.
+    /// Browser takes the passkey out of the open tabs too, and the list redraws as soon as the file changes.
     func deletePasskey(_ id: String, profile: String) {
-        guard let browser, let deleted = try? browser.passkeys.delete(idPrefix: id, profile: profile) else {
-            return NSSound.beep()
+        guard let browser else { return NSSound.beep() }
+        Task {
+            do { try await browser.deletePasskey(id: id, profile: profile) } catch { NSSound.beep() }
         }
-        Task { await browser.forgetInOpenTabs(deleted) }
     }
 
     // MARK: Find
 
     /// ⌘F: opens the bar and puts the keyboard in its field. Only the person sends it, so the window is already key.
     @objc func showFind(_ sender: Any?) {
-        guard !model.dashboardOpen, !model.settingsShown, displayedTab != nil else { return }
+        guard !model.hasModal, let tab = displayedTab else { return }
+        if !find.isOpen { findReturn = window.firstResponder }
+        findTab = tab
         find.isOpen = true
         find.focusRequest += 1
     }
@@ -377,22 +442,43 @@ extension MainWindow {
     @objc func findNext(_ sender: Any?) { search(step: 1) }
     @objc func findPrevious(_ sender: Any?) { search(step: -1) }
 
-    func closeFind() {
-        guard find.isOpen else { return }
+    /// Clears the highlights wherever the bar searched. `restoreResponder` gives the keyboard back to where it was
+    /// before ⌘F, but only while the person is in this window: a close an agent caused must never move focus.
+    func closeFind(restoreResponder: Bool = true) {
+        if let tab = findTab { Self.stopFinding(in: tab) }
+        if let tab = displayedTab, tab !== findTab { Self.stopFinding(in: tab) }
+        findTab = nil
+        let wasOpen = find.isOpen
         find.isOpen = false
-        if let tab = displayedTab {
-            tab.view?.stopFindingClearSelection(true)
-            tab.session?.onFindResult = nil
-        }
+        findBarHost.isHidden = true
         find.activeMatch = 0
         find.totalMatches = 0
-        window.makeFirstResponder(tabContainer)
+        let back = findReturn
+        findReturn = nil
+        guard wasOpen, restoreResponder, NSApp.isActive, window.isKeyWindow else { return }
+        if let view = back as? NSView, view.window === window, !view.isHiddenOrHasHiddenAncestor, !(view is NSText) {
+            window.makeFirstResponder(view)
+        } else if let view = (back as? NSText)?.delegate as? NSView, view.window === window, !view.isHiddenOrHasHiddenAncestor {
+            // A field's editor: the field itself takes the keyboard back.
+            window.makeFirstResponder(view)
+        } else {
+            window.makeFirstResponder(tabContainer)
+        }
+    }
+
+    private static func stopFinding(in tab: Tab) {
+        tab.view?.stopFindingClearSelection(true)
+        tab.session?.onFindResult = nil
     }
 
     /// Chromium's own find: it highlights every match, scrolls to the active one and reports the counts through
     /// `didUpdateFindCount`. `step` 0 searches anew; 1 and -1 move to the next or previous match.
     func search(step: Int) {
-        guard find.isOpen, let session = displayedTab?.session else { return }
+        guard find.isOpen, !model.hasModal, let tab = displayedTab, let session = tab.session else { return }
+        if findTab !== tab {
+            if let old = findTab { Self.stopFinding(in: old) }
+            findTab = tab
+        }
         let view = session.view
         let query = find.query
         guard !query.isEmpty else {
@@ -411,8 +497,6 @@ extension MainWindow {
 
     // MARK: Zoom
 
-    static let zoomSteps: [Double] = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
-
     @objc func zoomIn(_ sender: Any?) { zoom(by: 1) }
     @objc func zoomOut(_ sender: Any?) { zoom(by: -1) }
     @objc func actualSize(_ sender: Any?) { zoom(by: 0) }
@@ -420,23 +504,19 @@ extension MainWindow {
     /// With the Dashboard open, larger tiles are fewer columns. On a tab, Chromium's own zoom, which stays as the tab
     /// moves to other pages.
     private func zoom(by step: Int) {
-        if model.dashboardOpen {
+        if model.isDashboardOpen {
             let current = model.dashboardColumns == 0 ? 3 : model.dashboardColumns
             model.dashboardColumns = step == 0 ? 0 : min(6, max(1, current - step))
             return
         }
-        guard !model.settingsShown, let tab = displayedTab else { return }
-        let steps = Self.zoomSteps
-        let index = steps.firstIndex { $0 >= tab.zoom - 0.001 } ?? steps.count - 1
-        tab.zoom = step == 0 ? 1 : steps[min(steps.count - 1, max(0, index + step))]
-        tab.view?.zoomLevel = Browser.zoomLevel(for: tab.zoom)
+        if let tab = actionTab { browser?.personZoom(tab, by: step) }
     }
 
     // MARK: Mouse
 
     /// The side buttons: 3 goes back and 4 forward, as in Safari and Chrome. true when the click was used.
     func handleSideButton(_ event: NSEvent) -> Bool {
-        guard event.window === window, !model.dashboardOpen, !model.settingsShown else { return false }
+        guard event.window === window, !model.hasModal else { return false }
         switch event.buttonNumber {
         case 3: goBack(nil)
         case 4: goForward(nil)
@@ -448,7 +528,8 @@ extension MainWindow {
     // MARK: Links
 
     /// An `autoweb://` link or a web page another app handed over. The person opened it, so the window comes
-    /// forward only if Autoweb is already the active app.
+    /// forward if Autoweb is the active app now or becomes it within two seconds (LaunchServices activates it a
+    /// moment after handing the link over). Autoweb never activates itself.
     func open(_ link: DeepLink) {
         switch link {
         case .tab(let id):
@@ -458,20 +539,25 @@ extension MainWindow {
             openSettings(section)
         case .web(let url):
             closePalette(restore: false)
-            model.dashboardOpen = false
-            model.settingsShown = false
+            closeFind(restoreResponder: false)
+            model.modal = .none
             browser?.personOpenLink(url)
         }
         showForPerson(nil)
+        if !NSApp.isActive { pendingDeepLinkRaiseDeadline = ContinuousClock.now + .seconds(2) }
     }
 }
 
-private struct DashboardPanel: View {
+/// The Dashboard or Settings, whichever `model.modal` names. Both start below the title bar's 38 pt band.
+private struct ModalPanel: View {
     let model: BrowserModel
     let window: MainWindow
 
     var body: some View {
-        if model.dashboardOpen {
+        switch model.modal {
+        case .none:
+            EmptyView()
+        case .dashboard:
             // Reads the model, the pictures and the usage line, so SwiftUI redraws when any of them changes.
             let tiles = window.browser?.dashboardTiles() ?? []
             let _ = window.thumbnails.images.count
@@ -482,28 +568,20 @@ private struct DashboardPanel: View {
                 onSelect: { window.show($0) },
                 onClose: { id in if let tab = model.tab(id: id) { window.browser?.personClose(tab) } },
                 onToggleMute: { window.browser?.personToggleMute($0) },
-                onDismiss: { model.dashboardOpen = false })
-        }
-    }
-}
-
-private struct SettingsPanel: View {
-    let model: BrowserModel
-    let window: MainWindow
-    /// Bumped after each change, so the lists read the files again.
-    @State private var revision = 0
-
-    var body: some View {
-        if model.settingsShown {
-            let _ = revision
+                onDismiss: { model.modal = .none },
+                topInset: 38)
+        case .settings(let section):
+            // Bumped by every config, extension or passkey change, the CLI's included, so the lists read them again.
+            let _ = model.settingsRevision
             SettingsView(
-                section: Binding(get: { model.settingsSection }, set: { model.settingsSection = $0 }),
+                section: Binding(get: { section }, set: { model.modal = .settings($0) }),
                 appearance: Binding(get: { model.appearance }, set: { model.appearance = $0 }),
-                state: window.settingsState(),
-                onSetConfig: { key, value in window.setGlobalConfig(key, value); revision += 1 },
-                onRemoveExtension: { window.removeExtension($0); revision += 1 },
-                onDeletePasskey: { id, profile in window.deletePasskey(id, profile: profile); revision += 1 },
-                onClose: { model.settingsShown = false })
+                state: window.browser?.settingsState() ?? SettingsState(),
+                onSetConfig: { window.setGlobalConfig($0, $1) },
+                onRemoveExtension: { window.removeExtension($0) },
+                onDeletePasskey: { window.deletePasskey($0, profile: $1) },
+                onClose: { model.modal = .none },
+                topInset: 38)
         }
     }
 }

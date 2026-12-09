@@ -85,6 +85,8 @@ final class Browser {
         }
         CommandDescriptors.verifyCoverage()
         thumbnails.onBecameVisible = { [weak self] ids in self?.refreshStaleThumbnails(ids) }
+        config.onChange = { [weak model] in model?.settingsRevision &+= 1 }
+        passkeys.onChange = { [weak model] in model?.settingsRevision &+= 1 }
     }
 
     // MARK: Request pipeline

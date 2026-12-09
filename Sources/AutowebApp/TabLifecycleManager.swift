@@ -280,7 +280,7 @@ extension Browser {
     func sweep(underPressure: Bool) {
         guard !quitting else { return }
         let now = Date()
-        let windowSeen = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        let windowSeen = window.isVisiblyOnScreen
         var closing: [Tab] = []
         for workspace in model.workspaces where !workspace.isWorking {
             let effective = effectiveConfig(for: workspace)
@@ -377,9 +377,7 @@ extension Browser {
         } else if let last = model.workspaces.last {
             target = last
         } else {
-            let taken = Set(model.workspaces.map(\.name))
-            guard let name = (1...).lazy.map({ "workspace-\($0)" }).first(where: { !taken.contains($0) }),
-                  let created = try? createWorkspace(name: name, profileName: nil) else { return nil }
+            guard let created = try? createWorkspace(name: nextWorkspaceName(), profileName: nil) else { return nil }
             target = created
         }
         let tab = makeTab(in: target, url: url)
@@ -428,6 +426,43 @@ extension Browser {
 
     func personCloseWorkspace(_ workspace: Workspace) {
         Task { _ = await closeWorkspace(named: workspace.name) }
+    }
+
+    func nextWorkspaceName() -> String { model.nextWorkspaceName() }
+
+    static let zoomSteps: [Double] = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
+
+    // Back, forward and reload on an unloaded tab load it: it has no history and its page is not there to reload.
+
+    func personGoBack(_ tab: Tab) {
+        personNavigate(tab) { $0.goBack() }
+    }
+
+    func personGoForward(_ tab: Tab) {
+        personNavigate(tab) { $0.goForward() }
+    }
+
+    func personReload(_ tab: Tab) {
+        personNavigate(tab) { $0.reloadIgnoringCache(false) }
+    }
+
+    /// ⌘+, ⌘- and ⌘0 (`step` 0): Chromium's own zoom, which stays as the tab moves to other pages. An unloaded tab
+    /// loads with the new zoom.
+    func personZoom(_ tab: Tab, by step: Int) {
+        let steps = Self.zoomSteps
+        let index = steps.firstIndex { $0 >= tab.zoom - 0.001 } ?? steps.count - 1
+        tab.zoom = step == 0 ? 1 : steps[min(steps.count - 1, max(0, index + step))]
+        personNavigate(tab) { $0.zoomLevel = Self.zoomLevel(for: tab.zoom) }
+    }
+
+    private func personNavigate(_ tab: Tab, _ action: (AWBrowserView) -> Void) {
+        noteUse(tab)
+        guard !tab.isUnloaded, let view = tab.view else {
+            Task { try? await self.ensureLoaded(tab) }
+            return
+        }
+        action(view)
+        thumbnails.scheduleCapture(for: tab)
     }
 
     /// The Dashboard's Mute and Unmute.
