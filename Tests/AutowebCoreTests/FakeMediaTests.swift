@@ -105,42 +105,19 @@ import AutowebCore
     ]
     for cfg in configs {
         for script in [FakeMediaScripts.shimScript(config: cfg), FakeMediaScripts.updateScript(config: cfg)] {
-            let context = try #require(JSContext())
-            context.evaluateScript("new Function(\(PageScripts.jsString(script)))")
-            #expect(context.exception == nil, "JS syntax error: \(context.exception?.toString() ?? "")")
+            try JSTestHarness.assertCompiles(script)
         }
     }
 }
 
-/// Minimal mock browser environment in JavaScriptCore to exercise `FakeMediaScripts.shimScript`.
+/// A page with `document.createElement` for canvas and media elements, `AudioContext`, and `navigator`.
 private func makeMediaHarnessContext(withInitialMediaDevices: Bool = true) throws -> JSContext {
-    let context = try #require(JSContext())
-    var exception: String?
-    context.exceptionHandler = { _, exc in exception = exc?.toString() }
+    let (context, _) = try JSTestHarness.makeContext()
+    try JSTestHarness.installBrowserStubs(in: context)
 
     let harness = """
-    const window = globalThis;
-    const __state = {
-      elements: [],
-      intervals: new Map(),
-      nextIntervalId: 1,
-      clearedIntervals: [],
-      audioContexts: [],
-      deviceChangeEvents: 0,
-    };
+    const __state = { elements: [], audioContexts: [] };
     window.__state = __state;
-
-    window.setInterval = (fn, ms) => {
-      const id = __state.nextIntervalId++;
-      __state.intervals.set(id, { fn, ms });
-      return id;
-    };
-    window.clearInterval = (id) => {
-      __state.intervals.delete(id);
-      __state.clearedIntervals.push(id);
-    };
-    window.setTimeout = (fn) => { return 1; };
-    window.clearTimeout = () => {};
 
     const makeMockTrack = (kind, sourceTag) => {
       const track = {
@@ -155,14 +132,6 @@ private func makeMediaHarnessContext(withInitialMediaDevices: Bool = true) throw
       };
       return track;
     };
-
-    window.MediaStream = function MediaStream(tracks = []) {
-      this._tracks = tracks.slice();
-      this.id = 'mock-stream';
-    };
-    window.MediaStream.prototype.getTracks = function () { return this._tracks.slice(); };
-    window.MediaStream.prototype.getVideoTracks = function () { return this._tracks.filter((t) => t.kind === 'video'); };
-    window.MediaStream.prototype.getAudioTracks = function () { return this._tracks.filter((t) => t.kind === 'audio'); };
 
     window.AudioContext = function AudioContext() {
       this.sampleRate = 48000;
@@ -266,31 +235,18 @@ private func makeMediaHarnessContext(withInitialMediaDevices: Bool = true) throw
     window.navigator = \(withInitialMediaDevices ? "{ mediaDevices: { dispatchEvent(ev) { if (ev && ev.type === 'devicechange') __state.deviceChangeEvents += 1; } } }" : "{}");
     """
 
-    context.evaluateScript(harness)
-    #expect(exception == nil, "Harness error: \(exception ?? "")")
+    try JSTestHarness.run(context, harness)
     return context
 }
 
-/// Evaluates an expression returning a Promise in JSC and decodes the resolved JSON payload (or caught error).
 private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws -> [String: Any] {
-    var rawResult: String?
-    let capture: @convention(block) (String) -> Void = { rawResult = $0 }
-    context.setObject(capture, forKeyedSubscript: "__capturePromise" as NSString)
-    let wrapper = """
-    Promise.resolve().then(() => (\(expression)))
-      .then((value) => __capturePromise(JSON.stringify({ ok: true, value })))
-      .catch((err) => __capturePromise(JSON.stringify({ ok: false, name: err?.name || 'Error', message: err?.message || String(err) })));
-    """
-    context.evaluateScript(wrapper)
-    let raw = try #require(rawResult)
-    return try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+    try JSTestHarness.evalPromiseJSON(context, expression)
 }
 
 @Test func fakeMediaPatternModeEnumeratesCapturesAndCleansUp() throws {
     let context = try makeMediaHarnessContext()
     let config = FakeMediaConfig(mediaURL: nil, kind: .pattern, width: 800, height: 600, fps: 25)
-    context.evaluateScript(FakeMediaScripts.shimScript(config: config))
-    #expect(context.exception == nil)
+    try JSTestHarness.run(context, FakeMediaScripts.shimScript(config: config))
 
     // enumerateDevices lists both fake camera and fake microphone.
     let devicesRes = try evalPromiseJSON(context, "navigator.mediaDevices.enumerateDevices().then((ds) => ds.map((d) => d.toJSON()))")
@@ -318,7 +274,7 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
         canvasHeight: __state.elements[0].height,
         canvasFPS: __state.elements[0].captureFPS,
         drawCalls: __state.elements[0].drawCalls.length,
-        activeIntervals: __state.intervals.size,
+        activeIntervals: __timers.intervals.size,
         oscStarted: __state.audioContexts[0].oscStarted,
       };
     })
@@ -349,9 +305,9 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
     const clone = vt.clone();
     vt.stop();
     at.stop();
-    window.__stillAlive = __state.intervals.size === 1 && !__state.audioContexts[0].closed;
+    window.__stillAlive = __timers.intervals.size === 1 && !__state.audioContexts[0].closed;
     clone.stop();
-    window.__cleanedUp = __state.intervals.size === 0 && __state.audioContexts[0].oscStopped && __state.audioContexts[0].closed;
+    window.__cleanedUp = __timers.intervals.size === 0 && __state.audioContexts[0].oscStopped && __state.audioContexts[0].closed;
     """)
     #expect(context.evaluateScript("window.__stillAlive")?.toBool() == true)
     #expect(context.evaluateScript("window.__cleanedUp")?.toBool() == true)
@@ -366,8 +322,7 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
     // 1. Video-only URL
     let videoCtx = try makeMediaHarnessContext()
     let videoURL = "http://127.0.0.1:4321/loop.mp4"
-    videoCtx.evaluateScript(FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: videoURL, kind: .video)))
-    #expect(videoCtx.exception == nil)
+    try JSTestHarness.run(videoCtx, FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: videoURL, kind: .video)))
 
     let vDevices = try evalPromiseJSON(videoCtx, "navigator.mediaDevices.enumerateDevices().then((ds) => ds.map((d) => d.kind))")
     #expect(vDevices["value"] as? [String] == ["videoinput"])
@@ -404,8 +359,7 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
     // 2. Audio-only data URI
     let audioCtx = try makeMediaHarnessContext()
     let audioURI = "data:audio/wav;base64,UklGRg=="
-    audioCtx.evaluateScript(FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: audioURI, kind: .audio)))
-    #expect(audioCtx.exception == nil)
+    try JSTestHarness.run(audioCtx, FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: audioURI, kind: .audio)))
 
     let aDevices = try evalPromiseJSON(audioCtx, "navigator.mediaDevices.enumerateDevices().then((ds) => ds.map((d) => d.kind))")
     #expect(aDevices["value"] as? [String] == ["audioinput"])
@@ -438,8 +392,7 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
     // 3. Both (video + audio) from a single looped <video> element
     let bothCtx = try makeMediaHarnessContext()
     let bothURI = "data:video/mp4;base64,AAAA"
-    bothCtx.evaluateScript(FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: bothURI, kind: .both)))
-    #expect(bothCtx.exception == nil)
+    try JSTestHarness.run(bothCtx, FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: bothURI, kind: .both)))
 
     let bStream = try evalPromiseJSON(bothCtx, """
     navigator.mediaDevices.getUserMedia({ video: true, audio: true }).then((s) => ({
@@ -465,8 +418,7 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
     let secondURL = "http://127.0.0.1:8000/two.mp4"
 
     // Inject when navigator.mediaDevices does not yet exist.
-    context.evaluateScript(FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: firstURL, kind: .video)))
-    #expect(context.exception == nil)
+    try JSTestHarness.run(context, FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: firstURL, kind: .video)))
     #expect(context.evaluateScript("typeof navigator.mediaDevices.getUserMedia")?.toString() == "function")
     #expect(context.evaluateScript("typeof window.__autowebSetFakeMedia")?.toString() == "function")
 
@@ -478,8 +430,7 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
     #expect(firstStream["value"] as? String == firstURL)
 
     // Hot-swap live via updateScript / window.__autowebSetFakeMedia to secondURL + both devices.
-    context.evaluateScript(FakeMediaScripts.updateScript(config: FakeMediaConfig(mediaURL: secondURL, kind: .both)))
-    #expect(context.exception == nil)
+    try JSTestHarness.run(context, FakeMediaScripts.updateScript(config: FakeMediaConfig(mediaURL: secondURL, kind: .both)))
     #expect(context.evaluateScript("__state.elements[0].src")?.toString() == secondURL)
     #expect(context.evaluateScript("__state.elements[0].loadCount")?.toInt32() == 1)
     #expect(context.evaluateScript("window.__changes")?.toInt32() == 1)
@@ -489,8 +440,7 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
 
     // Re-evaluating shimScript is idempotent and updates config without double-wrapping.
     context.evaluateScript("window.__gumRef = navigator.mediaDevices.getUserMedia;")
-    context.evaluateScript(FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: nil, kind: .audio)))
-    #expect(context.exception == nil)
+    try JSTestHarness.run(context, FakeMediaScripts.shimScript(config: FakeMediaConfig(mediaURL: nil, kind: .audio)))
     #expect(context.evaluateScript("navigator.mediaDevices.getUserMedia === window.__gumRef")?.toBool() == true)
     #expect(context.evaluateScript("window.__changes")?.toInt32() == 2)
 
@@ -504,4 +454,40 @@ private func evalPromiseJSON(_ context: JSContext, _ expression: String) throws 
     let clearedGUM = try evalPromiseJSON(context, "navigator.mediaDevices.getUserMedia({ video: true })")
     #expect(clearedGUM["ok"] as? Bool == false)
     #expect(clearedGUM["name"] as? String == "NotFoundError")
+}
+
+@Test func fakeMediaHotSwapAwayFromAMediaURLReleasesTheLiveVideo() throws {
+    let context = try makeMediaHarnessContext()
+    let url = "http://127.0.0.1:8000/cam.mp4"
+    try JSTestHarness.run(context, FakeMediaScripts.shimScript(config: FakeMediaConfig(kind: .pattern)))
+    let opened = try evalPromiseJSON(context, "navigator.mediaDevices.getUserMedia({ video: true }).then(() => __state.elements.length)")
+    #expect(opened["value"] as? Int == 1)
+
+    func liveVideo(_ index: Int) throws -> [String: Any] {
+        try JSTestHarness.evalJSON(context, """
+        JSON.stringify((({ tagName, src, pauseCount, loadCount, playCount }) => ({ tagName, src, pauseCount, loadCount, playCount }))(__state.elements[\(index)]))
+        """)
+    }
+
+    // Swapping to a video URL feeds the pattern canvas from a looped <video>.
+    try JSTestHarness.run(context, FakeMediaScripts.updateScript(config: FakeMediaConfig(mediaURL: url, kind: .video)))
+    var video = try liveVideo(1)
+    #expect(video["tagName"] as? String == "VIDEO")
+    #expect(video["src"] as? String == url)
+    #expect(video["loadCount"] as? Int == 1)
+
+    // Swapping away pauses it, drops its source and reloads, so it stops fetching.
+    try JSTestHarness.run(context, FakeMediaScripts.updateScript(config: FakeMediaConfig(kind: .pattern)))
+    video = try liveVideo(1)
+    #expect(video["pauseCount"] as? Int == 1)
+    #expect(video["src"] as? String == "")
+    #expect(video["loadCount"] as? Int == 2)
+
+    // Clearing fake media releases a new live video the same way.
+    try JSTestHarness.run(context, FakeMediaScripts.updateScript(config: FakeMediaConfig(mediaURL: url, kind: .video)))
+    try JSTestHarness.run(context, "window.__autowebSetFakeMedia(null);")
+    video = try liveVideo(2)
+    #expect(video["pauseCount"] as? Int == 1)
+    #expect(video["src"] as? String == "")
+    #expect(video["loadCount"] as? Int == 2)
 }

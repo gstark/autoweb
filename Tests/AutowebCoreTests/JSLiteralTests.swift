@@ -38,7 +38,7 @@ import AutowebCore
     #expect(!obj.contains("\u{2028}") && !obj.contains("\u{2029}"))
     #expect(obj.contains("\\u2028") && obj.contains("\\u2029"))
 
-    let script = PageScripts.call("return a.target;", args)
+    let script = PageScripts.callWithCore("return a.target;", args)
     #expect(!script.contains("\u{2028}") && !script.contains("\u{2029}"))
     #expect(script.contains("\\u2028") && script.contains("\\u2029"))
 }

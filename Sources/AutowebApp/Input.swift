@@ -189,10 +189,12 @@ extension Browser {
 
     /// Runs one of PageScripts' input bodies in a frame and returns its JSON. A thrown Error's message comes back as
     /// the failure, without the "Error: " the page puts in front.
-    func pageScript(_ tab: Tab, _ body: String, _ args: [String: Any], in frame: FrameHandle?) async throws -> String {
+    /// `lite` runs a body that needs no element without `core`.
+    func pageScript(_ tab: Tab, _ body: String, _ args: [String: Any], in frame: FrameHandle?, lite: Bool = false) async throws -> String {
         let session = try tab.loadedSession()
+        let script = lite ? PageScripts.callLite(body, args) : PageScripts.callWithCore(body, args, refSeed: session.refSeed)
         do {
-            return try await run(tab, PageScripts.call(body, args, refSeed: session.refSeed), in: frame, ref: args["target"] as? String)
+            return try await run(tab, script, in: frame, ref: args["target"] as? String)
         } catch let failure as Failure where failure.description.hasPrefix("Error: ") {
             throw Failure(String(failure.description.dropFirst(7)))
         }
@@ -426,7 +428,7 @@ extension Browser {
         }
         if !instant { try await Task.sleep(for: .seconds(session.motion.jitter(0.1, 0.03))) }
         try await mouseButton(tab, "left", down: false, at: end, clickCount: 1)
-        let dropped = try await pageScript(tab, PageScripts.droppedBody, [:], in: target.frame) == "true"
+        let dropped = try await pageScript(tab, PageScripts.droppedBody, [:], in: target.frame, lite: true) == "true"
         if !dropped, source.info.draggable, source.frame == target.frame {
             let fell = try await pageScript(tab, PageScripts.html5DragBody, ["from": source.ref, "to": target.ref], in: source.frame)
             tab.events.append("\(from) is HTML5-draggable and the pointer drag dropped nothing, so it was dropped with DOM drag events")

@@ -54,7 +54,7 @@ extension Browser {
             (frame, ref) = (located.frame, located.ref)
         }
         try await loadDefuddle(tab, in: frame)
-        let reply = try await evalPageScript(tab, PageScripts.markdown(target: ref, all: all, refSeed: session.refSeed), as: MarkdownReply.self,
+        let reply = try await evalPageScript(tab, PageScripts.markdown(target: ref.map { TargetSelector(kind: .ref($0)) }, all: all, refSeed: session.refSeed), as: MarkdownReply.self,
                                              in: frame, ref: ref)
         if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         guard reply.ok, let markdown = reply.markdown else { throw Failure(reply.error ?? "markdown failed") }
@@ -96,7 +96,7 @@ extension Browser {
         tab.beginLoadWait()
         let reply: EvalReply
         do {
-            reply = try await evalPageScript(tab, PageScripts.evaluate(code, target: ref, refSeed: session.refSeed), as: EvalReply.self,
+            reply = try await evalPageScript(tab, PageScripts.evaluate(code, target: ref.map { TargetSelector(kind: .ref($0)) }, refSeed: session.refSeed), as: EvalReply.self,
                                              in: frame, ref: ref, timeout: .seconds(seconds))
         } catch let failure as Failure where failure.description.contains("SyntaxError") {
             // The code sits inside parentheses, so statements fail with a parser message that says nothing about why.
@@ -131,7 +131,7 @@ extension Browser {
     private func frameTree(_ tab: Tab, _ ref: String?, in frame: FrameHandle?, paths: inout [[Int]: FrameHandle]?,
                            expect: [Int]?, limit: Int) async throws -> (doc: String, tree: String) {
         let session = try tab.loadedSession()
-        let script = PageScripts.snapshot(target: ref, limit: limit, refSeed: session.refSeed)
+        let script = PageScripts.snapshot(target: ref.map { TargetSelector(kind: .ref($0)) }, limit: limit, refSeed: session.refSeed)
         // A frame that never answers (mid-navigation) costs a few seconds and stays an empty iframe.
         let reply = try await evalPageScript(tab, script, as: SnapshotReply.self, in: frame, ref: ref,
                                              timeout: frame == nil ? .seconds(30) : .seconds(5))
@@ -180,11 +180,11 @@ extension Browser {
         if case .ref(let ref) = selector.kind, selector.nth == nil {
             return (session.frameRefs[ref], ref)
         }
-        var replies: [(frame: FrameHandle?, reply: ResolveReply)] = [(nil, try await resolve(tab, target, in: nil))]
+        var replies: [(frame: FrameHandle?, reply: ResolveReply)] = [(nil, try await resolve(tab, selector, in: nil))]
         for frame in (try? await session.cdp.frames()) ?? [] {
             // A frame its parent can reach was already searched through the parent.
             guard (try? await session.cdp.evaluate(Self.foreignFrame, in: frame, timeout: .seconds(2))) == "foreign",
-                  let reply = try? await resolve(tab, target, in: frame) else { continue }
+                  let reply = try? await resolve(tab, selector, in: frame) else { continue }
             replies.append((frame, reply))
         }
         if let ambiguous = replies.first(where: { $0.reply.isAmbiguous }) {
@@ -203,9 +203,9 @@ extension Browser {
         return (hit.frame, ref)
     }
 
-    private func resolve(_ tab: Tab, _ target: String, in frame: FrameHandle?) async throws -> ResolveReply {
+    private func resolve(_ tab: Tab, _ selector: TargetSelector, in frame: FrameHandle?) async throws -> ResolveReply {
         let session = try tab.loadedSession()
-        let reply = try await session.cdp.evaluate(PageScripts.resolveTarget(target, refSeed: session.refSeed), as: ResolveReply.self,
+        let reply = try await session.cdp.evaluate(PageScripts.resolveTarget(selector, refSeed: session.refSeed), as: ResolveReply.self,
                                                    in: frame, timeout: .seconds(5))
         if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         return reply

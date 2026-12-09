@@ -245,16 +245,10 @@ private func storage(_ context: JSContext) -> [String: String] {
     return Dictionary(uniqueKeysWithValues: pairs.map { ($0[0], $0[1]) })
 }
 
-/// Compiles `script` without running it, through `new Function`.
-private func compiles(_ script: String, in context: JSContext) -> Bool {
-    context.setObject(script, forKeyedSubscript: "__source" as NSString)
-    return context.evaluateScript("(function () { try { new Function(__source); return true; } catch (e) { return false; } })()").toBool()
-}
-
 @Test func sessionStorageRestoreScriptIsValidJavaScript() throws {
     let script = SavedWorkspacesStore.sessionStorageRestoreScript(["a": "1"])
     let context = try #require(JSContext())
-    #expect(compiles(script, in: context))
+    try JSTestHarness.assertCompiles(script)
     // Without any window at all it still runs, swallowing the ReferenceError.
     var thrown: JSValue?
     context.exceptionHandler = { _, value in thrown = value }
@@ -308,7 +302,7 @@ private func compiles(_ script: String, in context: JSContext) -> Bool {
     var thrown: JSValue?
     context.exceptionHandler = { _, value in thrown = value }
     let script = SavedWorkspacesStore.sessionStorageRestoreScript(["a": "1"], origin: "\"; map.set('pwned', '1'); \"")
-    #expect(compiles(script, in: context))
+    try JSTestHarness.assertCompiles(script)
     context.evaluateScript(script)
     #expect(thrown == nil)
     #expect(storage(context).isEmpty)

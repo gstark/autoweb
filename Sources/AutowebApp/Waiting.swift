@@ -30,7 +30,7 @@ extension Browser {
         } else if let text = options["text"] {
             what = "text \(text.debugDescription)"
             check = {
-                let json = try await self.pageScript(tab, PageScripts.hasTextBody, ["text": text], in: nil)
+                let json = try await self.pageScript(tab, PageScripts.hasTextBody, ["text": text], in: nil, lite: true)
                 return json == "true" ? tab : nil
             }
         } else if let part = options["url"] {
@@ -45,7 +45,7 @@ extension Browser {
             var last: (resources: Int, since: Date)?
             check = {
                 guard !tab.isLoading else { last = nil; return nil }
-                let json = try await self.pageScript(tab, PageScripts.loadStateBody, [:], in: nil)
+                let json = try await self.pageScript(tab, PageScripts.loadStateBody, [:], in: nil, lite: true)
                 let state = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? JSONObject ?? [:]
                 let count = state["resources"] as? Int ?? 0
                 guard state["ready"] as? String == "complete" else { last = nil; return nil }

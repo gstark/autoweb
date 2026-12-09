@@ -1,77 +1,5 @@
 import Foundation
 
-/// A geographic coordinate pair and accuracy radius (in meters) for CDP `Emulation.setGeolocationOverride`.
-public struct GeoLocation: Codable, Equatable, Sendable {
-    public static let defaultAccuracy: Double = 10
-
-    public var latitude: Double
-    public var longitude: Double
-    public var accuracy: Double
-
-    public init(latitude: Double, longitude: Double, accuracy: Double = GeoLocation.defaultAccuracy) {
-        self.latitude = latitude
-        self.longitude = longitude
-        self.accuracy = accuracy
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case latitude
-        case longitude
-        case accuracy
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        latitude = try container.decode(Double.self, forKey: .latitude)
-        longitude = try container.decode(Double.self, forKey: .longitude)
-        accuracy = try container.decodeIfPresent(Double.self, forKey: .accuracy) ?? Self.defaultAccuracy
-    }
-
-    /// Parses and validates latitude (`-90...90`), longitude (`-180...180`), and optional accuracy (`> 0`, default `10`).
-    public static func parse(latitude: String, longitude: String, accuracy: String? = nil) throws -> GeoLocation {
-        let latText = latitude.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let lat = Double(latText), lat.isFinite else {
-            throw Failure("invalid latitude '\(latitude)': expected a finite number between -90 and 90")
-        }
-        guard (-90.0...90.0).contains(lat) else {
-            throw Failure("latitude \(lat) out of range: must be between -90 and 90")
-        }
-
-        let lonText = longitude.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let lon = Double(lonText), lon.isFinite else {
-            throw Failure("invalid longitude '\(longitude)': expected a finite number between -180 and 180")
-        }
-        guard (-180.0...180.0).contains(lon) else {
-            throw Failure("longitude \(lon) out of range: must be between -180 and 180")
-        }
-
-        let acc: Double
-        if let accuracy {
-            let accText = accuracy.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let parsed = Double(accText), parsed.isFinite else {
-                throw Failure("invalid accuracy '\(accuracy)': expected a finite number greater than 0")
-            }
-            guard parsed > 0 else {
-                throw Failure("accuracy \(parsed) out of range: must be greater than 0")
-            }
-            acc = parsed
-        } else {
-            acc = Self.defaultAccuracy
-        }
-
-        return GeoLocation(latitude: lat, longitude: lon, accuracy: acc)
-    }
-
-    /// Parameters for CDP `Emulation.setGeolocationOverride`.
-    public func cdpParams() -> [String: Any] {
-        [
-            "latitude": latitude,
-            "longitude": longitude,
-            "accuracy": accuracy,
-        ]
-    }
-}
-
 /// What kind of fake media tracks `FakeMediaConfig` provides to `getUserMedia` and `enumerateDevices`.
 public enum MediaKind: String, Codable, Equatable, Hashable, CaseIterable, Sendable {
     case video
@@ -233,12 +161,7 @@ public enum FakeMediaScripts {
           const hasVideo = (cfg) => !!cfg && (cfg.kind === 'video' || cfg.kind === 'both' || cfg.kind === 'pattern');
           const hasAudio = (cfg) => !!cfg && (cfg.kind === 'audio' || cfg.kind === 'both' || cfg.kind === 'pattern');
 
-          const makeError = (name, message) => {
-            if (typeof DOMException === 'function') return new DOMException(message, name);
-            const err = new Error(message);
-            err.name = name;
-            return err;
-          };
+          const makeError = (name, message) => new DOMException(message, name);
 
           const constraintNumber = (constraint, key) => {
             if (!constraint || typeof constraint !== 'object') return null;
@@ -287,22 +210,6 @@ public enum FakeMediaScripts {
               configurable: true,
             });
             return info;
-          };
-
-          const makeMediaStream = (tracks) => {
-            if (typeof MediaStream === 'function') {
-              try {
-                return new MediaStream(tracks);
-              } catch (_) {}
-            }
-            const list = tracks.slice();
-            return {
-              id: 'autoweb-stream-' + Math.random().toString(36).slice(2, 10),
-              get active() { return list.some((t) => t && t.readyState !== 'ended'); },
-              getTracks: () => list.slice(),
-              getVideoTracks: () => list.filter((t) => t && t.kind === 'video'),
-              getAudioTracks: () => list.filter((t) => t && t.kind === 'audio'),
-            };
           };
 
           const finishPipeTrack = (pipe) => {
@@ -417,6 +324,13 @@ public enum FakeMediaScripts {
             let frame = 0;
             let timer = null;
             let liveVideoEl = null;
+            // Pausing alone keeps the element fetching and decoding its source; dropping src and reloading stops it.
+            const releaseLiveVideo = () => {
+              if (!liveVideoEl) return;
+              try { liveVideoEl.pause?.(); } catch (_) {}
+              try { liveVideoEl.removeAttribute?.('src'); liveVideoEl.load?.(); } catch (_) {}
+              liveVideoEl = null;
+            };
 
             const render = () => {
               frame += 1;
@@ -452,10 +366,7 @@ public enum FakeMediaScripts {
 
             pipe.onConfigUpdate.push((next) => {
               if (!next) {
-                if (liveVideoEl) {
-                  try { liveVideoEl.pause?.(); } catch (_) {}
-                  liveVideoEl = null;
-                }
+                releaseLiveVideo();
                 return;
               }
               canvas.width = next.width;
@@ -476,20 +387,15 @@ public enum FakeMediaScripts {
                   const p = typeof liveVideoEl.play === 'function' ? liveVideoEl.play() : null;
                   if (p && typeof p.catch === 'function') p.catch(() => {});
                 }
-              } else if (liveVideoEl) {
-                try { liveVideoEl.pause?.(); } catch (_) {}
-                liveVideoEl = null;
+              } else {
+                releaseLiveVideo();
               }
             });
 
             pipe.stops.push(() => {
               if (timer !== null && typeof clearInterval === 'function') clearInterval(timer);
               timer = null;
-              if (liveVideoEl) {
-                try { liveVideoEl.pause?.(); } catch (_) {}
-                try { liveVideoEl.removeAttribute?.('src'); liveVideoEl.load?.(); } catch (_) {}
-                liveVideoEl = null;
-              }
+              releaseLiveVideo();
             });
 
             return attachTrack(track, CAMERA_META, {
@@ -744,7 +650,7 @@ public enum FakeMediaScripts {
                 if (wantVideo) tracks.push(createPatternVideoTrack(cfg, constraints.video, pipe));
                 if (wantAudio) tracks.push(createPatternAudioTrack(pipe));
               }
-              return makeMediaStream(tracks);
+              return new MediaStream(tracks);
             } catch (err) {
               state.activePipes.delete(pipe);
               const stops = pipe.stops.splice(0, pipe.stops.length);
@@ -764,33 +670,14 @@ public enum FakeMediaScripts {
             return devices;
           };
 
+          // An insecure origin (plain http) has no navigator.mediaDevices, so the shim supplies one.
           const ensureMediaDevices = () => {
             if (typeof navigator === 'undefined' || !navigator) return null;
             if (navigator.mediaDevices) return navigator.mediaDevices;
-            let md;
-            if (typeof EventTarget === 'function' && typeof MediaDevices === 'function' && MediaDevices.prototype) {
-              md = Object.setPrototypeOf(new EventTarget(), MediaDevices.prototype);
-            } else {
-              md = {};
-            }
-            try {
-              Object.defineProperty(navigator, 'mediaDevices', {
-                configurable: true,
-                enumerable: true,
-                get: () => md,
-              });
-            } catch (_) {
-              try {
-                if (typeof Navigator === 'function' && Navigator.prototype) {
-                  Object.defineProperty(Navigator.prototype, 'mediaDevices', {
-                    configurable: true,
-                    enumerable: true,
-                    get: () => md,
-                  });
-                }
-              } catch (_) {}
-            }
-            return navigator.mediaDevices || md;
+            const md = new EventTarget();
+            if (typeof MediaDevices === 'function') Object.setPrototypeOf(md, MediaDevices.prototype);
+            Object.defineProperty(navigator, 'mediaDevices', { configurable: true, enumerable: true, get: () => md });
+            return md;
           };
 
           const patchMethod = (target, name, fn) => {
@@ -826,14 +713,7 @@ public enum FakeMediaScripts {
           const notifyDeviceChange = () => {
             const target = typeof navigator !== 'undefined' && navigator ? navigator.mediaDevices : null;
             if (!target) return;
-            const event = typeof Event === 'function' ? new Event('devicechange') : { type: 'devicechange' };
-            try {
-              if (typeof target.dispatchEvent === 'function') {
-                target.dispatchEvent(event);
-              } else if (typeof target.ondevicechange === 'function') {
-                target.ondevicechange(event);
-              }
-            } catch (_) {}
+            try { target.dispatchEvent(new Event('devicechange')); } catch (_) {}
           };
 
           G.__autowebSetFakeMedia = (nextConfig) => {

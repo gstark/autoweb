@@ -52,97 +52,16 @@ import AutowebCore
 
 // MARK: - JavaScriptCore PageScripts execution tests
 
-/// Minimal DOM harness in JavaScriptCore to exercise `PageScripts` without CEF.
 private func makeDOMContext(_ bodyElementsJS: String) throws -> JSContext {
-    let context = try #require(JSContext())
-    var exception: String?
-    context.exceptionHandler = { _, exc in exception = exc?.toString() }
-
-    let harness = """
-    const window = globalThis;
-    window.top = window;
-    window.parent = window;
-    window.length = 0;
-    const Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
-    const makeText = (text) => ({ nodeType: 3, textContent: text });
-    const collectAll = (root, out = []) => {
-      for (const c of root.childNodes || []) {
-        if (c.nodeType === 1) { out.push(c); collectAll(c, out); }
-      }
-      return out;
-    };
-    const matchesSimple = (el, sel) => {
-      sel = sel.trim();
-      if (sel === '*') return true;
-      if (sel.startsWith('#')) return el.getAttribute('id') === sel.slice(1);
-      if (sel.startsWith('.')) return (el.getAttribute('class') || '').split(/\\s+/).includes(sel.slice(1));
-      return el.tagName.toLowerCase() === sel.toLowerCase();
-    };
-    const makeEl = (tag, attrs = {}, children = [], extra = {}) => {
-      const el = {
-        nodeType: 1,
-        tagName: tag.toUpperCase(),
-        localName: tag.toLowerCase(),
-        attrs,
-        childNodes: children,
-        children: children.filter(c => c.nodeType === 1),
-        isConnected: true,
-        get innerText() {
-          return this.childNodes.map(c => c.nodeType === 3 ? c.textContent : c.innerText).join('');
-        },
-        get textContent() { return this.innerText; },
-        getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
-        hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); },
-        getClientRects() { return this._hidden ? [] : [{ left: 10, top: 20, width: 100, height: 30 }]; },
-        getBoundingClientRect() { return this._hidden ? { left: 0, top: 0, width: 0, height: 0 } : { left: 10, top: 20, width: 100, height: 30 }; },
-        querySelectorAll(sel) { return collectAll(this).filter(n => matchesSimple(n, sel)); },
-        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
-        getRootNode() { return this._root || document; },
-        ownerDocument: null,
-        parentElement: null,
-        ...extra,
-      };
-      for (const c of children) if (c.nodeType === 1) c.parentElement = el;
-      return el;
-    };
-    const body = makeEl('body', {}, \(bodyElementsJS));
-    const document = {
-      body,
-      documentElement: body,
-      activeElement: null,
-      defaultView: {
-        getComputedStyle: (el) => ({ display: el._display || 'block', visibility: el._visibility || 'visible', cursor: el._cursor || 'auto' }),
-      },
-      getElementById(id) { return collectAll(body).find(n => n.getAttribute('id') === id) || null; },
-      querySelectorAll(sel) { return collectAll(body).filter(n => matchesSimple(n, sel)); },
-      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
-    };
-    const attachDoc = (node, root = document) => {
-      if (node.nodeType === 1) {
-        node.ownerDocument = document;
-        node._root = root;
-        for (const c of node.childNodes || []) attachDoc(c, root);
-        if (node.shadowRoot) {
-          node.shadowRoot.querySelectorAll = (sel) => collectAll(node.shadowRoot).filter(n => matchesSimple(n, sel));
-          node.shadowRoot.getElementById = (id) => collectAll(node.shadowRoot).find(n => n.getAttribute('id') === id) || null;
-          for (const c of node.shadowRoot.childNodes || []) attachDoc(c, node.shadowRoot);
-        }
-      }
-    };
-    attachDoc(body);
-    """
-
-    context.evaluateScript(harness)
-    #expect(exception == nil, "harness error: \(exception ?? "")")
-    return context
+    try JSTestHarness.makeDOMContext(bodyElementsJS)
 }
 
 private func evalJSON(_ context: JSContext, _ script: String) throws -> [String: Any] {
-    var exception: String?
-    context.exceptionHandler = { _, exc in exception = exc?.toString() }
-    let raw = try #require(context.evaluateScript(script)?.toString())
-    #expect(exception == nil, "JS exception: \(exception ?? "")")
-    return try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+    try JSTestHarness.evalJSON(context, script)
+}
+
+private func selector(_ raw: String) throws -> TargetSelector {
+    try TargetSelector.parse(raw)
 }
 
 @Test func snapshotPersistentRefsShadowDOMCrossOriginAndSanitization() throws {
@@ -212,34 +131,34 @@ private func evalJSON(_ context: JSContext, _ script: String) throws -> [String:
     """)
 
     // Ambiguous role=button fails with candidate refs listed.
-    let ambig = try evalJSON(context, PageScripts.resolveTarget("role=button[name=\"Save\"]"))
+    let ambig = try evalJSON(context, PageScripts.resolveTarget(try selector("role=button[name=\"Save\"]")))
     #expect(ambig["ok"] as? Bool == false)
     let candidates = try #require(ambig["candidates"] as? [[String: Any]])
     #expect(candidates.count == 2)
     let firstRef = try #require(candidates[0]["ref"] as? String)
 
     // Disambiguate with >> nth=1 and >> nth=-1.
-    let second = try evalJSON(context, PageScripts.resolveTarget("role=button[name=\"Save\"] >> nth=1"))
+    let second = try evalJSON(context, PageScripts.resolveTarget(try selector("role=button[name=\"Save\"] >> nth=1")))
     #expect(second["ok"] as? Bool == true)
     #expect(second["name"] as? String == "Save Draft")
 
     // Exact text match resolves only "Save".
-    let exact = try evalJSON(context, PageScripts.resolveTarget(#"text="Save""#))
+    let exact = try evalJSON(context, PageScripts.resolveTarget(try selector(#"text="Save""#)))
     #expect(exact["ok"] as? Bool == true)
     #expect(exact["ref"] as? String == firstRef)
 
     // Ref resolution returns the same element and rect.
-    let byRef = try evalJSON(context, PageScripts.resolveTarget(firstRef))
+    let byRef = try evalJSON(context, PageScripts.resolveTarget(try selector(firstRef)))
     #expect(byRef["ok"] as? Bool == true)
     #expect(byRef["tag"] as? String == "button")
 
     // CSS inside shadow DOM resolves when not found in light DOM.
-    let shadow = try evalJSON(context, PageScripts.resolveTarget("#shadow-go"))
+    let shadow = try evalJSON(context, PageScripts.resolveTarget(try selector("#shadow-go")))
     #expect(shadow["ok"] as? Bool == true)
     #expect(shadow["name"] as? String == "Go")
 
     // Unknown ref reports stale snapshot error.
-    let missing = try evalJSON(context, PageScripts.resolveTarget("e999"))
+    let missing = try evalJSON(context, PageScripts.resolveTarget(try selector("e999")))
     #expect(missing["ok"] as? Bool == false)
     #expect((missing["error"] as? String ?? "").contains("take a new snapshot"))
 }
@@ -247,25 +166,19 @@ private func evalJSON(_ context: JSContext, _ script: String) throws -> [String:
 @Test func evaluateWrapperHandlesExpressionsTargetFunctionsAndErrors() throws {
     let context = try makeDOMContext("[makeEl('button', { id: 'ok' }, [makeText('Confirm')])]")
 
-    // Run async IIFE via JSC promise resolution hook.
     func runAsyncEval(_ script: String) throws -> [String: Any] {
-        var resolved: String?
-        let capture: @convention(block) (String) -> Void = { resolved = $0 }
-        context.setObject(capture, forKeyedSubscript: "__capture" as NSString)
-        context.evaluateScript("(\(script)).then(__capture)")
-        let raw = try #require(resolved)
-        return try #require(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        try JSTestHarness.evalAsyncJSONString(context, script)
     }
 
     let sum = try runAsyncEval(PageScripts.evaluate("1 + 2 // trailing comment"))
     #expect(sum["ok"] as? Bool == true)
     #expect(sum["value"] as? String == "3")
 
-    let targetFn = try runAsyncEval(PageScripts.evaluate("(el) => el.innerText", target: "#ok"))
+    let targetFn = try runAsyncEval(PageScripts.evaluate("(el) => el.innerText", target: try selector("#ok")))
     #expect(targetFn["ok"] as? Bool == true)
     #expect(targetFn["value"] as? String == #""Confirm""#)
 
-    let asyncFn = try runAsyncEval(PageScripts.evaluate("async (el) => ({ tag: el.tagName, text: el.innerText })", target: "role=button[name=\"Confirm\"]"))
+    let asyncFn = try runAsyncEval(PageScripts.evaluate("async (el) => ({ tag: el.tagName, text: el.innerText })", target: try selector("role=button[name=\"Confirm\"]")))
     #expect(asyncFn["ok"] as? Bool == true)
     #expect(asyncFn["value"] as? String == #"{"tag":"BUTTON","text":"Confirm"}"#)
 
@@ -295,19 +208,113 @@ private func evalJSON(_ context: JSContext, _ script: String) throws -> [String:
     let bodies = [
         PageScripts.inspectBody, PageScripts.revealBody, PageScripts.hitBody, PageScripts.focusBody, PageScripts.setValueBody,
         PageScripts.selectBody, PageScripts.markSecretBody, PageScripts.highlightBody, PageScripts.watchDropBody,
-        PageScripts.droppedBody, PageScripts.html5DragBody, PageScripts.hasTextBody, PageScripts.loadStateBody,
-        PageScripts.documentBytesBody,
+        PageScripts.html5DragBody,
     ]
-    for source in bodies.map({ PageScripts.call($0, ["target": "e1"]) }) + [PageScripts.element("e1")] {
-        let context = try #require(JSContext())
+    let lite = [PageScripts.droppedBody, PageScripts.hasTextBody, PageScripts.loadStateBody, PageScripts.documentBytesBody]
+    let sources = bodies.map { PageScripts.callWithCore($0, ["target": "e1"]) } + lite.map { PageScripts.callLite($0) }
+        + [PageScripts.element(TargetSelector(kind: .ref("e1"))), PageScripts.framePath()]
+    for source in sources {
         // Compiled, not run: the page globals (document, window) are not here.
-        context.evaluateScript("new Function(\(PageScripts.jsString("return " + source)))")
-        #expect(context.exception == nil, "\(context.exception?.toString() ?? "") in \(source.prefix(200))")
+        try JSTestHarness.assertCompiles(source, asExpression: true)
+    }
+    #expect(try !JSTestHarness.compiles(PageScripts.callWithCore("const W = 1;"), asExpression: true))
+}
+
+@Test func callWithCorePassesArgumentsAsJSON() {
+    let script = PageScripts.callWithCore("return a;", ["values": ["a\"b"]], refSeed: 7)
+    #expect(script.contains(##"{"values":["a\"b"]}"##))
+    #expect(script.hasSuffix(", 7, \"\")"))
+}
+
+// MARK: - TargetSelector edge cases and JSON
+
+@Test func targetSelectorRejectsEmptyExactTextAndMalformedNthAndLevel() throws {
+    for raw in [#"text="""#, #"text="   ""#, "text=   ", "button >> nth=abc", "button >> nth=+2", "button >> nth=", "role=heading[level=+2]",
+                "role=heading[level= 2]", "role=heading[level=٢]", "button >> nth=٢"] {
+        #expect(throws: Failure.self, "\(raw)") { try TargetSelector.parse(raw) }
+    }
+    #expect(try TargetSelector.parse("button >> nth=0   ") == TargetSelector(kind: .css("button"), nth: 0))
+    #expect(try TargetSelector.parse("role=heading[level=-1]") == TargetSelector(kind: .role(role: "heading", name: nil, level: -1)))
+    #expect(throws: Failure(#"invalid selector text="  ": text= requires a value"#)) { try TargetSelector.parse(#"text="  ""#) }
+    #expect(throws: Failure("invalid selector a >> nth=+2: use >> nth=N with an integer N")) { try TargetSelector.parse("a >> nth=+2") }
+}
+
+@Test func targetSelectorEncodesFlatJSONAndRoundTrips() throws {
+    let cases: [(TargetSelector, String)] = [
+        (TargetSelector(kind: .ref("f1_e3")), #"{"kind":"ref","ref":"f1_e3"}"#),
+        (TargetSelector(kind: .role(role: "heading", name: "Intro", level: 2), nth: -1),
+         #"{"kind":"role","level":2,"name":"Intro","nth":-1,"role":"heading"}"#),
+        (TargetSelector(kind: .role(role: "button", name: nil, level: nil)), #"{"kind":"role","role":"button"}"#),
+        (TargetSelector(kind: .text(value: "Save", exact: true), nth: 0), #"{"exact":true,"kind":"text","nth":0,"value":"Save"}"#),
+        (TargetSelector(kind: .css("a[href='/x']")), #"{"kind":"css","selector":"a[href='/x']"}"#),
+    ]
+    for (selector, json) in cases {
+        #expect(JSLiteral.encode(selector) == json)
+        #expect(try JSONDecoder().decode(TargetSelector.self, from: Data(json.utf8)) == selector)
+    }
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(TargetSelector.self, from: Data(#"{"kind":"xpath"}"#.utf8)) }
+}
+
+@Test func resolveTargetLabelsSelectorsInErrors() throws {
+    let context = try makeDOMContext("[makeEl('button', {}, [makeText('Go')]), makeEl('button', {}, [makeText('Go')])]")
+    let ambiguous = try evalJSON(context, PageScripts.resolveTarget(try selector(#"role=button[name="Go"]"#)))
+    #expect((ambiguous["error"] as? String ?? "").hasPrefix(#"role=button[name="Go"] matches 2 elements"#))
+    let none = try evalJSON(context, PageScripts.resolveTarget(try selector("text=Nope >> nth=0")))
+    #expect(none["error"] as? String == "no visible element matches text=Nope >> nth=0: text=Nope matches 0")
+    let exact = try evalJSON(context, PageScripts.resolveTarget(try selector(#"text="Stop""#)))
+    #expect(exact["error"] as? String == #"no visible element matches text="Stop""#)
+}
+
+// MARK: - Accessible names from content
+
+@Test func contentNamesSkipAriaHiddenAndHiddenElementsButLabelledByStillSpeaks() throws {
+    let context = try makeDOMContext("""
+    [
+      makeEl('button', { id: 'a' }, [makeText('Save '), makeEl('span', { 'aria-hidden': 'true' }, [makeText('Save')])]),
+      makeEl('button', { id: 'b' }, [makeEl('span', { 'aria-hidden': 'true' }, [makeText('Save')]), makeText(' Save')]),
+      makeEl('button', { id: 'c' }, [makeText('Saved '), makeEl('span', { 'aria-hidden': 'true' }, [makeText('Save')])]),
+      makeEl('button', { id: 'd' }, [makeText('Save '), makeEl('span', {}, [makeText('hidden')], { _display: 'none' })]),
+      makeEl('button', { id: 'e' }, [makeText('Save '), makeEl('style', {}, [makeText('.x{}')])]),
+      makeEl('span', { id: 'lbl' }, [makeText('Label text')], { _display: 'none' }),
+      makeEl('button', { id: 'f', 'aria-labelledby': 'lbl' }, [makeText('ignored')]),
+    ]
+    """)
+    for (id, name) in [("a", "Save"), ("b", "Save"), ("c", "Saved"), ("d", "Save"), ("e", "Save"), ("f", "Label text")] {
+        let reply = try evalJSON(context, PageScripts.resolveTarget(try selector("#\(id)")))
+        #expect(reply["name"] as? String == name, "#\(id)")
     }
 }
 
-@Test func callPassesArgumentsAsJSON() {
-    let script = PageScripts.call("return a;", ["values": ["a\"b"]], refSeed: 7)
-    #expect(script.contains(##"{"values":["a\"b"]}"##))
-    #expect(script.hasSuffix(", 7, \"\")"))
+// MARK: - Lite probes
+
+@Test func callLiteShipsNoCoreAndRunsProbeBodies() throws {
+    for body in [PageScripts.hasTextBody, PageScripts.loadStateBody, PageScripts.droppedBody, PageScripts.documentBytesBody] {
+        let script = PageScripts.callLite(body, ["text": "x"])
+        #expect(!script.contains("window.__autoweb ="))
+        #expect(!script.contains("roleOf"))
+    }
+
+    let context = try makeDOMContext("[makeEl('p', {}, [makeText('Hello world')])]")
+    try JSTestHarness.run(context, """
+    document.readyState = 'complete';
+    document.contentType = 'application/pdf';
+    globalThis.performance = { getEntriesByType: () => [{}, {}] };
+    globalThis.location = { href: 'https://example.com/a.pdf' };
+    globalThis.fetch = async () => ({ blob: async () => 'PDF' });
+    globalThis.FileReader = class { readAsDataURL() { this.result = 'data:application/pdf;base64,UERG'; this.onload(); } };
+    """)
+    func run(_ body: String, _ args: [String: Any] = [:]) throws -> Any? {
+        try JSTestHarness.evalAsyncJSONString(context, "(\(PageScripts.callLite(body, args))).then(v => JSON.stringify({ v: JSON.parse(v) }))")["v"]
+    }
+    #expect(try run(PageScripts.hasTextBody, ["text": "world"]) as? Bool == true)
+    #expect(try run(PageScripts.hasTextBody, ["text": "absent"]) as? Bool == false)
+    #expect(try run(PageScripts.droppedBody) as? Bool == false)
+    try JSTestHarness.run(context, "window.__autoweb = { dropped: true };")
+    #expect(try run(PageScripts.droppedBody) as? Bool == true)
+    let state = try #require(try run(PageScripts.loadStateBody) as? [String: Any])
+    #expect(state["ready"] as? String == "complete")
+    #expect(state["resources"] as? Int == 2)
+    let bytes = try #require(try run(PageScripts.documentBytesBody) as? [String: Any])
+    #expect(bytes["type"] as? String == "application/pdf")
+    #expect(bytes["data"] as? String == "UERG")
 }

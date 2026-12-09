@@ -237,16 +237,12 @@ import AutowebCore
 
 // MARK: - ClipboardScripts JavaScriptCore tests
 
-/// Runs microtasks in JavaScriptCore by evaluating a trivial expression and returning state.
+/// A page with a native `Clipboard`, a `document` that dispatches events to its listeners, and a selection.
 private func makeMockBrowserContext(origin: String = "https://app.example") throws -> (JSContext, () -> String?) {
-    let context = try #require(JSContext())
-    var lastException: String?
-    context.exceptionHandler = { _, exc in
-        lastException = exc?.toString()
-    }
+    let (context, lastException) = try JSTestHarness.makeContext()
+    try JSTestHarness.installBrowserStubs(in: context)
 
     let harness = """
-    const window = globalThis;
     const location = { origin: \(WorkspaceClipboard.json(origin)) };
     const nativeCalls = [];
     const bindingCalls = [];
@@ -257,56 +253,6 @@ private func makeMockBrowserContext(origin: String = "https://app.example") thro
       readText() { nativeCalls.push(['readText']); return Promise.resolve('SYSTEM_SECRET'); }
       write(items) { nativeCalls.push(['write', items.length]); return Promise.resolve(); }
       read() { nativeCalls.push(['read']); return Promise.resolve([]); }
-    }
-
-    class DataTransfer {
-      constructor() { this._map = new Map(); }
-      get types() { return Array.from(this._map.keys()); }
-      setData(t, v) { this._map.set(String(t).toLowerCase(), String(v)); }
-      getData(t) { return this._map.get(String(t).toLowerCase()) ?? ''; }
-      clearData(t) { if (t === undefined) this._map.clear(); else this._map.delete(String(t).toLowerCase()); }
-    }
-
-    class ClipboardEvent {
-      constructor(type, init = {}) {
-        this.type = type;
-        this.clipboardData = init.clipboardData || new DataTransfer();
-        this.bubbles = Boolean(init.bubbles);
-        this.cancelable = Boolean(init.cancelable);
-        this.composed = Boolean(init.composed);
-        this.defaultPrevented = false;
-        this.immediateStopped = false;
-        this.target = init.target || null;
-      }
-      preventDefault() { this.defaultPrevented = true; }
-      stopImmediatePropagation() { this.immediateStopped = true; }
-    }
-
-    class Blob {
-      constructor(parts, opts = {}) {
-        this._parts = parts;
-        this.type = opts.type || '';
-      }
-      async text() {
-        return this._parts.map(p => (typeof p === 'string' ? p : '')).join('');
-      }
-      async arrayBuffer() {
-        const first = this._parts[0];
-        if (first instanceof Uint8Array) return first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength);
-        if (first instanceof ArrayBuffer) return first;
-        const s = String(first || '');
-        const arr = new Uint8Array(s.length);
-        for (let i = 0; i < s.length; i++) arr[i] = s.charCodeAt(i);
-        return arr.buffer;
-      }
-    }
-
-    class ClipboardItem {
-      constructor(items) {
-        this._items = items;
-        this.types = Object.keys(items);
-      }
-      async getType(type) { return this._items[type]; }
     }
 
     const listeners = { capture: new Map(), bubble: new Map() };
@@ -355,9 +301,8 @@ private func makeMockBrowserContext(origin: String = "https://app.example") thro
     const getSelection = () => ({ toString: () => selectionText, isCollapsed: !selectionText, rangeCount: 0 });
     """
 
-    context.evaluateScript(harness)
-    #expect(lastException == nil)
-    return (context, { lastException })
+    try JSTestHarness.run(context, harness)
+    return (context, lastException)
 }
 
 @Test func hookScriptIsValidJSInBareJavaScriptCore() throws {
@@ -642,6 +587,30 @@ private func makeMockBrowserContext(origin: String = "https://app.example") thro
     #expect(context.evaluateScript("errWriteText")?.toString() == "TypeError")
     #expect(context.evaluateScript("errWrite")?.toString() == "TypeError")
     #expect(context.evaluateScript("bindingCalls.length")?.toInt32() == 1)
+    #expect(getException() == nil)
+}
+
+@Test func hookScriptRejectsAndForgetsABindingCallTheHostNeverAnswers() throws {
+    let (context, getException) = try makeMockBrowserContext()
+    context.evaluateScript("globalThis.__autowebClipboard = (payload) => { bindingCalls.push(JSON.parse(payload)); };")
+    context.evaluateScript(ClipboardScripts.hookScript())
+    context.evaluateScript("""
+    let lostName = null;
+    navigator.clipboard.readText().catch((e) => { lostName = e.name; });
+    """)
+    #expect(context.evaluateScript("lostName")?.isNull == true)
+    #expect(context.evaluateScript("__timers.timeouts.size")?.toInt32() == 1)
+
+    context.evaluateScript("__timers.fireTimeouts();")
+    #expect(context.evaluateScript("lostName")?.toString() == "NotAllowedError")
+    #expect(context.evaluateScript("globalThis.__autowebClipboardReply(bindingCalls[0].id, '{}')")?.toBool() == false)
+
+    // An answered call clears its timer, so nothing fires later.
+    context.evaluateScript("""
+    navigator.clipboard.writeText('x');
+    globalThis.__autowebClipboardReply(bindingCalls[1].id, JSON.stringify({ ok: true }));
+    """)
+    #expect(context.evaluateScript("__timers.timeouts.size")?.toInt32() == 0)
     #expect(getException() == nil)
 }
 

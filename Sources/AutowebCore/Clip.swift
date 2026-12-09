@@ -165,16 +165,10 @@ public enum ClipboardScripts: Equatable, Sendable {
           const syntheticEvents = new WeakSet();
           const capturedDataTransfers = new WeakMap();
 
-          const makeError = (message, name) => {
-            if (typeof DOMException === 'function') {
-              try { return new DOMException(message, name); } catch {}
-            }
-            const err = new Error(message);
-            err.name = name;
-            return err;
-          };
+          // A host that never answers (a detached session, a dropped reply) must not leave the page's promise open forever.
+          const PENDING_TIMEOUT_MS = 10000;
 
-          const denied = () => makeError(
+          const denied = () => new DOMException(
             'The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.',
             'NotAllowedError'
           );
@@ -208,6 +202,7 @@ public enum ClipboardScripts: Equatable, Sendable {
               const entry = pending.get(id);
               if (!entry) return false;
               pending.delete(id);
+              clearTimeout(entry.timer);
               entry.resolve(parseResponse(raw));
               return true;
             },
@@ -232,14 +227,19 @@ public enum ClipboardScripts: Equatable, Sendable {
             const id = nextId++;
             const message = JSON.stringify({ id, origin: currentOrigin(), ...payload });
             return new Promise((resolve, reject) => {
-              pending.set(id, { resolve, reject });
+              const timer = setTimeout(() => {
+                if (pending.delete(id)) reject(denied());
+              }, PENDING_TIMEOUT_MS);
+              pending.set(id, { resolve, reject, timer });
               try {
                 const immediate = binding(message);
                 if (immediate !== undefined) {
+                  clearTimeout(timer);
                   pending.delete(id);
                   Promise.resolve(immediate).then((val) => resolve(parseResponse(val)), reject);
                 }
               } catch (err) {
+                clearTimeout(timer);
                 pending.delete(id);
                 reject(err);
               }
@@ -247,48 +247,14 @@ public enum ClipboardScripts: Equatable, Sendable {
           };
 
           const encodeBase64 = (bytes) => {
-            if (typeof btoa === 'function') {
-              let s = '';
-              for (let i = 0; i < bytes.length; i += 32768) {
-                s += String.fromCharCode(...bytes.subarray(i, i + 32768));
-              }
-              return btoa(s);
+            let s = '';
+            for (let i = 0; i < bytes.length; i += 32768) {
+              s += String.fromCharCode(...bytes.subarray(i, i + 32768));
             }
-            const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-            let out = '';
-            for (let i = 0; i < bytes.length; i += 3) {
-              const a = bytes[i];
-              const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-              const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-              const n = (a << 16) | (b << 8) | c;
-              out += chars[(n >> 18) & 63]
-                + chars[(n >> 12) & 63]
-                + (i + 1 < bytes.length ? chars[(n >> 6) & 63] : '=')
-                + (i + 2 < bytes.length ? chars[n & 63] : '=');
-            }
-            return out;
+            return btoa(s);
           };
 
-          const decodeBase64 = (str) => {
-            if (typeof atob === 'function') {
-              return Uint8Array.from(atob(str), (c) => c.charCodeAt(0));
-            }
-            const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-            const clean = String(str).replace(/=+$/, '');
-            const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
-            let o = 0;
-            for (let i = 0; i < clean.length; i += 4) {
-              const a = chars.indexOf(clean[i]);
-              const b = chars.indexOf(clean[i + 1]);
-              const c = i + 2 < clean.length ? chars.indexOf(clean[i + 2]) : 0;
-              const d = i + 3 < clean.length ? chars.indexOf(clean[i + 3]) : 0;
-              const n = (a << 18) | (b << 12) | (c << 6) | d;
-              if (o < out.length) out[o++] = (n >> 16) & 255;
-              if (o < out.length) out[o++] = (n >> 8) & 255;
-              if (o < out.length) out[o++] = n & 255;
-            }
-            return out;
-          };
+          const decodeBase64 = (str) => Uint8Array.from(atob(str), (c) => c.charCodeAt(0));
 
           const blobToBase64 = async (blob) => {
             const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -364,19 +330,9 @@ public enum ClipboardScripts: Equatable, Sendable {
               if (!items.length) return [];
               const parts = {};
               for (const [type, value, binary] of items) {
-                const payload = binary ? decodeBase64(value) : value;
-                if (typeof Blob === 'function') {
-                  parts[type] = new Blob([payload], { type });
-                } else {
-                  parts[type] = {
-                    type,
-                    text: async () => (binary ? '' : String(value)),
-                    arrayBuffer: async () => (binary ? payload.buffer : new Uint8Array().buffer),
-                  };
-                }
+                parts[type] = new Blob([binary ? decodeBase64(value) : value], { type });
               }
-              if (typeof ClipboardItem === 'function') return [new ClipboardItem(parts)];
-              return [{ types: Object.keys(parts), getType: async (t) => parts[t] }];
+              return [new ClipboardItem(parts)];
             };
           };
 
@@ -537,6 +493,16 @@ public enum ClipboardScripts: Equatable, Sendable {
             return false;
           };
 
+          const makeClipboardEvent = (type, items = []) => {
+            const data = new DataTransfer();
+            for (const [format, value, binary] of items) {
+              if (!binary) data.setData(format, value);
+            }
+            const event = new ClipboardEvent(type, { clipboardData: data, bubbles: true, cancelable: true, composed: true });
+            syntheticEvents.add(event);
+            return event;
+          };
+
           const eventHost = (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function')
             ? document
             : (typeof globalThis.addEventListener === 'function' ? globalThis : null);
@@ -575,26 +541,7 @@ public enum ClipboardScripts: Equatable, Sendable {
                 const items = extractItemsFromResponse(res);
                 const plain = items.find((i) => i[0] === 'text/plain')?.[1] ?? null;
                 if (!targetEl) return;
-                let data = null;
-                if (typeof DataTransfer === 'function') {
-                  data = new DataTransfer();
-                  for (const [type, value, binary] of items) {
-                    if (!binary) data.setData(type, value);
-                  }
-                } else {
-                  const map = new Map();
-                  for (const [type, value, binary] of items) {
-                    if (!binary) map.set(type, value);
-                  }
-                  data = { types: Array.from(map.keys()), getData: (t) => map.get(t) ?? '' };
-                }
-                let synthetic = null;
-                if (typeof ClipboardEvent === 'function') {
-                  synthetic = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true, composed: true });
-                } else {
-                  synthetic = { type: 'paste', clipboardData: data, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
-                }
-                syntheticEvents.add(synthetic);
+                const synthetic = makeClipboardEvent('paste', items);
                 if (typeof targetEl.dispatchEvent === 'function') {
                   targetEl.dispatchEvent(synthetic);
                 }
@@ -617,25 +564,7 @@ public enum ClipboardScripts: Equatable, Sendable {
                 return orig.call(this, command, ...rest);
               }
               const targetEl = focusedElement() || (typeof document !== 'undefined' ? document.body || document.documentElement : null);
-              let data = null;
-              if (typeof DataTransfer === 'function') {
-                data = new DataTransfer();
-              } else {
-                const map = new Map();
-                data = {
-                  get types() { return Array.from(map.keys()); },
-                  setData(t, v) { map.set(String(t).toLowerCase(), String(v)); },
-                  getData(t) { return map.get(String(t).toLowerCase()) ?? ''; },
-                  clearData() { map.clear(); },
-                };
-              }
-              let ev = null;
-              if (typeof ClipboardEvent === 'function') {
-                ev = new ClipboardEvent(name, { clipboardData: data, bubbles: true, cancelable: true, composed: true });
-              } else {
-                ev = { type: name, target: targetEl, clipboardData: data, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
-              }
-              syntheticEvents.add(ev);
+              const ev = makeClipboardEvent(name);
               if (targetEl && typeof targetEl.dispatchEvent === 'function') {
                 targetEl.dispatchEvent(ev);
               }

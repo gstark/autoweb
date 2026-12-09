@@ -95,7 +95,7 @@ extension Browser {
                 guard state == "ready" || state == "disabled" else { return nil }
             }
             if let text {
-                let json = try await self.pageScript(matchedTab, PageScripts.hasTextBody, ["text": text], in: nil)
+                let json = try await self.pageScript(matchedTab, PageScripts.hasTextBody, ["text": text], in: nil, lite: true)
                 guard json == "true" else { return nil }
             }
             return matchedTab

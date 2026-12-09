@@ -1,153 +1,9 @@
 import Foundation
 
-/// Parsed target selector grammar shared by CLI/core validation and page scripts:
-/// snapshot ref (`e12` or frame-prefixed `f1_e12`), `role=button[name="Save"]`, `role=heading[level=2]`,
-/// `text=Save` (case-insensitive substring), `text="Save"` (exact), or CSS selector, with optional `>> nth=N`.
-public struct TargetSelector: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable {
-        case ref(String)
-        case role(role: String, name: String?, level: Int?)
-        case text(value: String, exact: Bool)
-        case css(String)
-    }
-
-    public let kind: Kind
-    public let nth: Int?
-
-    public init(kind: Kind, nth: Int? = nil) {
-        self.kind = kind
-        self.nth = nth
-    }
-
-    public static func parse(_ raw: String) throws -> TargetSelector {
-        var base = raw
-        var nth: Int?
-
-        if let range = raw.range(of: #"\s*>>\s*nth=(-?\d+)\s*$"#, options: .regularExpression) {
-            let suffix = raw[range]
-            if let eq = suffix.lastIndex(of: "=") {
-                let digits = suffix[suffix.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-                guard let parsed = Int(digits) else {
-                    throw Failure("invalid selector \(raw): nth must be an integer")
-                }
-                nth = parsed
-            }
-            base = String(raw[..<range.lowerBound])
-        } else if raw.range(of: #"\s*>>\s*nth\b"#, options: .regularExpression) != nil {
-            throw Failure("invalid selector \(raw): use >> nth=N with an integer N")
-        }
-
-        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw Failure("invalid selector \(PageScripts.jsString(raw)): \(PageScripts.emptyTarget)")
-        }
-
-        if trimmed.range(of: #"^(?:[A-Za-z0-9_-]+_)?e\d+$"#, options: .regularExpression) != nil {
-            return TargetSelector(kind: .ref(trimmed), nth: nth)
-        }
-
-        if trimmed.hasPrefix("role=") {
-            return TargetSelector(kind: try parseRole(trimmed), nth: nth)
-        }
-
-        if trimmed.hasPrefix("text=") {
-            let rest = String(trimmed.dropFirst(5))
-            if rest.count >= 2, rest.hasPrefix("\""), rest.hasSuffix("\"") {
-                let inner = String(rest.dropFirst().dropLast())
-                return TargetSelector(kind: .text(value: inner, exact: true), nth: nth)
-            }
-            guard !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw Failure("invalid selector \(raw): text= requires a value")
-            }
-            return TargetSelector(kind: .text(value: rest, exact: false), nth: nth)
-        }
-
-        return TargetSelector(kind: .css(trimmed), nth: nth)
-    }
-
-    private static func parseRole(_ selector: String) throws -> Kind {
-        let afterPrefix = selector.dropFirst(5)
-        let roleName = String(afterPrefix.prefix { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
-        guard !roleName.isEmpty else {
-            throw Failure("invalid selector \(selector): use role=button, role=button[name=\"Save\"] or role=heading[level=2]")
-        }
-        var rest = afterPrefix.dropFirst(roleName.count)
-        var name: String?
-        var level: Int?
-
-        let filterRegex = try! NSRegularExpression(pattern: #"^\[(name|level)\*?=(?:"([^"]*)"|'([^']*)'|([^\]]*))\]"#)
-        while !rest.isEmpty {
-            let s = String(rest)
-            let range = NSRange(s.startIndex..., in: s)
-            guard let match = filterRegex.firstMatch(in: s, range: range),
-                  let keyRange = Range(match.range(at: 1), in: s),
-                  let fullRange = Range(match.range(at: 0), in: s) else {
-                throw Failure("invalid selector \(selector): use role=button, role=button[name=\"Save\"] or role=heading[level=2]")
-            }
-            let key = String(s[keyRange])
-            let value: String
-            if let r = Range(match.range(at: 2), in: s) {
-                value = String(s[r])
-            } else if let r = Range(match.range(at: 3), in: s) {
-                value = String(s[r])
-            } else if let r = Range(match.range(at: 4), in: s) {
-                value = String(s[r])
-            } else {
-                value = ""
-            }
-            if key == "name" {
-                name = value
-            } else if key == "level" {
-                guard let n = Int(value) else {
-                    throw Failure("invalid selector \(selector): level must be an integer")
-                }
-                level = n
-            }
-            rest = rest.dropFirst(s.distance(from: s.startIndex, to: fullRange.upperBound))
-        }
-
-        return .role(role: roleName, name: name, level: level)
-    }
-}
-
-/// Cleans extracted markdown so embedded base64 image payloads never bloat agent context.
-public enum MarkdownCleaner {
-    // Matches markdown images whose target is a base64 data:image URI (with optional angle brackets and title).
-    private static let markdownDataImage = try! NSRegularExpression(
-        pattern: #"!\[[^\]]*\]\(\s*<?data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\s_-]+>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)"#,
-        options: [.caseInsensitive]
-    )
-    // Matches inline HTML <img> tags carrying a base64 data:image src.
-    private static let htmlDataImage = try! NSRegularExpression(
-        pattern: #"<img\b[^>]*\bsrc\s*=\s*(?:"data:image/[^"]*;base64,[^"]*"|'data:image/[^']*;base64,[^']*')[^>]*>"#,
-        options: [.caseInsensitive]
-    )
-    // Catches any remaining bare or reference-style data:image/...;base64,... URIs.
-    private static let bareDataImage = try! NSRegularExpression(
-        pattern: #"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+"#,
-        options: [.caseInsensitive]
-    )
-
-    /// Replaces `data:image/...;base64,...` images and URIs in markdown with `[image]` placeholders.
-    public static func stripDataURIImages(_ markdown: String) -> String {
-        guard markdown.range(of: "data:image/", options: .caseInsensitive) != nil else { return markdown }
-        var out = markdown
-        for regex in [markdownDataImage, htmlDataImage, bareDataImage] {
-            out = regex.stringByReplacingMatches(
-                in: out,
-                range: NSRange(out.startIndex..., in: out),
-                withTemplate: "[image]"
-            )
-        }
-        return out
-    }
-}
-
 /// JavaScript sources evaluated in Chromium frames via CDP (`Runtime.evaluate`).
 /// State lives in `window.__autoweb` (per-frame persistent `[ref=eN]` registry and monotonic counter).
 public enum PageScripts {
-    /// Why an empty target fails; shared by Swift target validation and JS `find`.
-    public static let emptyTarget = "the target is empty (an unset shell variable?); use a ref from snapshot (e12), role=…, text=… or CSS"
+    public static let emptyTarget = TargetSelector.emptyTarget
 
     /// Default line cap for YAML accessibility snapshots.
     public static let maxSnapshotLines = Output.defaultSnapshotLines
@@ -163,8 +19,22 @@ public enum PageScripts {
         JSLiteral.string(value)
     }
 
+    /// This frame's path in the frame tree: indexes into `window.frames` from the top, or null when a parent cannot see it.
+    private static let framePathFunction = """
+    const framePath = (w) => {
+      const path = [];
+      for (; w !== w.parent; w = w.parent) {
+        let i = 0;
+        while (i < w.parent.length && w.parent[i] !== w) i++;
+        if (i === w.parent.length) return null;
+        path.unshift(i);
+      }
+      return path;
+    };
+    """
+
     /// Shared `window.__autoweb` ref registry, role/name calculation, shadow DOM / same-origin iframe traversal,
-    /// and strict target resolution (`eN`, `role=`, `text=`, CSS, `>> nth=N`).
+    /// and strict target resolution. `find` takes a `TargetSelector` as JSON, or a snapshot ref string.
     /// Expects `refSeed` (number) and `framePrefix` (string) in scope.
     public static let core = """
     const W = window.__autoweb || (window.__autoweb = { refs: new Map(), ids: new WeakMap(), next: 0, doc: Math.random().toString(36).slice(2) });
@@ -207,11 +77,18 @@ public enum PageScripts {
     };
     const fromContent = new Set(['link', 'button', 'heading', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'option', 'listitem', 'cell', 'generic',
       'gridcell', 'columnheader', 'rowheader', 'row']);
-    const shownText = (el) => {
-      let text = el.innerText || '';
-      for (const hidden of el.querySelectorAll('[aria-hidden="true"]')) text = text.replace(hidden.innerText || '\\u0000', ' ');
-      return text;
+    // aria-labelledby speaks its label even when the label is hidden (ARIA); content text skips what the page hides.
+    const spoken = (n, skipHidden = false) => {
+      if (n.nodeType === 3) return n.textContent;
+      if (n.nodeType !== 1 || n.getAttribute('aria-hidden') === 'true') return '';
+      if (skipHidden) {
+        if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(n.tagName)) return '';
+        const style = n.ownerDocument.defaultView.getComputedStyle(n);
+        if (style.display === 'none' || style.visibility === 'hidden') return '';
+      }
+      return [...n.childNodes].map(c => spoken(c, skipHidden)).join(' ');
     };
+    const shownText = (el) => spoken(el, true);
     const labelMaps = new Map();
     const labelOf = (el) => {
       if (!('labels' in el)) return null;
@@ -226,10 +103,8 @@ public enum PageScripts {
     };
     const nameOf = (el, role = roleOf(el)) => {
       const root = el.getRootNode();
-      const spoken = (n) => n.nodeType === 3 ? n.textContent : n.nodeType !== 1 || n.getAttribute('aria-hidden') === 'true' ? ''
-        : [...n.childNodes].map(spoken).join(' ');
       const labelledBy = (el.getAttribute('aria-labelledby') || '').split(/\\s+/)
-        .map(id => id && root.getElementById?.(id) || el.ownerDocument.getElementById(id)).filter(Boolean).map(spoken).join(' ');
+        .map(id => id && root.getElementById?.(id) || el.ownerDocument.getElementById(id)).filter(Boolean).map(n => spoken(n)).join(' ');
       const button = el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes(el.type);
       return clean(
         labelledBy || el.getAttribute('aria-label') || labelOf(el)?.innerText || el.getAttribute('alt') ||
@@ -261,27 +136,14 @@ public enum PageScripts {
       const n = parseInt(el.getAttribute('aria-level'), 10);
       return n >= 1 && n <= 99 ? n : 2;
     };
-    const matchesOf = (target) => {
-      if (target.startsWith('role=')) {
-        const head = /^role=([\\w-]+)/.exec(target), filters = {};
-        let rest = head ? target.slice(head[0].length) : null;
-        while (rest) {
-          const f = /^\\[(name|level)\\*?=(?:"([^"]*)"|'([^']*)'|([^\\]]*))\\]/.exec(rest);
-          if (!f) { rest = null; break; }
-          filters[f[1]] = f[2] ?? f[3] ?? f[4];
-          rest = rest.slice(f[0].length);
-        }
-        if (rest === null || (filters.level !== undefined && !/^-?\\d+$/.test(filters.level))) {
-          const e = new Error(`invalid selector ${target}: use role=button, role=button[name="Save"] (a case-insensitive substring) or role=heading[level=2]`);
-          e.name = 'SyntaxError';
-          throw e;
-        }
-        const role = head[1], name = filters.name?.toLowerCase().replace(/…$/, '');
-        return [...all(document)].filter(el => roleOf(el) === role && visible(el) && (name === undefined || nameOf(el).toLowerCase().includes(name))
-          && (filters.level === undefined || levelOf(el) === +filters.level));
+    const matchesOf = (sel) => {
+      if (sel.kind === 'role') {
+        const name = sel.name?.toLowerCase().replace(/…$/, '');
+        return [...all(document)].filter(el => roleOf(el) === sel.role && visible(el) && (name === undefined || nameOf(el).toLowerCase().includes(name))
+          && (sel.level === undefined || levelOf(el) === sel.level));
       }
       const whole = (s) => (s || '').replace(/\\s+/g, ' ').trim();
-      const raw = target.slice(5), exact = /^".*"$/.test(raw), text = exact ? whole(raw.slice(1, -1)) : whole(raw).toLowerCase();
+      const exact = sel.exact, text = exact ? whole(sel.value) : whole(sel.value).toLowerCase();
       const has = (el) => {
         if (!(el.textContent || '').toLowerCase().includes(exact ? text.toLowerCase() : text)) return false;
         const t = whole(el.innerText);
@@ -311,31 +173,33 @@ public enum PageScripts {
       if (!els.length) return '';
       return `; CSS matches ${attr} as the page writes it (${JSON.stringify(els[0].getAttribute(attr))}), not the resolved URL: ${list(els)}`;
     };
-    const isRef = (target) => /^(?:[A-Za-z0-9_-]+_)?e\\d+$/.test(target);
-    const findDetailed = (target) => {
-      const nth = /^(.*?)\\s*>>\\s*nth=(-?\\d+)$/.exec(target);
-      if (!(nth ? nth[1] : target).trim()) {
-        const e = new Error(`invalid selector ${JSON.stringify(target)}: \(emptyTarget)`);
-        e.name = 'SyntaxError';
-        throw e;
-      }
-      if (nth) {
-        const base = nth[1].trim();
-        const els = isRef(base) ? (W.refs.get(base)?.deref() ? [W.refs.get(base).deref()] : []) : (/^(role|text)=/.test(base) ? matchesOf(base) : css(base));
-        const el = els.at(Number(nth[2]));
-        if (!el) return { ok: false, error: `no visible element matches ${target}: ${base} matches ${els.length}`, candidates: [] };
+    const baseLabel = (sel) => sel.kind === 'ref' ? sel.ref : sel.kind === 'css' ? sel.selector
+      : sel.kind === 'text' ? `text=${sel.exact ? JSON.stringify(sel.value) : sel.value}`
+      : `role=${sel.role}${sel.name === undefined ? '' : `[name=${JSON.stringify(sel.name)}]`}${sel.level === undefined ? '' : `[level=${sel.level}]`}`;
+    const labelOfSelector = (sel) => baseLabel(sel) + (sel.nth === undefined ? '' : ` >> nth=${sel.nth}`);
+    const findRef = (ref) => {
+      const el = W.refs.get(ref)?.deref();
+      return el && el.isConnected && el.ownerDocument.defaultView ? el : null;
+    };
+    // A string is a snapshot ref (input bodies pass the ref `locate` returned); anything else is a parsed TargetSelector.
+    const findDetailed = (sel) => {
+      if (typeof sel === 'string') sel = { kind: 'ref', ref: sel };
+      const target = labelOfSelector(sel);
+      if (sel.nth !== undefined) {
+        const ref = sel.kind === 'ref' ? findRef(sel.ref) : null;
+        const els = sel.kind === 'ref' ? (ref ? [ref] : []) : sel.kind === 'css' ? css(sel.selector) : matchesOf(sel);
+        const el = els.at(sel.nth);
+        if (!el) return { ok: false, error: `no visible element matches ${target}: ${baseLabel(sel)} matches ${els.length}`, candidates: [] };
         return { ok: true, el };
       }
-      if (isRef(target)) {
-        const el = W.refs.get(target)?.deref();
-        if (!el || !el.isConnected || !el.ownerDocument.defaultView) {
-          return { ok: false, error: `ref ${target} not found: the page changed; take a new snapshot`, candidates: [] };
-        }
+      if (sel.kind === 'ref') {
+        const el = findRef(sel.ref);
+        if (!el) return { ok: false, error: `ref ${sel.ref} not found: the page changed; take a new snapshot`, candidates: [] };
         return { ok: true, el };
       }
-      if (!/^(role|text)=/.test(target)) {
-        const els = css(target), shown = els.filter(visible);
-        if (!els.length) return { ok: false, error: `no element matches ${target}` + urlHint(target), candidates: [] };
+      if (sel.kind === 'css') {
+        const els = css(sel.selector), shown = els.filter(visible);
+        if (!els.length) return { ok: false, error: `no element matches ${target}` + urlHint(sel.selector), candidates: [] };
         if (shown.length > 1) {
           const allShown = els.length === shown.length;
           const candidates = shown.slice(0, 5).map(el => candidateOf(el, allShown ? undefined : els.indexOf(el)));
@@ -349,9 +213,9 @@ public enum PageScripts {
         }
         return { ok: true, el: shown[0] ?? els[0] };
       }
-      const matches = matchesOf(target);
+      const matches = matchesOf(sel);
       if (matches.length === 0) {
-        const role = /^role=([\\w-]+)/.exec(target)?.[1];
+        const role = sel.kind === 'role' ? sel.role : undefined;
         const near = role ? [...all(document)].filter(el => roleOf(el) === role && visible(el)) : [];
         return {
           ok: false,
@@ -373,16 +237,7 @@ public enum PageScripts {
       if (!res.ok) throw new Error(res.error);
       return res.el;
     };
-    const framePath = (w) => {
-      const path = [];
-      for (; w !== w.parent; w = w.parent) {
-        let i = 0;
-        while (i < w.parent.length && w.parent[i] !== w) i++;
-        if (i === w.parent.length) return null;
-        path.unshift(i);
-      }
-      return path;
-    };
+    \(framePathFunction)
     const rectOf = (el) => {
       const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
       let x = r.left, y = r.top;
@@ -516,7 +371,7 @@ public enum PageScripts {
 
     /// Builds a self-contained JS expression that returns a JSON YAML accessibility snapshot for CDP `Runtime.evaluate`.
     public static func snapshot(
-        target: String? = nil,
+        target: TargetSelector? = nil,
         limit: Int = maxSnapshotLines,
         refSeed: Int = 0,
         framePrefix: String = ""
@@ -524,7 +379,7 @@ public enum PageScripts {
         """
         ((target, limit, refSeed, framePrefix) => {
         \(snapshotBody)
-        })(\(jsString(target ?? "")), \(limit), \(refSeed), \(jsString(framePrefix)))
+        })(\(JSLiteral.encode(target)), \(limit), \(refSeed), \(jsString(framePrefix)))
         """
     }
 
@@ -556,14 +411,14 @@ public enum PageScripts {
 
     /// Builds a self-contained JS expression that resolves `target` and returns structured JSON.
     public static func resolveTarget(
-        _ target: String,
+        _ target: TargetSelector,
         refSeed: Int = 0,
         framePrefix: String = ""
     ) -> String {
         """
         ((target, refSeed, framePrefix) => {
         \(resolveTargetBody)
-        })(\(jsString(target)), \(refSeed), \(jsString(framePrefix)))
+        })(\(JSLiteral.encode(target)), \(refSeed), \(jsString(framePrefix)))
         """
     }
 
@@ -572,7 +427,7 @@ public enum PageScripts {
     /// Returns JSON `{ ok: true, value, next }` or `{ ok: false, error, next }`.
     public static func evaluate(
         _ code: String,
-        target: String? = nil,
+        target: TargetSelector? = nil,
         refSeed: Int = 0,
         framePrefix: String = ""
     ) -> String {
@@ -580,7 +435,7 @@ public enum PageScripts {
         if let target {
             resolveSnippet = """
             \(core)
-            const __el = find(\(jsString(target)));
+            const __el = find(\(JSLiteral.encode(target)));
             """
         } else {
             resolveSnippet = """
@@ -704,7 +559,7 @@ public enum PageScripts {
 
     /// Builds a self-contained JS expression that extracts markdown via Defuddle.
     public static func markdown(
-        target: String? = nil,
+        target: TargetSelector? = nil,
         all: Bool = false,
         refSeed: Int = 0,
         framePrefix: String = ""
@@ -712,24 +567,24 @@ public enum PageScripts {
         """
         ((target, everything, refSeed, framePrefix) => {
         \(markdownBody)
-        })(\(jsString(target ?? "")), \(all ? "true" : "false"), \(refSeed), \(jsString(framePrefix)))
+        })(\(JSLiteral.encode(target)), \(all ? "true" : "false"), \(refSeed), \(jsString(framePrefix)))
         """
     }
 
     /// Returns this frame's path in the frame tree (for matching OOPIFs to iframe markers).
-    public static func framePath(refSeed: Int = 0, framePrefix: String = "") -> String {
+    public static func framePath() -> String {
         """
-        ((refSeed, framePrefix) => {
-        \(core)
+        (() => {
+        \(framePathFunction)
         return JSON.stringify(framePath(window));
-        })(\(refSeed), \(jsString(framePrefix)))
+        })()
         """
     }
 
     // MARK: Input
 
     /// Runs `body` with `core` in scope and `args` as `a`. The body returns JSON text; the expression awaits it.
-    public static func call(_ body: String, _ args: [String: Any] = [:], refSeed: Int = 0) -> String {
+    public static func callWithCore(_ body: String, _ args: [String: Any] = [:], refSeed: Int = 0) -> String {
         """
         (async (a, refSeed, framePrefix) => {
         \(core)
@@ -738,13 +593,23 @@ public enum PageScripts {
         """
     }
 
+    /// Runs `body` with `args` as `a` and nothing else in scope, for probes that need no element: polls (wait,
+    /// ask) send these many times, so they skip shipping and parsing `core`.
+    public static func callLite(_ body: String, _ args: [String: Any] = [:]) -> String {
+        """
+        (async (a) => {
+        \(body)
+        })(\(JSLiteral.encodeJSONObject(args)))
+        """
+    }
+
     /// The element itself, not JSON, for CDP methods that take a remote object (`DOM.setFileInputFiles`).
-    public static func element(_ target: String, refSeed: Int = 0) -> String {
+    public static func element(_ target: TargetSelector, refSeed: Int = 0) -> String {
         """
         ((target, refSeed, framePrefix) => {
         \(core)
         return find(target);
-        })(\(jsString(target)), \(refSeed), "")
+        })(\(JSLiteral.encode(target)), \(refSeed), "")
         """
     }
 
@@ -902,7 +767,8 @@ public enum PageScripts {
     return 'true';
     """
 
-    public static let droppedBody = "return JSON.stringify(Boolean(W.dropped));"
+    /// Whether `watchDropBody` saw a drop. Runs with `callLite`, so it reads the registry without `core`'s `W`.
+    public static let droppedBody = "return JSON.stringify(Boolean(window.__autoweb?.dropped));"
 
     /// HTML5 drag and drop as DOM events, for a draggable source the pointer drag did not drop.
     public static let html5DragBody = """

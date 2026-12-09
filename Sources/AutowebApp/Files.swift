@@ -117,7 +117,7 @@ extension Browser {
             // A file input is often styled away to nothing behind its button, so it only has to exist.
             let located = try await present(tab, target, request)
             if located.info.tag == "input", located.info.type == "file" {
-                let object = try await session.cdp.remoteObject(PageScripts.element(located.ref, refSeed: session.refSeed), in: located.frame)
+                let object = try await session.cdp.remoteObject(PageScripts.element(TargetSelector(kind: .ref(located.ref)), refSeed: session.refSeed), in: located.frame)
                 defer { Task { _ = try? await session.cdp.send("Runtime.releaseObject", ["objectId": object.id], session: object.session) } }
                 _ = try await session.cdp.send("DOM.setFileInputFiles", ["files": files, "objectId": object.id], session: object.session)
             } else {
@@ -175,7 +175,7 @@ extension Browser {
     private func savedInline(_ tab: Tab, _ wait: DownloadWait) async throws -> (text: String, path: String)? {
         let shown = tab.workspace?.currentTab ?? tab
         guard let type = try? await shown.session?.cdp.evaluate("document.contentType"), type == "application/pdf" else { return nil }
-        let json = try await pageScript(shown, PageScripts.documentBytesBody, [:], in: nil)
+        let json = try await pageScript(shown, PageScripts.documentBytesBody, [:], in: nil, lite: true)
         let reply = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? JSONObject
         guard let encoded = reply?["data"] as? String, let data = Data(base64Encoded: encoded) else { throw Failure("could not read the PDF at \(shown.url)") }
         let name = URL(string: shown.url)?.lastPathComponent ?? "document.pdf"
