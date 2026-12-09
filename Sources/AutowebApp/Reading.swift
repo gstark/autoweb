@@ -82,6 +82,41 @@ extension Browser {
         return await tabReply([Section("Markdown", text)], tab: tab, in: workspace, note: note)
     }
 
+    /// forms, tables and links: the page's (or one target's) forms, tables or links as text. Without a target they read
+    /// the page and its same-origin frames; a target in a cross-origin frame reads inside that frame.
+    func extract(_ request: Request) async throws -> Response {
+        let (workspace, tab) = try currentTab(request)
+        let session = try tab.loadedSession()
+        var frame: FrameHandle?
+        var ref: String?
+        if let target = request.args.first {
+            let located = try await locate(tab, target)
+            (frame, ref) = (located.frame, located.ref)
+        }
+        let target = ref.map { TargetSelector(kind: .ref($0)) }
+        let seed = session.refSeed
+        let section: Section
+        switch request.command {
+        case "forms":
+            let reply = try await evalPageScript(tab, PageScripts.forms(target: target, refSeed: seed), as: Extraction.FormsReply.self,
+                                                 in: frame, ref: ref)
+            if let next = reply.next { session.refSeed = max(session.refSeed, next) }
+            section = Section("Forms", Extraction.formsText(reply.forms))
+        case "tables":
+            let reply = try await evalPageScript(tab, PageScripts.tables(target: target, refSeed: seed), as: Extraction.TablesReply.self,
+                                                 in: frame, ref: ref)
+            if let next = reply.next { session.refSeed = max(session.refSeed, next) }
+            section = Section("Tables", Extraction.tablesText(reply.tables))
+        default:
+            let limit = try Self.maxResults(request, default: 100)
+            let reply = try await evalPageScript(tab, PageScripts.links(target: target, refSeed: seed), as: Extraction.LinksReply.self,
+                                                 in: frame, ref: ref)
+            if let next = reply.next { session.refSeed = max(session.refSeed, next) }
+            section = Section("Links", Extraction.linksText(reply.links, limit: limit).text, format: .lines)
+        }
+        return await tabReply([section], tab: tab, in: workspace)
+    }
+
     func evaluate(_ request: Request) async throws -> Response {
         let (workspace, tab) = try currentTab(request)
         let session = try tab.loadedSession()

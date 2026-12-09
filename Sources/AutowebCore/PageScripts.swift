@@ -581,6 +581,103 @@ public enum PageScripts {
         """
     }
 
+    // MARK: Extraction
+
+    /// What `forms`, `tables` and `links` read: the target and everything in it, or the whole document, through open
+    /// shadow roots and same-origin frames. `known` gives an element's ref only when a snapshot already gave it one.
+    private static let extractionScope = core + """
+    const scopeRoot = target ? find(target) : null;
+    const scoped = scopeRoot ? [scopeRoot, ...all(scopeRoot)] : [...all(document)];
+    const known = (el) => W.ids.get(el) || null;
+    const squash = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    """
+
+    /// Every form in scope with its fields, then the fields that belong to no form. Hidden inputs are left out; a
+    /// password, card number or field `fill` marked secret shows its value as <hidden>.
+    public static let formsBody = extractionScope + """
+    const secret = (el) => el.type === 'password' || /\\bcc-(number|csc|exp)/.test(el.autocomplete || '') || W.secrets?.has(el);
+    const controls = new Set(['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON']);
+    const pressable = new Set(['submit', 'button', 'reset', 'image']);
+    // A checkbox styled down to nothing still shows through its label.
+    const shownControl = (el) => visible(el) || Boolean(labelOf(el) && visible(labelOf(el)));
+    const fieldOf = (el) => {
+      const tag = el.tagName.toLowerCase();
+      const type = tag === 'textarea' ? 'textarea' : String(el.type || el.getAttribute('type') || (tag === 'input' ? 'text' : '')).toLowerCase();
+      let value = null;
+      if (tag === 'select') value = [...(el.selectedOptions || [])].map(o => squash(o.label)).join(', ');
+      else if (tag !== 'button' && !pressable.has(type) && el.value != null) value = String(el.value).slice(0, 1000);
+      if (value && secret(el)) value = '<hidden>';
+      return {
+        tag, type, name: el.name || el.getAttribute('name') || null, label: nameOf(el) || null, value: value || null,
+        checked: type === 'checkbox' || type === 'radio' ? Boolean(el.checked) : null,
+        options: tag === 'select' ? [...(el.options || [])].slice(0, 50).map(o => squash(o.label)) : null,
+        required: Boolean(el.required), disabled: Boolean(el.disabled),
+        validationMessage: el.validationMessage || null, ref: known(el),
+      };
+    };
+    const groups = new Map();
+    for (const el of scoped) if (el.tagName === 'FORM' && visible(el)) groups.set(el, []);
+    const loose = [];
+    for (const el of scoped) {
+      if (!controls.has(el.tagName) || String(el.type || '').toLowerCase() === 'hidden' || !shownControl(el)) continue;
+      const owner = el.form;
+      if (!owner) { loose.push(fieldOf(el)); continue; }
+      if (!groups.has(owner)) groups.set(owner, []);
+      groups.get(owner).push(fieldOf(el));
+    }
+    const forms = [...groups].map(([f, fields]) => ({
+      name: f.getAttribute('name') || f.getAttribute('id') || nameOf(f) || null,
+      method: f.getAttribute('method') ? f.method : null,
+      action: f.getAttribute('action') ? f.action : null,
+      ref: known(f), fields,
+    }));
+    if (loose.length) forms.push({ standalone: true, fields: loose });
+    return JSON.stringify({ forms, next: W.next });
+    """
+
+    /// Every visible table in scope: its caption, header cells (the last `<thead>` row, or a first row of `<th>`s), and
+    /// body rows. A cell that spans columns is followed by empty ones, so the columns stay in line.
+    public static let tablesBody = extractionScope + """
+    const cellsOf = (row) => {
+      const out = [];
+      for (const c of row.cells) {
+        out.push(squash(c.innerText));
+        for (let i = 1; i < Math.min(c.colSpan || 1, 50); i++) out.push('');
+      }
+      return out;
+    };
+    const tables = scoped.filter(el => el.tagName === 'TABLE' && visible(el)).map(t => {
+      const rows = [...t.rows].filter(visible);
+      let head = t.tHead ? [...t.tHead.rows].filter(visible).at(-1) : null;
+      if (!head && rows.length && [...rows[0].cells].every(c => c.tagName === 'TH')) head = rows[0];
+      return {
+        caption: t.caption ? squash(t.caption.innerText) || null : null,
+        headers: head ? cellsOf(head) : [],
+        rows: rows.filter(r => r !== head).map(cellsOf),
+      };
+    });
+    return JSON.stringify({ tables, next: W.next });
+    """
+
+    /// Every visible link in scope, in page order: its name, its resolved URL and its ref when it has one.
+    public static let linksBody = extractionScope + """
+    const links = scoped.filter(el => el.tagName === 'A' && el.hasAttribute('href') && typeof el.href === 'string' && visible(el))
+      .map(el => ({ text: nameOf(el, 'link'), href: el.href, ref: known(el) }));
+    return JSON.stringify({ links, next: W.next });
+    """
+
+    public static func forms(target: TargetSelector? = nil, refSeed: Int = 0) -> String { extraction(formsBody, target, refSeed) }
+    public static func tables(target: TargetSelector? = nil, refSeed: Int = 0) -> String { extraction(tablesBody, target, refSeed) }
+    public static func links(target: TargetSelector? = nil, refSeed: Int = 0) -> String { extraction(linksBody, target, refSeed) }
+
+    private static func extraction(_ body: String, _ target: TargetSelector?, _ refSeed: Int) -> String {
+        """
+        ((target, refSeed, framePrefix) => {
+        \(body)
+        })(\(JSLiteral.encode(target)), \(refSeed), "")
+        """
+    }
+
     // MARK: Input
 
     /// Runs `body` with `core` in scope and `args` as `a`. The body returns JSON text; the expression awaits it.

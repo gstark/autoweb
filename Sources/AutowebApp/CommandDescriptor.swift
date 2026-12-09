@@ -81,6 +81,9 @@ enum CommandDescriptors {
         "snapshot": page(probe: .always),
         "find": page(),
         "markdown": page(),
+        "forms": page(),
+        "tables": page(),
+        "links": page(),
         "eval": page(syncPasskeys: true, probe: .onMove),
 
         // Input

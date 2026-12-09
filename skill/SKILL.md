@@ -86,6 +86,9 @@ autoweb -w t --raw markdown                                         # readable a
 autoweb -w t --raw markdown --all                                   # full page markdown
 autoweb -w t markdown -o page.md                                    # uncapped markdown written directly by CLI
 autoweb -w t find "Invoice" --max-results 10                        # full-tree search with ancestor context
+autoweb -w t forms                                                  # each form's fields: label, name, value, states, refs
+autoweb -w t --raw tables "#prices"                                 # visible tables as GitHub markdown tables
+autoweb -w t --raw links --max-results 50                           # visible links: text, absolute URL, ref (default 100)
 autoweb -w t --raw eval "(el) => el.value" e5                       # JS expression or element fn (alias: js)
 autoweb -w t --json eval "document.title"                           # structured JSON for scripts
 ```

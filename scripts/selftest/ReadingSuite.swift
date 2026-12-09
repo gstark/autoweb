@@ -2,9 +2,9 @@ import Darwin
 import Foundation
 
 // Navigation and reading through the real autoweb CLI: open, goto, back, forward, reload, history, snapshot, find,
-// markdown and eval. Two local servers give two origins. The page server is 127.0.0.1:A; the frame server is reached as
-// 127.0.0.1:B (another origin, same site, so Chrome keeps it in the page's process) and as localhost:B (another site,
-// so Chrome puts it in a process of its own: an out-of-process iframe).
+// markdown, eval, forms, tables and links. Two local servers give two origins. The page server is 127.0.0.1:A; the
+// frame server is reached as 127.0.0.1:B (another origin, same site, so Chrome keeps it in the page's process) and as
+// localhost:B (another site, so Chrome puts it in a process of its own: an out-of-process iframe).
 func runReadingSuite(_ args: SuiteArgs) {
     let ctx = SelftestContext(name: "reading", appPath: args.appPath, appID: args.appID)
     defer { ctx.cleanup() }
@@ -234,6 +234,62 @@ func runReadingSuite(_ args: SuiteArgs) {
     }())
     ctx.sample("after-markdown")
 
+    // MARK: forms, tables and links.
+    check("extract-forms", {
+        guard cli.run("-w", "r", "goto", at("/extract")).status == 0 else { return "goto /extract failed" }
+        let res = cli.run("-w", "r", "forms")
+        guard res.status == 0, res.stdout.contains("### Forms\n") else { return "forms: \(res.stdout) \(res.stderr)" }
+        let expected = [
+            #"- form "login" [method=post] [action=\#(at("/login"))]"#,
+            #"input[email] "Email" name="email" value="a@b.test" [required]"#,
+            #"input[password] "Password" name="pw" value=<hidden>"#,
+            #"input[checkbox] "Remember me" name="remember" value="on" [checked]"#,
+            #"button[submit] "Sign in""#,
+            "- (fields outside any form)",
+            #"input[text] "Search" name="q" [required] [invalid: "#,
+        ]
+        if let missing = expected.first(where: { !res.stdout.contains($0) }) { return "no '\(missing)' in \(res.stdout)" }
+        if res.stdout.contains("hunter2-pw") { return "the password value shows: \(res.stdout)" }
+        if res.stdout.contains("csrf") { return "a hidden input shows: \(res.stdout)" }
+        if res.stdout.contains("[ref=") { return "refs show before any snapshot gave them: \(res.stdout)" }
+        _ = cli.run("-w", "r", "snapshot")
+        let again = cli.run("-w", "r", "forms")
+        guard again.stdout.contains(#"name="email" value="a@b.test" [required] [ref=e"#) else { return "no snapshot ref after a snapshot: \(again.stdout)" }
+        let json = cli.run("-w", "r", "--json", "forms")
+        guard json.status == 0, json.stdout.contains(#""forms":"#), !json.stdout.contains("hunter2-pw") else { return "forms --json: \(json.stdout)" }
+        return nil
+    }())
+    check("extract-tables", {
+        let res = cli.run("-w", "r", "--raw", "tables")
+        let table = """
+            Table 1: Prices
+            | Plan | Cost |
+            | --- | --- |
+            | Free | $0 |
+            | Pro \\| Team | $9 |
+            """
+        guard res.status == 0, res.stdout.contains(table) else { return "tables: \(res.stdout) \(res.stderr)" }
+        if res.stdout.contains("Hidden table") { return "a hidden table shows: \(res.stdout)" }
+        let none = cli.run("-w", "r", "--raw", "tables", "#box")
+        return none.status == 0 && none.stdout.contains("(no tables)") ? nil : "tables #box: \(none.stdout) \(none.stderr)"
+    }())
+    check("extract-links", {
+        let res = cli.run("-w", "r", "--raw", "links")
+        guard res.status == 0 else { return "links: \(res.stderr)" }
+        let lines = res.stdout.split(separator: "\n").map(String.init)
+        let expected = [#"- "Docs" \#(at("/docs?b=x"))"#, #"- "Example" https://example.com/"#, #"- "Shadow link" \#(at("/shadow"))"#]
+        guard lines.prefix(3).map({ $0.replacingOccurrences(of: #" \[ref=e\d+\]"#, with: "", options: .regularExpression) }) == expected else {
+            return "links: \(res.stdout)"
+        }
+        if lines.count != 3 { return "the duplicate Docs link or the hidden link shows: \(res.stdout)" }
+        let capped = cli.run("-w", "r", "--raw", "links", "--max-results", "1")
+        guard capped.stdout.contains("- (2 more not shown; --max-results 3 shows all)") else { return "links --max-results 1: \(capped.stdout)" }
+        let scoped = cli.run("-w", "r", "--raw", "links", "#box")
+        let scopedLines = scoped.stdout.split(separator: "\n")
+        return scopedLines.count == 1 && scopedLines[0].contains("\"Docs\"") ? nil : "links #box: \(scoped.stdout) \(scoped.stderr)"
+    }())
+    ctx.sample("after-extract")
+
     // MARK: quit.
     ctx.quitClean(cli: cli, prefix: "reading-")
     ctx.finish()
@@ -332,6 +388,26 @@ private func makePageServer(framePort: Int) throws -> TestHTTPServer {
             return ("200 OK", """
                 <!doctype html><title>diff</title>
                 <h1>Diff</h1><ul><li>First item</li><li>Second item</li></ul><input placeholder="Name">
+                """, htmlType)
+        case "/extract":
+            return ("200 OK", """
+                <!doctype html><title>extract</title>
+                <form name="login" method="post" action="/login">
+                <label>Email <input type="email" name="email" value="a@b.test" required></label>
+                <label>Password <input type="password" name="pw" value="hunter2-pw"></label>
+                <label><input type="checkbox" name="remember" checked> Remember me</label>
+                <input type="hidden" name="csrf" value="csrf-token">
+                <button type="submit">Sign in</button>
+                </form>
+                <label>Search <input name="q" required></label>
+                <table><caption>Prices</caption><thead><tr><th>Plan</th><th>Cost</th></tr></thead>
+                <tbody><tr><td>Free</td><td>$0</td></tr><tr><td>Pro | Team</td><td>$9</td></tr></tbody></table>
+                <table style="display:none"><caption>Hidden table</caption><tr><td>x</td></tr></table>
+                <div id="box"><a href="/docs?b=x">Docs</a></div>
+                <a href="https://example.com/">Example</a> <a href="/docs?b=x">Docs</a>
+                <a href="/hidden" style="display:none">Hidden link</a>
+                <div id="host"></div>
+                <script>document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<a href="/shadow">Shadow link</a>';</script>
                 """, htmlType)
         case "/article":
             return ("200 OK", """

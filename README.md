@@ -53,6 +53,7 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 - Target elements by ref (`e12`), ARIA role (`role=button[name="Save"]`), text (`text="Save"`), or CSS selector, with `>> nth=0` disambiguation.
 - Actions auto-wait for visibility and enabled state, detect occluding overlays, run at human speed by default (or `--instant`), and return a `### Changes` diff so agents rarely need to re-snapshot after every click.
 - Extract clean readable articles with `markdown` (powered by [Defuddle](https://github.com/kepano/defuddle)) or search the full tree with `find`.
+- Read structured parts of a page: `forms` lists each form's fields with label, name, value, checked, required, disabled, and validation message (password values show as `<hidden>`); `tables` prints each visible table as a GitHub-flavored markdown table; `links` lists visible links with text and resolved URLs (`--max-results`, default 100). Each takes an optional target to read one part of the page.
 
 ### Secrets, 1Password, and human handoff
 - **Zero-leak credentials**: Pass `--secret-cmd` (e.g. `pass`, `op`, `bw`) or `--secret-file` to `fill`, `open --basic-auth`, or `profile proxy set`. The secret is never passed on the command line or stored in the agent transcript, and is redacted to `<hidden>` in replies, snapshots, evals, and logs.
@@ -91,7 +92,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | Category | Commands |
 | --- | --- |
 | **Navigation** | `open`, `goto`, `back`, `forward`, `reload`, `history`, `tab list\|new\|select\|close` |
-| **Reading** | `snapshot`, `find`, `markdown`, `eval` (`js`), `screenshot`, `pdf` |
+| **Reading** | `snapshot`, `find`, `markdown`, `forms`, `tables`, `links`, `eval` (`js`), `screenshot`, `pdf` |
 | **Interaction** | `click`, `check`, `uncheck`, `hover`, `drag`, `fill`, `select`, `type`, `press`, `scroll`, `highlight`, `mouse`, `key` |
 | **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`), `ask`, `dialog accept\|dismiss\|status` |
 | **Files & state** | `upload`, `download`, `cookie`, `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |

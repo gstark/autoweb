@@ -233,6 +233,7 @@ final class Browser {
         case "snapshot": return try await snapshot(request)
         case "find": return try await find(request)
         case "markdown": return try await markdown(request)
+        case "forms", "tables", "links": return try await extract(request)
         case "eval": return try await evaluate(request)
         case "click", "check", "uncheck", "hover", "drag", "fill", "select", "type", "press", "scroll", "highlight",
              "mouse move", "mouse down", "mouse up", "mouse click", "mouse wheel", "key down", "key up", "key press":
