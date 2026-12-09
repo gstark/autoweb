@@ -12,6 +12,9 @@ final class ProfileStore {
     let cacheRoot: URL
     let config: ConfigStore
     private var profiles: [String: AWProfile] = [:]
+    /// What autoweb set on each open ephemeral profile. Weak keys: the workspace owns its profile, and CEF must free
+    /// it on close. A profile missing here keeps Chrome's default, the Mac's proxy settings.
+    private let ephemeralPolicies = NSMapTable<AWProfile, EphemeralPolicy>.weakToStrongObjects()
 
     init(cacheRoot: URL, config: ConfigStore) {
         self.cacheRoot = cacheRoot
@@ -40,6 +43,36 @@ final class ProfileStore {
         let profile = persistent(name)
         try apply(proxy, to: profile)
         return profile
+    }
+
+    /// A new in-memory profile for the ephemeral workspace `workspace`, with the workspace's or the global proxy.
+    /// Fails closed if `config.json` has an unreadable proxy.
+    func ephemeral(forWorkspace workspace: String) throws -> AWProfile {
+        let profile = AWProfile.ephemeral()
+        try applyEphemeral(workspace: workspace, to: profile)
+        return profile
+    }
+
+    /// Applies the proxy `workspace` resolves to (workspace > global) to its ephemeral profile. With no proxy set
+    /// anywhere, a profile autoweb never touched keeps the Mac's settings; CEF has no call back to those once a proxy
+    /// was set, so one that had a proxy goes direct.
+    func applyEphemeral(workspace: String, to profile: AWProfile) throws {
+        let proxy = try config.checkedProxy(forProfile: nil, workspace: workspace)
+        guard config.hasProxySetting(forProfile: nil, workspace: workspace) || ephemeralPolicies.object(forKey: profile) != nil else {
+            return
+        }
+        try apply(proxy, to: profile)
+        ephemeralPolicies.setObject(EphemeralPolicy(proxy.map { .proxy($0) } ?? .direct), forKey: profile)
+    }
+
+    /// How an ephemeral profile's requests leave the Mac.
+    func ephemeralPolicy(of profile: AWProfile?) -> FetchProxyPolicy {
+        profile.flatMap { ephemeralPolicies.object(forKey: $0)?.policy } ?? .system
+    }
+
+    /// The names of the named profiles loaded now.
+    func loadedNames() -> [String] {
+        profiles.keys.compactMap { $0.hasPrefix("persistent:") ? String($0.dropFirst("persistent:".count)) : nil }
     }
 
     /// The open profile for `name`, if one is loaded.
@@ -117,7 +150,9 @@ extension Browser {
             let open = users(of: name).map(\.name)
             let state = open.isEmpty ? "not open" : "open in \(open.joined(separator: ", "))"
             // ProxySpec.description never holds the password.
-            let proxy = config.proxy(for: name).map { "proxy \($0.description)" } ?? "direct"
+            let resolved = config.hierarchy().resolve(key: .proxy, profile: name)
+            let inherited = resolved.source == .global ? " (global)" : ""
+            let proxy = resolved.typedValue.proxyValue.map { "proxy \($0.description)\(inherited)" } ?? "direct\(inherited)"
             return "- \(name): \(state), \(proxy)"
         }.joined(separator: "\n")
     }
@@ -172,11 +207,22 @@ extension Browser {
 
     func unsetProxy(_ name: String) throws -> Response {
         try ProfileStore.checkName(name)
-        let had = config.proxy(for: name) != nil
+        let had = config.hierarchy().profiles[name]?[.proxy] != nil
         try config.setProxy(nil, for: name)
+        let proxy = config.proxy(for: name)
         if let profile = profiles.loaded(name) {
-            try profiles.apply(nil, to: profile)
+            try profiles.apply(proxy, to: profile)
+        }
+        if let proxy {
+            return Response(ok: true, sections: [.result("profile \(name) uses the global proxy \(proxy.description)")])
         }
         return Response(ok: true, sections: [.result(had ? "profile \(name) goes direct" : "profile \(name) had no proxy; it goes direct")])
     }
+}
+
+/// An `NSMapTable` value: what autoweb set on one ephemeral profile.
+private final class EphemeralPolicy {
+    let policy: FetchProxyPolicy
+
+    init(_ policy: FetchProxyPolicy) { self.policy = policy }
 }

@@ -130,9 +130,35 @@ extension Browser {
         guard let session = tab.session else { return }
         try? await passkeys.attach(tab: tab, profileName: workspace.profileName ?? StoredPasskey.ephemeralProfile)
         await applyFakeDevices(workspace, to: session)
-        if effectiveConfig(for: workspace).adblock {
+        let effective = effectiveConfig(for: workspace)
+        if effective.adblock {
             try? await session.cdp.fetch.setAdFilter(await adBlocker.filter())
         }
+        await applyPageConfig(effective, to: session)
+    }
+
+    /// Gives every loaded tab the `images`, `autoplay` and `back-forward-cache` values its workspace resolves to now.
+    func syncPageConfig() async {
+        for workspace in model.workspaces {
+            let effective = effectiveConfig(for: workspace)
+            for session in workspace.tabs.compactMap({ $0.isAttached ? $0.session : nil }) {
+                await applyPageConfig(effective, to: session)
+            }
+        }
+    }
+
+    /// The settings a tab's DevTools session enforces. Each document script also runs in the page loaded now, so a
+    /// change takes effect without a reload.
+    private func applyPageConfig(_ effective: EffectiveTabConfig, to session: TabSession) async {
+        try? await session.cdp.fetch.setBlockImages(!effective.images)
+        try? await session.cdp.scripts.set(
+            key: "autoplay-policy",
+            source: effective.autoplay ? nil : PageConfigScripts.autoplay(blocked: true),
+            live: PageConfigScripts.autoplay(blocked: !effective.autoplay))
+        try? await session.cdp.scripts.set(
+            key: "disable-bfcache",
+            source: effective.backForwardCache ? nil : PageConfigScripts.backForwardCache(reload: true),
+            live: PageConfigScripts.backForwardCache(reload: !effective.backForwardCache))
     }
 
     /// Closes the browser and waits for CEF, then drops the tab even if CEF never answered.
@@ -506,19 +532,70 @@ extension Browser: TabHost {
     }
 
     func proxyCredentials(for tab: Tab) -> (username: String, password: String)? {
-        guard let name = tab.workspace?.profileName, let proxy = config.proxy(for: name),
+        guard case .proxy(let proxy)? = fetchProxyPolicy(for: tab),
               let username = proxy.username, let password = proxy.password else { return nil }
         return (username, password)
     }
 
-    /// What CEF does with the tab's profile: a named profile uses its proxy or goes direct (ProfileStore.apply), and
-    /// an ephemeral one keeps Chrome's default, the Mac's settings. Returns nil when config.json or a proxy scope is
-    /// unreadable so requests fail closed.
+    /// What CEF does with the tab's profile: a named profile uses its own or the global proxy, else goes direct
+    /// (ProfileStore.apply); an ephemeral one uses its workspace's or the global proxy, else keeps Chrome's default,
+    /// the Mac's settings. Returns nil when config.json or a proxy scope is unreadable so requests fail closed.
     func fetchProxyPolicy(for tab: Tab) -> FetchProxyPolicy? {
-        if config.loadFailed || config.configFile.hasUnreadableProxy(workspace: tab.workspace?.name, profile: tab.workspace?.profileName) {
+        guard let workspace = tab.workspace else { return nil }
+        if config.loadFailed || config.configFile.hasUnreadableProxy(workspace: workspace.name, profile: workspace.profileName) {
             return nil
         }
-        guard let name = tab.workspace?.profileName else { return .system }
+        guard let name = workspace.profileName else { return profiles.ephemeralPolicy(of: workspace.profile) }
         return config.proxy(for: name).map { .proxy($0) } ?? .direct
+    }
+}
+
+/// The document scripts that enforce per-workspace page settings Chrome only offers for the whole browser.
+enum PageConfigScripts {
+    /// The browser runs with `--autoplay-policy=no-user-gesture-required`, so this script is what holds media back in
+    /// a workspace with `autoplay` off: `play()` fails and a declarative `autoplay` start pauses until the page has
+    /// seen a click or a key. The fake camera's own elements (`__awFakeMedia`) still play. Running it again only flips
+    /// the switch, so turning `autoplay` on frees the page loaded now.
+    static func autoplay(blocked: Bool) -> String {
+        """
+        (() => {
+          const gate = window.__autowebAutoplay;
+          if (gate) { gate.blocked = \(blocked); return; }
+          if (!\(blocked) || typeof HTMLMediaElement === 'undefined') return;
+          const state = { blocked: true };
+          Object.defineProperty(window, '__autowebAutoplay', { value: state });
+          const held = (el) => state.blocked && !el.__awFakeMedia && !(navigator.userActivation
+            && (navigator.userActivation.isActive || navigator.userActivation.hasBeenActive));
+          const play = HTMLMediaElement.prototype.play;
+          HTMLMediaElement.prototype.play = function () {
+            if (held(this)) {
+              return Promise.reject(new DOMException('Autoplay is disabled by autoweb config (autoplay=off)', 'NotAllowedError'));
+            }
+            return play.apply(this, arguments);
+          };
+          // A media element's own autoplay never calls play(); its play event comes first, and pausing there stops it.
+          document.addEventListener('play', (event) => {
+            const el = event.target;
+            if (el instanceof HTMLMediaElement && held(el)) el.pause();
+          }, true);
+        })();
+        """
+    }
+
+    /// Chrome's back-forward cache is one feature switch for the whole browser. A page restored from it fires
+    /// `pageshow` with `persisted`, and reloading there gives the fresh page `back-forward-cache=off` asks for.
+    static func backForwardCache(reload: Bool) -> String {
+        """
+        (() => {
+          const state = window.__autowebBFCache;
+          if (state) { state.reload = \(reload); return; }
+          if (!\(reload)) return;
+          const next = { reload: true };
+          Object.defineProperty(window, '__autowebBFCache', { value: next });
+          window.addEventListener('pageshow', (event) => {
+            if (event.persisted && next.reload) location.reload();
+          });
+        })();
+        """
     }
 }

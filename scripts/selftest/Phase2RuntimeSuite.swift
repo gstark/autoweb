@@ -9,6 +9,8 @@ import Foundation
 // - persistence: a quit saves workspaces.json (0600); the relaunch brings the tabs back unloaded, with no renderer
 //   until one is used, and a used tab gets its sessionStorage back.
 // - a corrupt workspaces.json is kept aside as workspaces.json.bad-<time>, logged 0600, and never overwritten.
+// - runtime config: images=off fails image requests, autoplay=off holds media until a click, back-forward-cache=off
+//   gives Back a fresh page, and a global proxy routes ephemeral and named workspaces that set none of their own.
 // Another app keeps focus throughout: Autoweb must never come to the front or raise its window, and must quit cleanly.
 func runPhase2RuntimeSuite(_ args: SuiteArgs) {
     let ctx = SelftestContext(name: "phase2-runtime", appPath: args.appPath, appID: args.appID)
@@ -21,6 +23,8 @@ func runPhase2RuntimeSuite(_ args: SuiteArgs) {
 
     let pageA: TestHTTPServer
     let pageB: TestHTTPServer
+    let pageC: TestHTTPServer
+    let proxy: TestHTTPServer
     do {
         pageA = try TestHTTPServer(name: "p2rt-a") { requestLine in
             let id = requestTarget(requestLine).query["b"] ?? ""
@@ -38,8 +42,38 @@ func runPhase2RuntimeSuite(_ args: SuiteArgs) {
                   (e) => { document.getElementById('out').textContent = 'denied:' + e.name; })">Read</button>
                 """, htmlType)
         }
+        weak var weakC: TestHTTPServer?
+        let silence = silentWAVDataURL()
+        pageC = try TestHTTPServer(name: "p2rt-c") { requestLine in
+            let (path, query) = requestTarget(requestLine)
+            switch path {
+            case "/img":
+                return ("200 OK", #"<!doctype html><title>img</title><img id="pic" src="/pic.svg">"#, htmlType)
+            case "/pic.svg":
+                weakC?.record("pic \(query["b"] ?? "")")
+                return ("200 OK", #"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#,
+                        "image/svg+xml")
+            case "/media":
+                return ("200 OK", """
+                    <!doctype html><title>media</title>
+                    <audio id="auto" autoplay loop src="\(silence)"></audio>
+                    <audio id="manual" loop src="\(silence)"></audio>
+                    <div id="out">none</div>
+                    <button id="play" onclick="document.getElementById('manual').play().then(
+                      () => { document.getElementById('out').textContent = 'played'; },
+                      (e) => { document.getElementById('out').textContent = e.name; })">Play</button>
+                    """, htmlType)
+            default:
+                return ("200 OK", "<!doctype html><title>bf \(query["n"] ?? "")</title><p>bf</p>", htmlType)
+            }
+        }
+        weakC = pageC
+        // A page Chrome may keep in its back-forward cache.
+        pageC.cacheControl = nil
+        proxy = try makeProxyServer()
         try pageA.start()
         try pageB.start()
+        try pageC.start()
     } catch {
         fail("test-servers", "\(error)")
         return
@@ -47,7 +81,13 @@ func runPhase2RuntimeSuite(_ args: SuiteArgs) {
     defer {
         _ = pageA.stop()
         _ = pageB.stop()
+        _ = pageC.stop()
+        _ = proxy.stop()
     }
+    func atC(_ path: String) -> String { "http://127.0.0.1:\(pageC.port)\(path)" }
+    // Chrome sends loopback requests direct even with a proxy set, so a proxied page needs a name; the resolver rule
+    // sends that name to pageC when a load goes direct.
+    func proxied(_ id: String) -> String { "http://proxy-target.test:\(pageC.port)/?n=\(id)" }
     func atA(_ id: String) -> String { "http://127.0.0.1:\(pageA.port)/?b=\(id)" }
     let atB = "http://127.0.0.1:\(pageB.port)/"
 
@@ -58,7 +98,8 @@ func runPhase2RuntimeSuite(_ args: SuiteArgs) {
     // The Mac's clipboard, compared and never printed: it may hold the person's own secrets.
     let pasteboardBefore = runProcess("/usr/bin/pbpaste", []).stdout
 
-    guard ctx.launchProductApp(logPath: "\(ctx.tempBase)/first.log", checkName: "p2rt-launch") != nil else {
+    guard ctx.launchProductApp(logPath: "\(ctx.tempBase)/first.log", extraArgs: ["--host-resolver-rules=MAP proxy-target.test 127.0.0.1"],
+                               checkName: "p2rt-launch") != nil else {
         ctx.finish()
         return
     }
@@ -97,6 +138,106 @@ func runPhase2RuntimeSuite(_ args: SuiteArgs) {
         return fileMode("\(root)/config.json") == 0o600 ? nil : "config.json mode is \(octal(fileMode("\(root)/config.json")))"
     }())
     ctx.sample("after-config")
+
+    // MARK: runtime config
+
+    func ok(_ args: [String]) -> String? { main.ok(args) }
+    func raw(_ args: [String]) -> String { main.raw(args) }
+
+    check("p2rt-images", {
+        // Set before the workspace opens: the tab's first page already loads without images.
+        if let problem = ok(["-w", "img", "config", "set", "images", "off"]) ?? ok(["-w", "img", "open", atC("/img?b=1")]) {
+            return problem
+        }
+        let width = raw(["-w", "img", "eval", "document.getElementById('pic').naturalWidth"])
+        guard width == "0", !pageC.requests.contains(where: { $0.hasPrefix("pic") }) else { return "images=off: width \(width), requests \(pageC.requests)" }
+        // A live change applies before config set returns.
+        if let problem = ok(["-w", "img", "config", "set", "images", "on"]) ?? ok(["-w", "img", "reload"]) { return problem }
+        var loaded = ""
+        waitUntil(timeout: 3) {
+            loaded = raw(["-w", "img", "eval", "document.getElementById('pic').naturalWidth"])
+            return loaded == "8"
+        }
+        return loaded == "8" ? nil : "images=on: width \(loaded), requests \(pageC.requests)"
+    }())
+
+    check("p2rt-autoplay", {
+        func media() -> (paused: String, play: String) {
+            (raw(["-w", "media", "eval", "document.getElementById('auto').paused"]),
+             raw(["-w", "media", "eval", "document.getElementById('manual').play().then(() => 'played', (e) => e.name)"]))
+        }
+        if let problem = ok(["-w", "media", "open", atC("/media")]) { return problem }
+        usleep(500_000)
+        let off = media()
+        guard off.paused == "true", off.play == "NotAllowedError" else { return "autoplay=off: \(off)" }
+        // A click is a user gesture, so the page may play after it.
+        if let problem = ok(["-w", "media", "click", "#play"]) { return problem }
+        var out = ""
+        waitUntil(timeout: 3) {
+            out = raw(["-w", "media", "eval", "document.getElementById('out').textContent"])
+            return out != "none"
+        }
+        guard out == "played" else { return "play after a click: \(out)" }
+        if let problem = ok(["-w", "media", "config", "set", "autoplay", "on"]) ?? ok(["-w", "media", "reload"]) { return problem }
+        var on = media()
+        waitUntil(timeout: 3) {
+            on = media()
+            return on.paused == "false"
+        }
+        return on.paused == "false" && on.play == "played" ? nil : "autoplay=on: \(on)"
+    }())
+
+    check("p2rt-back-forward-cache", {
+        // A value set on the first page survives Back only when Chrome restored that page from its back-forward cache.
+        func roundTrip(_ ws: String) -> (String, String?) {
+            if let problem = ok(["-w", ws, "open", atC("/bf?n=1")])
+                ?? ok(["-w", ws, "eval", "(() => { window.kept = 'yes'; return 1; })()"])
+                ?? ok(["-w", ws, "goto", atC("/bf?n=2")])
+                ?? ok(["-w", ws, "back"]) {
+                return ("", problem)
+            }
+            return (raw(["-w", ws, "eval", "String(window.kept)"]), nil)
+        }
+        let (on, onProblem) = roundTrip("bfon")
+        if let onProblem { return onProblem }
+        guard on == "yes" else { return "back-forward-cache=on lost the page's state: \(on)" }
+        if let problem = ok(["-w", "bfoff", "config", "set", "back-forward-cache", "off"]) { return problem }
+        let (off, offProblem) = roundTrip("bfoff")
+        if let offProblem { return offProblem }
+        let title = raw(["-w", "bfoff", "eval", "document.title"])
+        return off == "undefined" && title == "bf 1" ? nil : "back-forward-cache=off kept '\(off)' on '\(title)'"
+    }())
+
+    check("p2rt-global-proxy", {
+        func title(_ args: [String]) -> String {
+            main.run(args).stdout.split(whereSeparator: \.isNewline).first { $0.contains("- Title:") }.map(String.init) ?? ""
+        }
+        // An ephemeral workspace open before the change, and a named profile, both pick the global proxy up live.
+        if let problem = ok(["-w", "gpe", "open", proxied("before")]) { return problem }
+        guard title(["-w", "gpe", "goto", proxied("before2")]).contains("bf before2") else { return "direct before the global proxy" }
+        if let problem = ok(["config", "set", "proxy", "http://127.0.0.1:\(proxy.port)", "--global"]) { return problem }
+        guard title(["-w", "gpe", "goto", proxied("eph")]).contains("via-proxy") else { return "ephemeral workspace went around the global proxy" }
+        guard title(["-w", "gpn", "-p", "p2proxy", "open", proxied("named")]).contains("via-proxy") else {
+            return "named profile went around the global proxy"
+        }
+        let list = main.run("profile", "list").stdout
+        guard list.contains("- p2proxy: open in gpn, proxy http://127.0.0.1:\(proxy.port) (global)") else { return "profile list: \(list)" }
+        // `direct` on the profile wins over the global proxy.
+        if let problem = ok(["-p", "p2proxy", "config", "set", "proxy", "direct"]) { return problem }
+        guard title(["-w", "gpn", "goto", proxied("direct")]).contains("bf direct") else { return "profile direct did not override the global proxy" }
+        if let problem = ok(["-p", "p2proxy", "config", "unset", "proxy"]) ?? ok(["config", "unset", "proxy", "--global"]) {
+            return problem
+        }
+        guard title(["-w", "gpe", "goto", proxied("after")]).contains("bf after") else { return "the global proxy stayed after unset" }
+        let seen = proxy.requests
+        guard seen.contains(where: { $0.contains("?n=eph") }), seen.contains(where: { $0.contains("?n=named") }),
+              !seen.contains(where: { $0.contains("?n=before") || $0.contains("?n=direct") || $0.contains("?n=after") }) else {
+            return "proxy saw \(seen)"
+        }
+        for ws in ["img", "media", "bfon", "bfoff", "gpe", "gpn"] { _ = main.run("ws", "close", ws) }
+        return nil
+    }())
+    ctx.sample("after-runtime-config")
 
     // MARK: clipboard
 
@@ -214,4 +355,19 @@ func runPhase2RuntimeSuite(_ args: SuiteArgs) {
 
     check("p2rt-no-lingering-processes", ctx.lingeringProblem())
     ctx.finish()
+}
+
+/// One second of 8 kHz 8-bit mono silence as a data: URL, so a media check needs no file and makes no sound.
+private func silentWAVDataURL() -> String {
+    let samples = 8000
+    var data = Data("RIFF".utf8)
+    func le32(_ v: Int) { withUnsafeBytes(of: UInt32(v).littleEndian) { data.append(contentsOf: $0) } }
+    func le16(_ v: Int) { withUnsafeBytes(of: UInt16(v).littleEndian) { data.append(contentsOf: $0) } }
+    le32(36 + samples)
+    data.append(contentsOf: Data("WAVEfmt ".utf8))
+    le32(16); le16(1); le16(1); le32(8000); le32(8000); le16(1); le16(8)
+    data.append(contentsOf: Data("data".utf8))
+    le32(samples)
+    data.append(Data(repeating: 0x80, count: samples))
+    return "data:audio/wav;base64," + data.base64EncodedString()
 }

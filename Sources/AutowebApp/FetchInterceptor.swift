@@ -10,7 +10,8 @@ enum FetchProxyPolicy: Equatable, Sendable {
     case proxy(ProxySpec)
 }
 
-/// Holds the tab's requests in the Fetch domain for `--basic-auth`, `net mock` and ad blocking, and decides each one.
+/// Holds the tab's requests in the Fetch domain for `--basic-auth`, `net mock`, ad blocking and `images=off`, and
+/// decides each one.
 @MainActor
 final class FetchInterceptor {
     private unowned let cdp: CDP
@@ -20,6 +21,8 @@ final class FetchInterceptor {
     private(set) var mocks: [NetworkMock] = []
     /// The workspace's ad and tracker filters while `adblock` is on for it; nil lets every request through.
     private(set) var adFilter: FilterList?
+    /// True while `images` is off for the tab's workspace: every image request fails before it leaves the Mac.
+    private(set) var blockImages = false
     /// Called with each request the filters failed.
     var onAdBlocked: ((String) -> Void)?
     /// The top frame's address, which `$third-party` and `$domain=` filters compare against.
@@ -46,6 +49,7 @@ final class FetchInterceptor {
         authorizations = [:]
         mocks = []
         adFilter = nil
+        blockImages = false
     }
 
     /// Sends `Authorization: value` with every request the tab makes to `origin` (`scheme://host[:port]`), and with
@@ -84,11 +88,17 @@ final class FetchInterceptor {
         try await sync()
     }
 
+    /// Turns image loading off (true) or back on (false) for this tab.
+    func setBlockImages(_ block: Bool) async throws {
+        blockImages = block
+        try await sync()
+    }
+
     // MARK: Fetch.enable
 
     /// The patterns that hold what the auth, mocks and filters need; nil when nothing does.
     private var desired: [String]? {
-        if !mocks.isEmpty || adFilter != nil { return ["*"] }
+        if !mocks.isEmpty || adFilter != nil || blockImages { return ["*"] }
         if authorizations.isEmpty { return nil }
         return authorizations.keys.sorted().map { "\($0)/*" }
     }
@@ -151,6 +161,13 @@ final class FetchInterceptor {
                 "body": Data((mock.body ?? "").utf8).base64EncodedString(),
             ]
             Task { @MainActor in _ = try? await self.cdp.send("Fetch.fulfillRequest", reply, session: session, timeout: .seconds(10)) }
+            return
+        }
+
+        // Chrome's image switch is a content setting of the whole profile, and workspaces can share a profile, so the
+        // tab's own image requests fail here instead. A mock above still answers, because the agent asked for that one.
+        if blockImages, params["resourceType"] as? String == "Image" {
+            fail(id, session: session, reason: "BlockedByClient")
             return
         }
 

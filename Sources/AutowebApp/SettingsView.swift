@@ -111,9 +111,11 @@ struct SettingsView: View {
     /// Room above the header for the window's see-through title bar; the background still reaches the top.
     var topInset: CGFloat = 0
 
-    /// Only the keys the running app applies. `autoplay`, `back-forward-cache`, `images` and a global `proxy` are
-    /// left out until something reads them at runtime: a control that changes nothing would mislead.
-    static let editableGlobalKeys: [ConfigKey] = [.backgroundAudio, .unload, .unloadMinutes, .closeUnusedDays, .adblock]
+    /// Every key except `proxy`: a proxy can carry a password from `--secret-cmd`, and a text field here would show it.
+    /// The CLI sets the global proxy (`autoweb config set proxy <url> --global`).
+    static let editableGlobalKeys: [ConfigKey] = [
+        .autoplay, .backForwardCache, .images, .backgroundAudio, .unload, .unloadMinutes, .closeUnusedDays, .adblock,
+    ]
 
     var body: some View {
         VStack(spacing: 0) {

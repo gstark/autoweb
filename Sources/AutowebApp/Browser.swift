@@ -314,7 +314,7 @@ final class Browser {
 
     func createWorkspace(name: String, profileName: String?) throws -> Workspace {
         try WorkspaceName.validate(name)
-        let profile = try profileName.map(profiles.named) ?? AWProfile.ephemeral()
+        let profile = try profileName.map(profiles.named) ?? profiles.ephemeral(forWorkspace: name)
         let workspace = Workspace(name: name, profileName: profileName, profile: profile)
         // A command that opens its workspace is already running on it.
         workspace.isWorking = queue.isActive(workspace: name)

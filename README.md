@@ -46,6 +46,7 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 ### Parallel workspaces & persistent profiles
 - **Workspaces (`-w <name>`)** isolate each agent's tabs and give it a private clipboard (`clipboard get|set`) separate from your Mac's clipboard. Agent tabs are muted by default and idle tabs automatically unload after 30 minutes to save memory.
 - **Ephemeral vs. named profiles (`-p <name>`)**: Without `-p`, a workspace starts in a clean, extension-free in-memory profile that vanishes on `close`. With `-p work`, logins, cookies, `localStorage`, virtual passkeys, per-profile proxies, and MV3 extensions persist across runs and can be shared concurrently across workspaces.
+- **Runtime settings (`config set <key> <value>`)** resolve per tab as workspace > profile (`-p`) > global (`--global`) > default, and a change applies to open tabs at once. `images off` stops image requests. `autoplay off` (the default) holds video and audio until a click or key press. `back-forward-cache off` makes Back and Forward load a fresh page. `proxy <url>` routes traffic; `config set proxy <url> --global` covers every workspace and profile that sets no proxy of its own, and `direct` on a profile opts it out.
 
 ### Token-efficient snapshots & smart targeting
 - `snapshot` emits a compact accessibility tree with persistent `[ref=eN]` handles that work across open shadow roots and cross-origin iframes.
@@ -113,7 +114,7 @@ When you interact with the Autoweb window directly:
 | `⌘L` | Open location |
 | `⌘T` / `⇧⌘N` | New tab / New workspace |
 | `⌘F` / `⌘G` / `⇧⌘G` | Find in page / Next / Previous |
-| `⌘,` | Settings (theme, Chrome UI scale, globals, extensions, passkeys) |
+| `⌘,` | Settings (theme, Chrome UI scale, global config except `proxy`, extensions, passkeys) |
 | `⇧⌘0` | Show browser |
 
 ---

@@ -21,6 +21,9 @@ final class TestHTTPServer: @unchecked Sendable {
     private(set) var port = 0
     /// Extra header lines for a request's reply, such as a 401's WWW-Authenticate or a 302's Location.
     var extraHeaders: (_ requestLine: String) -> [String] = { _ in [] }
+    /// Every reply's Cache-Control. `no-store` keeps Chrome from reusing a page; nil leaves the header out, which a
+    /// back-forward cache check needs, because Chrome may keep a `no-store` page out of that cache.
+    var cacheControl: String? = "no-store"
 
     // respond gets the request line, such as "GET /?b=a1 HTTP/1.1".
     convenience init(name: String, respond: @escaping (String) -> Reply) throws {
@@ -163,7 +166,9 @@ final class TestHTTPServer: @unchecked Sendable {
         lines.append(contentsOf: [
             "Content-Type: \(reply.contentType)",
             "Content-Length: \(body.count)",
-            "Cache-Control: no-store",
+        ])
+        if let cacheControl { lines.append("Cache-Control: \(cacheControl)") }
+        lines.append(contentsOf: [
             "Connection: close",
             "",
             "",

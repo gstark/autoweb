@@ -26,6 +26,9 @@ class AWApp : public CefApp {
     if (process_type.empty()) {
       command_line->AppendSwitch("use-mock-keychain");
       DisableFeature(command_line, "HttpsFirstBalancedModeAutoEnable");
+      // Chrome's autoplay policy is one switch for the whole browser, but `autoplay` is a per-workspace setting.
+      // The browser allows every page to play, and a document script blocks play() in workspaces with autoplay off.
+      command_line->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
       // Chrome binds its debugging server to 127.0.0.1 already; this keeps it there if that default ever changes.
       if (remote_debugging_) {
         command_line->AppendSwitchWithValue("remote-debugging-address", "127.0.0.1");

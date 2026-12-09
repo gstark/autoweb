@@ -696,3 +696,64 @@ import AutowebCore
         }
     }
 }
+
+@Test func globalProxyIsTheFallbackForNamedProfilesAndEphemeralWorkspaces() throws {
+    let json = """
+    {
+      "global": {"proxy": {"kind": "http", "host": "127.0.0.1", "port": 3128}},
+      "profiles": {"local": {"proxy": "direct"}, "corp": {"proxy": {"kind": "socks5", "host": "10.0.0.1", "port": 1080}}},
+      "workspaces": {"scratch": {"proxy": {"kind": "http", "host": "10.0.0.2", "port": 8080}}}
+    }
+    """
+    let file = try #require(ConfigFile.read(Data(json.utf8)))
+
+    let named = file.resolve(key: .proxy, profile: "shop")
+    #expect(named.source == .global)
+    #expect(named.value == "http://127.0.0.1:3128")
+
+    let ephemeral = file.resolve(key: .proxy, workspace: "agent")
+    #expect(ephemeral.source == .global)
+    #expect(ephemeral.value == "http://127.0.0.1:3128")
+
+    // `direct` on a profile is a value of its own, so it wins over the global proxy.
+    let direct = file.resolve(key: .proxy, profile: "local")
+    #expect(direct.source == .profile("local"))
+    #expect(direct.typedValue.isDirectProxy)
+
+    #expect(file.resolve(key: .proxy, profile: "corp").value == "socks5://10.0.0.1:1080")
+    #expect(file.resolve(key: .proxy, workspace: "scratch").value == "http://10.0.0.2:8080")
+}
+
+@Test func unreadableGlobalProxyFailsClosedForEveryWorkspaceAndProfile() throws {
+    let json = #"{"global": {"proxy": {"kind": "http"}}}"#
+    let file = try #require(ConfigFile.read(Data(json.utf8)))
+    #expect(file.unreadableProxyScopes.contains(.global))
+    #expect(file.hasUnreadableProxy(workspace: "agent"))
+    #expect(file.hasUnreadableProxy(profile: "shop"))
+    #expect(file.hasUnreadableProxy())
+}
+
+@Test func runtimePageKeysResolveFromConfigFileAcrossScopes() throws {
+    let json = """
+    {
+      "global": {"images": false},
+      "profiles": {"shop": {"back-forward-cache": false}},
+      "workspaces": {"media": {"autoplay": true, "images": true}}
+    }
+    """
+    let file = try #require(ConfigFile.read(Data(json.utf8)))
+
+    let plain = file.effective(workspace: "agent")
+    #expect(plain.images == false)
+    #expect(plain.autoplay == false)
+    #expect(plain.backForwardCache == true)
+
+    let shop = file.effective(workspace: "agent", profile: "shop")
+    #expect(shop.backForwardCache == false)
+    #expect(shop.images == false)
+
+    let media = file.effective(workspace: "media", profile: "shop")
+    #expect(media.autoplay == true)
+    #expect(media.images == true)
+    #expect(media.backForwardCache == false)
+}

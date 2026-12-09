@@ -89,8 +89,9 @@ final class ConfigStore {
 
     var profileNames: [String] { Array(config.profiles.keys) }
 
+    /// A named profile's proxy: its own, else the global one. `direct` on the profile overrides a global proxy.
     func proxy(for profile: String) -> ProxySpec? {
-        config.profiles[profile]?.proxy
+        resolvedProxy(forProfile: profile)
     }
 
     /// Returns the profile's proxy or fails closed when `config.json` (or this profile's / global proxy) is unreadable.
@@ -99,6 +100,25 @@ final class ConfigStore {
             throw Failure("config.json has an unreadable proxy for profile \(profile); fix or remove it before opening this profile")
         }
         return proxy(for: profile)
+    }
+
+    /// The proxy for a workspace and profile: workspace > profile > global. nil is direct or none set.
+    func resolvedProxy(forProfile profile: String?, workspace: String? = nil) -> ProxySpec? {
+        configFile.resolve(key: .proxy, workspace: workspace, profile: profile).typedValue.proxyValue
+    }
+
+    /// `resolvedProxy`, or a failure when a proxy in the lookup chain is unreadable, so nothing goes direct by mistake.
+    func checkedProxy(forProfile profile: String?, workspace: String? = nil) throws -> ProxySpec? {
+        if loadFailed || configFile.hasUnreadableProxy(workspace: workspace, profile: profile) {
+            let scope = workspace.map { "workspace \($0)" } ?? profile.map { "profile \($0)" } ?? "the global scope"
+            throw Failure("config.json has an unreadable proxy for \(scope); fix or remove it before opening it")
+        }
+        return resolvedProxy(forProfile: profile, workspace: workspace)
+    }
+
+    /// True when some scope in the chain sets `proxy`, `direct` included; false leaves Chrome's default in place.
+    func hasProxySetting(forProfile profile: String?, workspace: String? = nil) -> Bool {
+        configFile.resolve(key: .proxy, workspace: workspace, profile: profile).source != .default
     }
 
     func setProxy(_ proxy: ProxySpec?, for profile: String) throws {
@@ -211,17 +231,27 @@ extension Browser {
         }
     }
 
-    /// `adblock` takes effect on the tabs before this returns, so the next command's page is already filtered.
+    /// `adblock`, `images`, `autoplay` and `back-forward-cache` take effect on the tabs before this returns, so the
+    /// next command's page already follows them.
     func applyConfig(_ key: ConfigKey, _ value: ConfigValue?, scope: ConfigScope) async throws {
         try setConfig(key, value, scope: scope)
-        if key == .adblock { await syncAdBlock() }
+        await syncTabs(for: key)
     }
 
-    /// The Settings tab's change to a global value. It returns at once; the tabs' filters follow a moment later.
+    /// The Settings tab's change to a global value. It returns at once; the tabs follow a moment later.
     func setGlobalConfigFromUI(_ key: ConfigKey, rawValue: String?) throws {
         let value = try rawValue.map { try ConfigValue.validate(key: key, rawValue: $0, requireCompleteProxyCredentials: true) }
         try setConfig(key, value, scope: .global)
-        if key == .adblock { Task { await self.syncAdBlock() } }
+        Task { await self.syncTabs(for: key) }
+    }
+
+    /// The tab settings a DevTools session enforces, brought to what `key` resolves to now.
+    private func syncTabs(for key: ConfigKey) async {
+        switch key {
+        case .adblock: await syncAdBlock()
+        case .images, .autoplay, .backForwardCache: await syncPageConfig()
+        default: break
+        }
     }
 
     func removeExtensionFromUI(_ id: String) throws {
@@ -238,13 +268,33 @@ extension Browser {
             passkeys: passkeys.list().map(SettingsPasskeyItem.init))
     }
 
-    /// Writes one setting and applies what takes effect at once: a profile's proxy, and the tabs' mute.
+    /// Writes one setting and applies what takes effect at once: the open profiles' proxies, and the tabs' mute.
     func setConfig(_ key: ConfigKey, _ value: ConfigValue?, scope: ConfigScope) throws {
+        if key == .proxy, value != nil, case .workspace(let name) = scope,
+           let profile = model.workspace(named: name)?.profileName {
+            // A named profile's proxy is one CEF setting for every workspace that shares the profile.
+            throw Failure("workspace \(name) uses named profile \(profile), which every workspace on it shares; "
+                + "set its proxy with: autoweb config set proxy <url> -p \(profile)")
+        }
         try config.set(key, to: value, scope: scope)
         switch key {
         case .proxy:
-            if case .profile(let name) = scope, let profile = profiles.loaded(name) {
-                try profiles.apply(config.proxy(for: name), to: profile)
+            switch scope {
+            case .global:
+                for name in profiles.loadedNames() {
+                    if let profile = profiles.loaded(name) { try profiles.apply(config.proxy(for: name), to: profile) }
+                }
+                for workspace in model.workspaces where workspace.profileName == nil {
+                    if let profile = workspace.profile { try profiles.applyEphemeral(workspace: workspace.name, to: profile) }
+                }
+            case .profile(let name):
+                if let profile = profiles.loaded(name) { try profiles.apply(config.proxy(for: name), to: profile) }
+            case .workspace(let name):
+                if let workspace = model.workspace(named: name), workspace.profileName == nil, let profile = workspace.profile {
+                    try profiles.applyEphemeral(workspace: name, to: profile)
+                }
+            case .default:
+                break
             }
         case .backgroundAudio:
             for workspace in model.workspaces {

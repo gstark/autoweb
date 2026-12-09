@@ -375,6 +375,8 @@ public enum FakeMediaScripts {
               if (next.mediaURL && hasVideo(next) && next.kind !== 'pattern') {
                 if (!liveVideoEl) {
                   liveVideoEl = document.createElement('video');
+                  // The autoplay=off script lets this element play: it feeds the fake camera, not the page.
+                  Object.defineProperty(liveVideoEl, '__awFakeMedia', { value: true });
                   liveVideoEl.loop = true;
                   liveVideoEl.muted = true;
                   liveVideoEl.playsInline = true;
@@ -496,6 +498,8 @@ public enum FakeMediaScripts {
             }
             const tag = wantVideo || cfg.kind === 'video' || cfg.kind === 'both' ? 'video' : 'audio';
             const el = document.createElement(tag);
+            // The autoplay=off script lets this element play: it feeds the fake stream, not the page.
+            Object.defineProperty(el, '__awFakeMedia', { value: true });
             el.loop = true;
             el.autoplay = true;
             el.muted = !wantAudio;
