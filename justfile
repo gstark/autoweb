@@ -41,6 +41,10 @@ install config="release":
     "$dest/Contents/Helpers/autoweb" install cli --dest "$cli_dest"
     echo "Installed {{config}} build to $dest (CLI linked at $cli_dest)"
 
+# Installs the autoweb agent skill for Claude Code, Codex and Antigravity (or pass `claude` / `codex` / `antigravity`).
+install-skill agent="all":
+    /Applications/Autoweb.app/Contents/Helpers/autoweb install skill {{agent}}
+
 # Builds the signed release DMG. Arguments go to scripts/release.sh, e.g. `just dmg --dry-run`.
 dmg *args:
     scripts/release.sh {{args}}

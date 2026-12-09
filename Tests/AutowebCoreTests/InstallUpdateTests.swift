@@ -36,7 +36,12 @@ private func linkTarget(_ path: String) -> String? { try? FileManager.default.de
     #expect(LinkInstall.skillPaths(home: home) == [
         "/Users/someone/.claude/skills/autoweb/SKILL.md",
         "/Users/someone/.codex/skills/autoweb/SKILL.md",
+        "/Users/someone/.gemini/config/skills/autoweb/SKILL.md",
     ])
+    #expect(LinkInstall.skillPaths(for: "claude", home: home) == ["/Users/someone/.claude/skills/autoweb/SKILL.md"])
+    #expect(LinkInstall.skillPaths(for: "codex", home: home) == ["/Users/someone/.codex/skills/autoweb/SKILL.md"])
+    #expect(LinkInstall.skillPaths(for: "antigravity", home: home) == ["/Users/someone/.gemini/config/skills/autoweb/SKILL.md"])
+    #expect(LinkInstall.skillPaths(for: "all", home: home) == LinkInstall.skillPaths(home: home))
 }
 
 @Test func cliInstallCreatesTheFolderAndLinks() throws {
@@ -168,11 +173,20 @@ private func linkTarget(_ path: String) -> String? { try? FileManager.default.de
     #expect(LinkInstall.state(at: linked) == .foreign("a file"))
 }
 
-@Test func skillContentNamesTheCoreCommands() {
+@Test func skillContentNamesTheCoreCommands() throws {
     let text = SkillContent.markdown
     #expect(text.hasPrefix("---\nname: autoweb\ndescription: "))
-    for needle in ["snapshot", "click", "fill", "-w <name>", "-p <name>", "never takes keyboard focus", "cdp url", "connectOverCDP", "ext load", "--secret-cmd"] {
+    for needle in ["snapshot", "click", "fill", "-p <name>", "never activate the window", "cdp url", "connectOverCDP", "ext load", "--secret-cmd", "1Password", "- Login: required", "clipboard get"] {
         #expect(text.contains(needle), "skill text lacks \(needle)")
+    }
+    let repoSkill = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("skill/SKILL.md")
+    if FileManager.default.fileExists(atPath: repoSkill.path) {
+        let onDisk = try String(contentsOf: repoSkill, encoding: .utf8)
+        #expect(onDisk == text, "skill/SKILL.md must stay in sync with SkillContent.markdown")
     }
 }
 

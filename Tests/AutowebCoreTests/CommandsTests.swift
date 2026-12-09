@@ -517,10 +517,10 @@ private func error(_ argv: String...) -> String? {
     #expect(cli.command == "install cli")
     #expect(cli.options == ["dest": "/tmp/bin/autoweb", "force": ""])
     #expect(try run("install", "skill").args.isEmpty)
-    for agent in ["claude", "codex", "all"] {
+    for agent in ["claude", "codex", "antigravity", "all"] {
         #expect(try run("install", "skill", agent).args == [agent])
     }
-    #expect(error("install", "skill", "cursor") == "install skill takes claude, codex or all, not 'cursor'")
+    #expect(error("install", "skill", "cursor") == "install skill takes claude, codex, antigravity or all, not 'cursor'")
     #expect(error("install", "cli", "extra") == "usage: autoweb install cli")
     #expect(error("install") == "install needs a command: cli, skill; run autoweb help install")
 }

@@ -92,13 +92,12 @@ if invocation.command == "install cli" || invocation.command == "install skill" 
         }
         let agent = invocation.args.first ?? "all"
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let defaults = LinkInstall.skillPaths(home: home)
         let paths: [String]
         if let dest {
-            guard agent != "all" || invocation.args.isEmpty else { fail("--dest names one file; name one agent: claude or codex") }
+            guard agent != "all" || invocation.args.isEmpty else { fail("--dest names one file; name one agent: claude, codex or antigravity") }
             paths = [dest]
         } else {
-            paths = agent == "claude" ? [defaults[0]] : agent == "codex" ? [defaults[1]] : defaults
+            paths = LinkInstall.skillPaths(for: agent, home: home)
         }
         var lines: [String] = []
         for path in paths {

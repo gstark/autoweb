@@ -238,7 +238,7 @@ public enum CommandRegistry {
                     options: ["rp"]),
         CommandSpec("passkey delete", "<id>", "delete a passkey by ID or a prefix of 8 or more characters", args: 1...1),
         CommandSpec("install cli", "link the autoweb command into /usr/local/bin (or --dest)", options: ["force", "dest"]),
-        CommandSpec("install skill", "[agent]", "write the agent skill for claude, codex or all (default all)", args: 0...1,
+        CommandSpec("install skill", "[agent]", "write the agent skill for claude, codex, antigravity or all (default all)", args: 0...1,
                     options: ["force", "dest"]),
         CommandSpec("update check", "ask GitHub whether a newer release exists"),
         CommandSpec("update install", "download the newer release's disk image and check its SHA-256"),
@@ -583,8 +583,8 @@ public enum CLIParser {
            MediaKind(rawValue: kind) == nil {
             throw Failure("--kind must be pattern, video, audio or both, not '\(kind)'")
         }
-        if spec.name == "install skill", let agent = invocation.args.first, !["claude", "codex", "all"].contains(agent) {
-            throw Failure("install skill takes claude, codex or all, not '\(agent)'")
+        if spec.name == "install skill", let agent = invocation.args.first, !["claude", "codex", "antigravity", "all"].contains(agent) {
+            throw Failure("install skill takes claude, codex, antigravity or all, not '\(agent)'")
         }
 
         if spec.name == "config set" || spec.name == "config unset" {
