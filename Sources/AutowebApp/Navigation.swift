@@ -48,12 +48,12 @@ extension Browser {
         }
         display(tab)
         let session = try tab.loadedSession()
-        try await session.cdp.start()
+        try await session.ensureBootstrapped()
         await tab.syncPendingStorageScript()
         // An earlier open's headers must not ride along on this load.
         await clearExtraHeaders(session)
         if let login {
-            try await session.cdp.authorize(origin: login.origin, value: login.authorization)
+            try await session.cdp.fetch.authorize(origin: login.origin, value: login.authorization)
         }
         if !headers.isEmpty {
             session.cdp.hasPendingExtraHeaders = true
@@ -170,7 +170,7 @@ extension Browser {
         let (workspace, tab) = try currentTab(request)
         let session = try tab.loadedSession()
         let limit = try Self.maxResults(request, default: 10)
-        let reply = try await session.cdp.sendThroughPageSession("Page.getNavigationHistory")
+        let reply = try await session.cdp.send("Page.getNavigationHistory")
         let entries = reply["entries"] as? [JSONObject] ?? []
         let current = reply["currentIndex"] as? Int ?? 0
         guard !entries.isEmpty else {

@@ -2,25 +2,14 @@ import AutowebCore
 import Foundation
 
 extension Tab {
-    /// Installs or removes a `Page.addScriptToEvaluateOnNewDocument` hook that populates `localStorage` for any
-    /// origin waiting in `workspace.pendingStorage` before page scripts run.
+    /// Installs or removes the document script that puts `localStorage` in place for any origin waiting in
+    /// `workspace.pendingStorage`, before the page's scripts run.
     func syncPendingStorageScript() async {
         guard !isClosed, isAttached, let session else { return }
-        let cdp = session.cdp
-        if let oldID = session.pendingStorageScriptID {
-            session.pendingStorageScriptID = nil
-            _ = try? await cdp.send("Page.removeScriptToEvaluateOnNewDocument", ["identifier": oldID], timeout: .seconds(5))
-        }
-        guard let pending = workspace?.pendingStorage, !pending.isEmpty else { return }
-        var map: [String: [[String]]] = [:]
-        for (origin, items) in pending {
-            map[origin] = items.map { [$0.name, $0.value] }
-        }
-        guard let data = try? JSONSerialization.data(withJSONObject: map, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
-        let json = String(decoding: data, as: UTF8.self)
-        let source = """
+        let pending = workspace?.pendingStorage ?? [:]
+        let source = pending.isEmpty ? nil : """
             (() => {
-              const data = \(json);
+              const data = \(JSLiteral.encode(pending.mapValues { $0.map { [$0.name, $0.value] } }));
               const items = data[location.origin];
               if (!items) return;
               for (const [k, v] of items) {
@@ -28,11 +17,7 @@ extension Tab {
               }
             })();
             """
-        _ = try? await cdp.send("Page.enable", [:], timeout: .seconds(5))
-        if let reply = try? await cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5)),
-           let id = reply["identifier"] as? String {
-            session.pendingStorageScriptID = id
-        }
+        try? await session.cdp.scripts.set(key: "pending-storage", source: source)
     }
 
     /// Consumes a seeded origin once a load on it finishes, so future reloads keep edits the page made afterwards.
@@ -173,21 +158,20 @@ extension Browser {
             var seededNow: [String] = []
             var deferred: [String] = []
             for entry in parsed.origins {
-                // An unloaded tab gets the origin's items from `pendingStorage` when it loads again.
+                // An unloaded or frozen tab gets the origin's items from `pendingStorage` when it loads again, and so
+                // does a live tab that could not take them now (a dialog holds it).
                 let matchingTabs = workspace.tabs.compactMap { Tab.webOrigin(of: $0.url) == entry.origin ? $0.liveSession : nil }
-                if !matchingTabs.isEmpty {
-                    let pairs = entry.localStorage.map { [$0.name, $0.value] }
-                    let data = try JSONSerialization.data(withJSONObject: pairs, options: [.withoutEscapingSlashes])
-                    let itemsJSON = String(decoding: data, as: UTF8.self)
-                    let script = """
-                        (() => {
-                          for (const [k, v] of \(itemsJSON)) { localStorage.setItem(k, v); }
-                          return "ok";
-                        })()
-                        """
-                    for openSession in matchingTabs {
-                        _ = try await openSession.cdp.evaluate(script, timeout: .seconds(5))
-                    }
+                let script = """
+                    (() => {
+                      for (const [k, v] of \(JSLiteral.encode(entry.localStorage.map { [$0.name, $0.value] }))) { localStorage.setItem(k, v); }
+                      return "ok";
+                    })()
+                    """
+                var seeded = !matchingTabs.isEmpty
+                for openSession in matchingTabs where (try? await openSession.cdp.evaluate(script, timeout: .seconds(5))) == nil {
+                    seeded = false
+                }
+                if seeded {
                     workspace.pendingStorage[entry.origin] = nil
                     seededNow.append(entry.origin)
                 } else {

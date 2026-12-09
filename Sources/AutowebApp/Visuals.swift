@@ -37,9 +37,8 @@ extension Browser {
         }
 
         let scale: Double = options["2x"] != nil ? 2.0 : 1.0
-        var params: JSONObject = ["format": format, "fromSurface": true]
-        if format == "jpeg" { params["quality"] = 85 }
-
+        let clip: JSONObject
+        var beyondViewport = false
         if let target {
             let located = try await present(tab, target, request)
             _ = try? await pageScript(tab, PageScripts.revealBody, ["target": located.ref], in: located.frame)
@@ -48,9 +47,9 @@ extension Browser {
             guard rect.width > 0, rect.height > 0 else {
                 throw Failure("\(target) has zero size and cannot be screenshotted")
             }
-            let metrics = try await layoutMetrics(tab)
-            params["captureBeyondViewport"] = true
-            params["clip"] = [
+            let metrics = try await session.cdp.layoutMetrics()
+            beyondViewport = true
+            clip = [
                 "x": metrics.pageX + rect.origin.x,
                 "y": metrics.pageY + rect.origin.y,
                 "width": rect.width,
@@ -58,9 +57,9 @@ extension Browser {
                 "scale": scale,
             ]
         } else if fullPage {
-            let metrics = try await layoutMetrics(tab)
-            params["captureBeyondViewport"] = true
-            params["clip"] = [
+            let metrics = try await session.cdp.layoutMetrics()
+            beyondViewport = true
+            clip = [
                 "x": 0.0,
                 "y": 0.0,
                 "width": max(1.0, metrics.contentWidth),
@@ -68,8 +67,8 @@ extension Browser {
                 "scale": scale,
             ]
         } else {
-            let metrics = try await layoutMetrics(tab)
-            params["clip"] = [
+            let metrics = try await session.cdp.layoutMetrics()
+            clip = [
                 "x": metrics.pageX,
                 "y": metrics.pageY,
                 "width": max(1.0, metrics.clientWidth),
@@ -78,10 +77,8 @@ extension Browser {
             ]
         }
 
-        let reply = try await session.cdp.send("Page.captureScreenshot", params, timeout: .seconds(30))
-        guard let encoded = reply["data"] as? String, let data = Data(base64Encoded: encoded) else {
-            throw Failure("Page.captureScreenshot returned no image data")
-        }
+        let data = try await session.cdp.captureScreenshot(format: format, quality: format == "jpeg" ? 85 : nil, clip: clip,
+                                                           captureBeyondViewport: beyondViewport)
         try PrivateFile.write(data, toPath: outPath)
 
         let dims = Self.imageDimensions(data).map { "\($0.width)x\($0.height), " } ?? ""
@@ -109,7 +106,7 @@ extension Browser {
             "paperHeight": paperHeight,
         ]
         if options["single-page"] != nil {
-            let metrics = try await layoutMetrics(tab)
+            let metrics = try await session.cdp.layoutMetrics()
             // Add margin allowance so print pagination keeps the entire document on one page.
             let contentInches = max(2.0, (metrics.contentHeight / 96.0) + 1.0)
             params["paperHeight"] = contentInches
@@ -134,19 +131,15 @@ extension Browser {
 
         switch request.command {
         case "viewport get":
-            let json = try await session.cdp.evaluate(
-                "JSON.stringify({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio, dark: window.matchMedia('(prefers-color-scheme: dark)').matches })"
+            let shown = try await session.cdp.evaluate(
+                "JSON.stringify({ width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio, dark: window.matchMedia('(prefers-color-scheme: dark)').matches })",
+                as: ShownViewport.self
             )
-            let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? JSONObject) ?? [:]
-            let width = (obj["width"] as? NSNumber)?.intValue ?? 0
-            let height = (obj["height"] as? NSNumber)?.intValue ?? 0
-            let dpr = (obj["dpr"] as? NSNumber)?.doubleValue ?? 1
-            let isDark = (obj["dark"] as? Bool) == true
             var lines = [
-                "- Width: \(width)",
-                "- Height: \(height)",
-                "- Scale: \(Self.number(dpr))",
-                "- Color scheme: \(session.emulation.colorScheme ?? (isDark ? "dark (auto)" : "light (auto)"))",
+                "- Width: \(shown.width)",
+                "- Height: \(shown.height)",
+                "- Scale: \(Self.number(shown.dpr))",
+                "- Color scheme: \(session.emulation.colorScheme ?? (shown.dark ? "dark (auto)" : "light (auto)"))",
             ]
             if let device = session.emulation.device {
                 lines.append("- Device: \(device)")
@@ -170,91 +163,60 @@ extension Browser {
             return Response(ok: true, sections: [.result("resized viewport to \(width)x\(height)")] + (await context(tab, in: workspace)))
 
         case "viewport emulate":
-            let colorScheme = request.options["color-scheme"]
-            let device = request.options["device"]
-            guard colorScheme != nil || device != nil else {
+            guard request.options["color-scheme"] != nil || request.options["device"] != nil else {
                 throw Failure("use: autoweb viewport emulate [--color-scheme dark|light|auto] [--device iphone|off]")
             }
+            // Both options are checked before any change, so a bad one leaves the tab as it was.
+            let device = try request.options["device"].map { raw -> String in
+                let value = raw.lowercased()
+                guard ["iphone", "off"].contains(value) else { throw Failure("--device must be iphone or off") }
+                return value
+            }
+            let colorScheme = try request.options["color-scheme"].map { raw -> String in
+                let value = raw.lowercased()
+                guard ["dark", "light", "auto"].contains(value) else { throw Failure("--color-scheme must be dark, light, or auto") }
+                return value
+            }
             var actions: [String] = []
-            if let device {
-                switch device.lowercased() {
-                case "iphone":
-                    _ = try await session.cdp.send("Emulation.setDeviceMetricsOverride", [
-                        "width": 390,
-                        "height": 844,
-                        "deviceScaleFactor": 3,
-                        "mobile": true,
-                    ])
-                    _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", [
-                        "enabled": true,
-                        "maxTouchPoints": 5,
-                    ])
-                    _ = try await session.cdp.send("Emulation.setUserAgentOverride", [
-                        "userAgent": Self.iphoneUserAgent,
-                        "platform": "iPhone",
-                    ])
-                    session.emulation.device = "iphone"
-                    session.emulation.width = 390
-                    session.emulation.height = 844
-                    actions.append("device=iphone (390x844 @3x)")
-                case "off":
-                    _ = try await session.cdp.send("Emulation.clearDeviceMetricsOverride")
-                    _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", ["enabled": false])
-                    _ = try await session.cdp.send("Emulation.setUserAgentOverride", ["userAgent": ""])
-                    session.emulation.device = nil
-                    session.emulation.width = nil
-                    session.emulation.height = nil
-                    actions.append("device=off")
-                default:
-                    throw Failure("--device must be iphone or off")
-                }
+            if device == "iphone" {
+                _ = try await session.cdp.send("Emulation.setDeviceMetricsOverride", [
+                    "width": 390,
+                    "height": 844,
+                    "deviceScaleFactor": 3,
+                    "mobile": true,
+                ])
+                _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", [
+                    "enabled": true,
+                    "maxTouchPoints": 5,
+                ])
+                _ = try await session.cdp.send("Emulation.setUserAgentOverride", [
+                    "userAgent": Self.iphoneUserAgent,
+                    "platform": "iPhone",
+                ])
+                session.emulation.device = "iphone"
+                session.emulation.width = 390
+                session.emulation.height = 844
+                actions.append("device=iphone (390x844 @3x)")
+            } else if device == "off" {
+                _ = try await session.cdp.send("Emulation.clearDeviceMetricsOverride")
+                _ = try await session.cdp.send("Emulation.setTouchEmulationEnabled", ["enabled": false])
+                _ = try await session.cdp.send("Emulation.setUserAgentOverride", ["userAgent": ""])
+                session.emulation.device = nil
+                session.emulation.width = nil
+                session.emulation.height = nil
+                actions.append("device=off")
             }
             if let colorScheme {
-                switch colorScheme.lowercased() {
-                case "dark", "light":
-                    let value = colorScheme.lowercased()
-                    _ = try await session.cdp.send("Emulation.setEmulatedMedia", [
-                        "features": [["name": "prefers-color-scheme", "value": value]],
-                    ])
-                    session.emulation.colorScheme = value
-                    actions.append("color-scheme=\(value)")
-                case "auto":
-                    _ = try await session.cdp.send("Emulation.setEmulatedMedia", ["features": [JSONObject]()])
-                    session.emulation.colorScheme = nil
-                    actions.append("color-scheme=auto")
-                default:
-                    throw Failure("--color-scheme must be dark, light, or auto")
-                }
+                let features: [JSONObject] = colorScheme == "auto" ? [] : [["name": "prefers-color-scheme", "value": colorScheme]]
+                _ = try await session.cdp.send("Emulation.setEmulatedMedia", ["features": features])
+                session.emulation.colorScheme = colorScheme == "auto" ? nil : colorScheme
+                actions.append("color-scheme=\(colorScheme)")
             }
             return Response(ok: true, sections: [.result("emulating " + actions.joined(separator: ", "))] + (await context(tab, in: workspace)))
 
         default:
             throw Failure("unknown viewport command '\(request.command)'")
         }
-    }
-
-    private struct LayoutMetrics {
-        let pageX: Double
-        let pageY: Double
-        let clientWidth: Double
-        let clientHeight: Double
-        let contentWidth: Double
-        let contentHeight: Double
-    }
-
-    private func layoutMetrics(_ tab: Tab) async throws -> LayoutMetrics {
-        let session = try tab.loadedSession()
-        let reply = try await session.cdp.send("Page.getLayoutMetrics")
-        let viewport = (reply["cssVisualViewport"] as? JSONObject) ?? (reply["visualViewport"] as? JSONObject) ?? [:]
-        let content = (reply["cssContentSize"] as? JSONObject) ?? (reply["contentSize"] as? JSONObject) ?? [:]
-        return LayoutMetrics(
-            pageX: (viewport["pageX"] as? NSNumber)?.doubleValue ?? 0,
-            pageY: (viewport["pageY"] as? NSNumber)?.doubleValue ?? 0,
-            clientWidth: (viewport["clientWidth"] as? NSNumber)?.doubleValue ?? 1280,
-            clientHeight: (viewport["clientHeight"] as? NSNumber)?.doubleValue ?? 800,
-            contentWidth: (content["width"] as? NSNumber)?.doubleValue ?? 1280,
-            contentHeight: (content["height"] as? NSNumber)?.doubleValue ?? 800
-        )
     }
 
     private static func screenshotFormat(option: String?, out: String?) throws -> String {
@@ -298,4 +260,12 @@ extension Browser {
               let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
         return (w, h)
     }
+}
+
+/// What `viewport get` reads from the page.
+private struct ShownViewport: Decodable {
+    let width: Int
+    let height: Int
+    let dpr: Double
+    let dark: Bool
 }

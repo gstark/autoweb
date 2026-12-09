@@ -77,7 +77,7 @@ extension Browser {
         for workspace in model.workspaces {
             let filter = effectiveConfig(for: workspace).adblock ? adBlocker.filter : nil
             for session in workspace.tabs.compactMap({ $0.isAttached ? $0.session : nil }) {
-                try? await session.cdp.setAdFilter(filter)
+                try? await session.cdp.fetch.setAdFilter(filter)
             }
         }
     }

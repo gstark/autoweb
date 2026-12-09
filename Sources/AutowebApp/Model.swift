@@ -330,10 +330,7 @@ final class Tab {
     fileprivate func didAttach() {
         guard let session else { return }
         // Enable Runtime and Network immediately on attach so early console messages and requests are recorded.
-        Task { @MainActor [weak self] in
-            _ = try? await session.cdp.start()
-            await self?.syncPendingStorageScript()
-        }
+        session.beginBootstrap()
         attached.fire(true)
     }
 
@@ -418,12 +415,8 @@ final class Tab {
     }
 
     fileprivate func devToolsDetached() {
-        guard let session else { return }
-        // Scripts added to the old DevTools session went with it.
-        session.pendingStorageScriptID = nil
-        session.sessionRestoreScriptID = nil
-        session.deviceScriptIDs = [:]
-        session.cdp.reset()
+        // Scripts and Fetch state of the old DevTools session went with it.
+        session?.cdp.reset()
     }
 }
 
@@ -528,16 +521,23 @@ final class Signal<Value> {
     private var waiters: [Int: (continuation: CheckedContinuation<Value?, Never>, timer: Task<Void, Never>)] = [:]
     private var nextID = 0
 
+    /// A cancelled waiter returns nil at once.
     func wait(timeout: Duration) async -> Value? {
         let id = nextID
         nextID += 1
-        return await withCheckedContinuation { continuation in
-            let timer = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: timeout)
-                guard !Task.isCancelled else { return }
-                self?.resume(id, with: nil)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { return continuation.resume(returning: nil) }
+                let timer = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
+                    self?.resume(id, with: nil)
+                }
+                waiters[id] = (continuation, timer)
             }
-            waiters[id] = (continuation, timer)
+        } onCancel: {
+            // The waiter was registered before the operation could suspend, so this always finds it.
+            Task { @MainActor [weak self] in self?.resume(id, with: nil) }
         }
     }
 
@@ -552,6 +552,7 @@ final class Signal<Value> {
 
     private func resume(_ id: Int, with value: Value?) {
         guard let waiter = waiters.removeValue(forKey: id) else { return }
+        waiter.timer.cancel()
         waiter.continuation.resume(returning: value)
     }
 }

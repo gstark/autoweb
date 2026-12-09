@@ -64,7 +64,7 @@ extension Tab {
         session.cdp.blockedByDialog = false
         pending.resolve(accept: accept, text: text)
         // A dialog during a reloaded tab's first load blocked the removal of its one-shot sessionStorage restore.
-        if session.sessionRestoreScriptID != nil {
+        if session.cdp.scripts.contains(TabSession.sessionRestoreScript) {
             Task { await session.removeSessionRestoreScript() }
         }
     }

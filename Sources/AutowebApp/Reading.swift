@@ -54,8 +54,8 @@ extension Browser {
             (frame, ref) = (located.frame, located.ref)
         }
         try await loadDefuddle(tab, in: frame)
-        let json = try await run(tab, PageScripts.markdown(target: ref, all: all, refSeed: session.refSeed), in: frame, ref: ref)
-        let reply = try JSONDecoder().decode(MarkdownReply.self, from: Data(json.utf8))
+        let reply = try await evalPageScript(tab, PageScripts.markdown(target: ref, all: all, refSeed: session.refSeed), as: MarkdownReply.self,
+                                             in: frame, ref: ref)
         if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         guard reply.ok, let markdown = reply.markdown else { throw Failure(reply.error ?? "markdown failed") }
         let text = MarkdownCleaner.stripDataURIImages(markdown)
@@ -94,15 +94,14 @@ extension Browser {
         }
         let seconds = request.timeout.map { max(1, $0 - 1) } ?? 30
         tab.beginLoadWait()
-        let json: String
+        let reply: EvalReply
         do {
-            json = try await run(tab, PageScripts.evaluate(code, target: ref, refSeed: session.refSeed), in: frame, ref: ref,
-                                 timeout: .seconds(seconds))
+            reply = try await evalPageScript(tab, PageScripts.evaluate(code, target: ref, refSeed: session.refSeed), as: EvalReply.self,
+                                             in: frame, ref: ref, timeout: .seconds(seconds))
         } catch let failure as Failure where failure.description.contains("SyntaxError") {
             // The code sits inside parentheses, so statements fail with a parser message that says nothing about why.
             throw Failure(failure.description + "; eval takes one expression or function: put statements in \"() => { ...; return value }\"")
         }
-        let reply = try JSONDecoder().decode(EvalReply.self, from: Data(json.utf8))
         if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         guard reply.ok, let value = reply.value else { throw Failure(reply.error ?? "the script failed") }
         // `location.href = …` returns before the page goes; the reply must show where it went, not where it was.
@@ -134,8 +133,8 @@ extension Browser {
         let session = try tab.loadedSession()
         let script = PageScripts.snapshot(target: ref, limit: limit, refSeed: session.refSeed)
         // A frame that never answers (mid-navigation) costs a few seconds and stays an empty iframe.
-        let json = try await run(tab, script, in: frame, ref: ref, timeout: frame == nil ? .seconds(30) : .seconds(5))
-        let reply = try JSONDecoder().decode(SnapshotReply.self, from: Data(json.utf8))
+        let reply = try await evalPageScript(tab, script, as: SnapshotReply.self, in: frame, ref: ref,
+                                             timeout: frame == nil ? .seconds(30) : .seconds(5))
         if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         if let expect, reply.path != expect { throw Failure("the frame moved") }
         if let frame { for ref in reply.refs ?? [] { session.frameRefs[ref] = frame } }
@@ -162,8 +161,9 @@ extension Browser {
         var found: [[Int]: FrameHandle] = [:]
         guard let session = tab.session else { return found }
         for frame in (try? await session.cdp.frames()) ?? [] {
-            guard let json = try? await session.cdp.evaluate(PageScripts.framePath(), in: frame, timeout: .seconds(2)),
-                  let path = try? JSONDecoder().decode([Int].self, from: Data(json.utf8)) else { continue }
+            guard let path = try? await session.cdp.evaluate(PageScripts.framePath(), as: [Int].self, in: frame, timeout: .seconds(2)) else {
+                continue
+            }
             found[path] = frame
         }
         return found
@@ -205,8 +205,8 @@ extension Browser {
 
     private func resolve(_ tab: Tab, _ target: String, in frame: FrameHandle?) async throws -> ResolveReply {
         let session = try tab.loadedSession()
-        let json = try await session.cdp.evaluate(PageScripts.resolveTarget(target, refSeed: session.refSeed), in: frame, timeout: .seconds(5))
-        let reply = try JSONDecoder().decode(ResolveReply.self, from: Data(json.utf8))
+        let reply = try await session.cdp.evaluate(PageScripts.resolveTarget(target, refSeed: session.refSeed), as: ResolveReply.self,
+                                                   in: frame, timeout: .seconds(5))
         if let next = reply.next { session.refSeed = max(session.refSeed, next) }
         return reply
     }
@@ -220,6 +220,13 @@ extension Browser {
             if let ref { session.frameRefs[ref] = nil }
             throw Failure("ref \(ref ?? "") not found: the page changed; take a new snapshot")
         }
+    }
+
+    /// Runs a page script that returns JSON text and decodes the reply as `T`.
+    func evalPageScript<T: Decodable>(_ tab: Tab, _ script: String, as type: T.Type, in frame: FrameHandle?, ref: String?,
+                                      timeout: Duration = .seconds(30)) async throws -> T {
+        let json = try await run(tab, script, in: frame, ref: ref, timeout: timeout)
+        return try JSONDecoder().decode(T.self, from: Data(json.utf8))
     }
 
     /// "foreign" when the frame's parent cannot read it (another origin), so the parent's scripts never searched it.

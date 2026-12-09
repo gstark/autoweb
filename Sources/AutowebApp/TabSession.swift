@@ -21,6 +21,8 @@ protocol TabHost: AnyObject {
     func tab(_ tab: Tab, createPopupForURL url: String, userGesture: Bool) -> AWBrowserView?
     /// The stored login for the profile's proxy, when the proxy asks for one.
     func proxyCredentials(for tab: Tab) -> (username: String, password: String)?
+    /// The proxy the tab's requests go through, for requests autoweb makes on the tab's behalf.
+    func fetchProxyPolicy(for tab: Tab) -> FetchProxyPolicy
 }
 
 /// The state of a tab that exists only while it has a browser. `Tab.unload()` and `Tab.finishClose()` drop the whole
@@ -57,12 +59,6 @@ final class TabSession {
     var networkByCDPID: [String: Int] = [:]
     var nextNetworkID = 1
     var emulation = ViewportEmulation()
-    var pendingStorageScriptID: String?
-    /// `Page.addScriptToEvaluateOnNewDocument` id of the one-shot sessionStorage restore of a reloaded tab, until the
-    /// first load after it ends.
-    var sessionRestoreScriptID: String?
-    /// `Page.addScriptToEvaluateOnNewDocument` ids of the fake device shims ("geo", "media"), while installed.
-    var deviceScriptIDs: [String: String] = [:]
     /// Requests the workspace's ad blocking failed in this tab.
     var blockedAdCount = 0
     /// The demo video recording of this tab (`video start`), until `video stop`.
@@ -78,15 +74,27 @@ final class TabSession {
     var httpStatus: Int?
     /// Called on the native find bar's result: the number of matches and the active one (1-based).
     var onFindResult: ((Int, Int) -> Void)?
+    /// What the attach starts: the core domains, then the pending localStorage script. Commands wait for it first.
+    private var bootstrap: Task<Void, Never>?
+    private weak var tab: Tab?
+
+    /// The `cdp.scripts` name of the one-shot sessionStorage restore of a reloaded tab, until the first load after it
+    /// ends.
+    static let sessionRestoreScript = "session-restore"
 
     init(view: AWBrowserView, delegate: NSObject & AWBrowserViewDelegate, tab: Tab) {
         self.view = view
         self.delegate = delegate
         view.delegate = delegate
         view.isAudioMuted = tab.isMuted
+        self.tab = tab
         cdp.view = view
-        cdp.pageURL = { [weak tab] in tab?.url }
-        cdp.onAdBlocked = { [weak self] _ in self?.blockedAdCount += 1 }
+        cdp.fetch.pageURL = { [weak tab] in tab?.url }
+        cdp.fetch.onAdBlocked = { [weak self] _ in self?.blockedAdCount += 1 }
+        cdp.fetch.proxyPolicy = { [weak tab] in
+            guard let tab else { return nil }
+            return tab.host?.fetchProxyPolicy(for: tab)
+        }
         cdp.onStarted = { [weak tab] in
             guard let tab else { return }
             await tab.host?.tabDidStartCDP(tab)
@@ -103,15 +111,27 @@ final class TabSession {
         }
     }
 
+    /// The browser attached: turns on the core domains and installs the pending localStorage script, once. A newer
+    /// attach replaces the one before.
+    func beginBootstrap() {
+        bootstrap?.cancel()
+        bootstrap = Task { @MainActor [weak self] in
+            guard let self, (try? await self.cdp.start()) != nil, !Task.isCancelled else { return }
+            await self.tab?.syncPendingStorageScript()
+        }
+    }
+
+    /// Waits for the attach's bootstrap, so a command never races it, then makes sure the core domains are on.
+    func ensureBootstrapped() async throws {
+        await bootstrap?.value
+        try await cdp.start()
+    }
+
     /// Removes the one-shot sessionStorage restore once the first load after it ended. Left in, it would run on every
     /// later document of the origin and bring back what a logout or the page itself cleared. A dialog that still holds
-    /// the page fails the call, and the id stays for `Tab.answerDialog` to try again.
+    /// the page fails the call, and the script stays for `Tab.answerDialog` to try again.
     func removeSessionRestoreScript() async {
-        guard let id = sessionRestoreScriptID else { return }
-        if (try? await cdp.send("Page.removeScriptToEvaluateOnNewDocument", ["identifier": id], timeout: .seconds(5))) != nil,
-           sessionRestoreScriptID == id {
-            sessionRestoreScriptID = nil
-        }
+        await cdp.scripts.remove(key: Self.sessionRestoreScript)
     }
 
     /// Drops the probe of the page the tab leaves and its redirect context.
@@ -124,6 +144,8 @@ final class TabSession {
     /// Ends the browser and everything that waits on it. `closing` accepts an open beforeunload, so the close it asked
     /// about goes on; an unload dismisses every dialog.
     func teardown(reason: String, closing: Bool) {
+        bootstrap?.cancel()
+        bootstrap = nil
         forgetLoginProbe()
         recorder?.cancel()
         recorder = nil

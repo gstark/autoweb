@@ -35,9 +35,7 @@ final class ThumbnailStore {
     /// Takes one picture of the tab now. A picture that fails (tab closed, dialog open, page busy) is skipped quietly.
     func capture(tab: Tab, quality: Int = 70) async {
         guard let session = tab.liveSession else { return }
-        guard let reply = try? await session.cdp.send("Page.captureScreenshot", ["format": "jpeg", "quality": quality], timeout: .seconds(5)),
-              let encoded = reply["data"] as? String,
-              let data = Data(base64Encoded: encoded),
+        guard let data = try? await session.cdp.captureScreenshot(format: "jpeg", quality: quality, timeout: .seconds(5)),
               let image = NSImage(data: data) else { return }
         // The tab closed while the picture was taken: its file is already gone and must stay so.
         guard !tab.isClosed else { return }

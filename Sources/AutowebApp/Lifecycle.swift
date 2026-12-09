@@ -186,12 +186,11 @@ extension Browser {
                 throw Failure("tab \(tab.id) closed before it loaded")
             }
             let session = try tab.loadedSession()
-            try await session.cdp.start()
+            try await session.ensureBootstrapped()
             await tab.syncPendingStorageScript()
             if let items = tab.savedSessionStorage, !items.isEmpty, let origin = Tab.webOrigin(of: url) {
                 let source = SavedWorkspacesStore.sessionStorageRestoreScript(items, origin: origin)
-                let reply = try? await session.cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5))
-                session.sessionRestoreScriptID = reply?["identifier"] as? String
+                try? await session.cdp.scripts.set(key: TabSession.sessionRestoreScript, source: source)
             }
             if tab.zoom != 1 { view.zoomLevel = Self.zoomLevel(for: tab.zoom) }
             if url != "about:blank", !url.isEmpty {

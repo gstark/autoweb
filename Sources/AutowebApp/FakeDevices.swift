@@ -19,12 +19,12 @@ extension Browser {
         case "geo set":
             let geo = try GeoLocation.parse(latitude: request.args[0], longitude: request.args[1], accuracy: request.options["accuracy"])
             workspace.geoLocation = geo
-            for session in loadedTabs(workspace) { await applyGeo(geo, to: session) }
+            for session in await loadedTabs(workspace) { await applyGeo(geo, to: session) }
             return Response(ok: true, sections: [.result(Self.describe(geo))])
         case "geo clear":
             let had = workspace.geoLocation != nil
             workspace.geoLocation = nil
-            for session in loadedTabs(workspace) { await applyGeo(nil, to: session) }
+            for session in await loadedTabs(workspace) { await applyGeo(nil, to: session) }
             return Response(ok: true, sections: [.result(had ? "cleared the position of workspace \(workspace.name)" : "workspace \(workspace.name) had no position set")])
         default:
             return Response(ok: true, sections: [.result(workspace.geoLocation.map(Self.describe) ?? "none")])
@@ -50,22 +50,25 @@ extension Browser {
             }
             workspace.fakeMedia = config
             workspace.fakeMediaSource = request.args[0]
-            for session in loadedTabs(workspace) { await applyMedia(config, to: session) }
+            for session in await loadedTabs(workspace) { await applyMedia(config, to: session) }
             return Response(ok: true, sections: [.result(describeMedia(workspace))])
         case "media clear":
             let had = workspace.fakeMedia != nil
             workspace.fakeMedia = nil
             workspace.fakeMediaSource = nil
-            for session in loadedTabs(workspace) { await applyMedia(nil, to: session) }
+            for session in await loadedTabs(workspace) { await applyMedia(nil, to: session) }
             return Response(ok: true, sections: [.result(had ? "removed the fake camera and microphone of workspace \(workspace.name)" : "workspace \(workspace.name) had no fake media")])
         default:
             return Response(ok: true, sections: [.result(describeMedia(workspace))])
         }
     }
 
-    /// The sessions of the workspace's attached tabs. An unloaded tab gets the devices when its DevTools session starts.
-    private func loadedTabs(_ workspace: Workspace) -> [TabSession] {
-        workspace.tabs.compactMap { $0.isAttached ? $0.session : nil }
+    /// The sessions of the workspace's attached tabs, with their DevTools session started so the change sticks. An
+    /// unloaded tab gets the devices when its DevTools session starts.
+    private func loadedTabs(_ workspace: Workspace) async -> [TabSession] {
+        let sessions = workspace.tabs.compactMap { $0.isAttached ? $0.session : nil }
+        for session in sessions { try? await session.cdp.start() }
+        return sessions
     }
 
     private static func describe(_ geo: GeoLocation) -> String {
@@ -84,76 +87,18 @@ extension Browser {
         } else {
             _ = try? await session.cdp.send("Emulation.clearGeolocationOverride", timeout: .seconds(5))
         }
-        let json = geo.map { "{\"latitude\":\($0.latitude),\"longitude\":\($0.longitude),\"accuracy\":\($0.accuracy)}" } ?? "null"
-        await install("geo", source: geo == nil ? nil : Self.geoShim(json), live: Self.geoShim(json), in: session)
+        let shim = GeoLocation.shimScript(for: geo)
+        try? await session.cdp.scripts.set(key: "geo", source: geo == nil ? nil : shim, live: shim)
     }
 
     private func applyMedia(_ config: FakeMediaConfig?, to session: TabSession) async {
         guard let config else {
-            await install("media", source: nil,
-                          live: "(() => typeof window.__autowebSetFakeMedia === 'function' ? (window.__autowebSetFakeMedia(null), 1) : 0)()", in: session)
+            try? await session.cdp.scripts.set(key: "media", source: nil,
+                                               live: "(() => typeof window.__autowebSetFakeMedia === 'function' ? (window.__autowebSetFakeMedia(null), 1) : 0)()")
             return
         }
+        // On a page that has the shim, running it again only swaps the config in.
         let shim = FakeMediaScripts.shimScript(config: config)
-        await install("media", source: shim, live: shim + "\n" + FakeMediaScripts.updateScript(config: config), in: session)
-    }
-
-    /// Replaces the tab's script for `key` with `source` (nil removes it), then runs `live` in the page loaded now.
-    private func install(_ key: String, source: String?, live: String, in session: TabSession) async {
-        if let old = session.deviceScriptIDs.removeValue(forKey: key) {
-            _ = try? await session.cdp.send("Page.removeScriptToEvaluateOnNewDocument", ["identifier": old], timeout: .seconds(5))
-        }
-        if let source, let reply = try? await session.cdp.send("Page.addScriptToEvaluateOnNewDocument", ["source": source], timeout: .seconds(5)),
-           let id = reply["identifier"] as? String {
-            session.deviceScriptIDs[key] = id
-        }
-        _ = try? await session.cdp.send("Runtime.evaluate", ["expression": live], timeout: .seconds(5))
-    }
-
-    /// Answers `navigator.geolocation` from `__autowebGeo` while it is set, and passes to the real API once cleared.
-    /// Running it again only changes the position, and live `watchPosition` callbacks get the new one.
-    static func geoShim(_ json: String) -> String {
-        """
-        (() => {
-          const G = globalThis;
-          const proto = G.Geolocation && G.Geolocation.prototype;
-          if (proto && !G.__autowebSetGeo) {
-            const real = { get: proto.getCurrentPosition, watch: proto.watchPosition, clear: proto.clearWatch };
-            const watches = new Map();
-            let nextID = 1000000;
-            const position = (c) => {
-              const coords = { latitude: c.latitude, longitude: c.longitude, accuracy: c.accuracy,
-                               altitude: null, altitudeAccuracy: null, heading: null, speed: null };
-              coords.toJSON = () => ({ latitude: c.latitude, longitude: c.longitude, accuracy: c.accuracy });
-              const p = { coords, timestamp: Date.now() };
-              p.toJSON = () => ({ coords: coords.toJSON(), timestamp: p.timestamp });
-              return p;
-            };
-            const patch = (name, fn) => Object.defineProperty(proto, name, { configurable: true, writable: true, value: fn });
-            patch('getCurrentPosition', function (ok, err, opts) {
-              const c = G.__autowebGeo;
-              if (!c) return real.get.call(this, ok, err, opts);
-              setTimeout(() => ok(position(c)), 0);
-            });
-            patch('watchPosition', function (ok, err, opts) {
-              const c = G.__autowebGeo;
-              if (!c) return real.watch.call(this, ok, err, opts);
-              const id = nextID++;
-              watches.set(id, ok);
-              setTimeout(() => ok(position(c)), 0);
-              return id;
-            });
-            patch('clearWatch', function (id) {
-              if (watches.delete(id)) return;
-              return real.clear.call(this, id);
-            });
-            Object.defineProperty(G, '__autowebSetGeo', { configurable: true, value: (c) => {
-              G.__autowebGeo = c;
-              if (c) for (const ok of watches.values()) setTimeout(() => ok(position(c)), 0);
-            } });
-          }
-          if (G.__autowebSetGeo) G.__autowebSetGeo(\(json));
-        })();
-        """
+        try? await session.cdp.scripts.set(key: "media", source: shim, live: shim)
     }
 }

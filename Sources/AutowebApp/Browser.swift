@@ -525,7 +525,7 @@ final class Browser {
             guard await tab.waitForLoad(timeout: Self.closeTimeout) != .closed else {
                 throw Failure("tab \(tab.id) closed before it opened")
             }
-            try await tab.loadedSession().cdp.start()
+            try await tab.loadedSession().ensureBootstrapped()
             await tab.syncPendingStorageScript()
             tab.load(url)
             return await pageResponse(tab, in: workspace, request, waitForLoad: true)
@@ -617,7 +617,7 @@ final class Browser {
         try? await passkeys.attach(tab: tab, profileName: workspace.profileName ?? StoredPasskey.ephemeralProfile)
         await applyFakeDevices(workspace, to: session)
         if effectiveConfig(for: workspace).adblock {
-            try? await session.cdp.setAdFilter(adBlocker.filter)
+            try? await session.cdp.fetch.setAdFilter(adBlocker.filter)
         }
     }
 
@@ -954,6 +954,13 @@ extension Browser: TabHost {
         guard let name = tab.workspace?.profileName, let proxy = profiles.config.proxy(for: name),
               let username = proxy.username, let password = proxy.password else { return nil }
         return (username, password)
+    }
+
+    /// What CEF does with the tab's profile: a named profile uses its proxy or goes direct (ProfileStore.apply), and
+    /// an ephemeral one keeps Chrome's default, the Mac's settings.
+    func fetchProxyPolicy(for tab: Tab) -> FetchProxyPolicy {
+        guard let name = tab.workspace?.profileName else { return .system }
+        return profiles.config.proxy(for: name).map { .proxy($0) } ?? .direct
     }
 }
 

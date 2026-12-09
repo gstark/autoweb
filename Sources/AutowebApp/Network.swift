@@ -27,73 +27,6 @@ struct NetworkEntry {
     }
 }
 
-struct NetworkMock {
-    let pattern: String
-    let status: Int?
-    let body: String?
-    let contentType: String?
-    let headers: [(name: String, value: String)]
-    let removeHeaders: [String]
-    private let regex: NSRegularExpression?
-
-    /// Header removal or response-header-only modification intercepts at the Response stage; body/status mocks fulfill
-    /// at Request stage without hitting the origin server.
-    var isResponseStage: Bool {
-        !removeHeaders.isEmpty || (body == nil && status == nil && contentType == nil && !headers.isEmpty)
-    }
-
-    init(pattern: String, status: Int?, body: String?, contentType: String?,
-         headers: [(name: String, value: String)], removeHeaders: [String]) {
-        self.pattern = pattern
-        self.status = status
-        self.body = body
-        self.contentType = contentType
-        self.headers = headers
-        self.removeHeaders = removeHeaders
-        self.regex = Self.compileGlob(pattern)
-    }
-
-    func matches(_ url: String) -> Bool {
-        if let regex {
-            return regex.firstMatch(in: url, range: NSRange(url.startIndex..., in: url)) != nil
-        }
-        return url.contains(pattern)
-    }
-
-    var summary: String {
-        var parts: [String] = []
-        if isResponseStage {
-            if let status { parts.append("status \(status)") }
-            if let contentType { parts.append(contentType) }
-            if !headers.isEmpty { parts.append("+\(headers.count) header(s)") }
-            if !removeHeaders.isEmpty { parts.append("remove \(removeHeaders.joined(separator: ", "))") }
-            if let body { parts.append("\(body.utf8.count) bytes") }
-            return "- \(pattern) [response] => \(parts.joined(separator: ", "))"
-        }
-        parts.append("\(status ?? 200)")
-        if let contentType { parts.append(contentType) }
-        if let body { parts.append("\(body.utf8.count) bytes") }
-        if !headers.isEmpty { parts.append("+\(headers.count) header(s)") }
-        return "- \(pattern) => \(parts.joined(separator: ", "))"
-    }
-
-    private static func compileGlob(_ pattern: String) -> NSRegularExpression? {
-        guard pattern.contains("*") || pattern.contains("?") else { return nil }
-        var regex = ""
-        let anchorStart = pattern.hasPrefix("*") || pattern.contains("://")
-        if anchorStart { regex += "^" }
-        for char in pattern {
-            switch char {
-            case "*": regex += ".*"
-            case "?": regex += "."
-            default: regex += NSRegularExpression.escapedPattern(for: String(char))
-            }
-        }
-        if anchorStart || pattern.hasSuffix("*") { regex += "$" }
-        return try? NSRegularExpression(pattern: regex)
-    }
-}
-
 extension TabSession {
     private static let maxNetworkEntries = 2000
 
@@ -360,11 +293,11 @@ extension Browser {
                 }
                 status = code
             }
-            let headers: [(name: String, value: String)] = try CLIParser.decodeHeaders(request.options["headers"]).map { line in
+            let headers = try CLIParser.decodeHeaders(request.options["headers"]).map { line in
                 guard let colon = line.firstIndex(of: ":") else { throw Failure("--header must be 'Name: Value'") }
                 let name = line[..<colon].trimmingCharacters(in: .whitespaces)
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                return (name, value)
+                return NetworkMock.Header(name: name, value: value)
             }
             let removeHeaders = CLIParser.decodeRemoveHeaders(request.options["remove-headers"])
             let mock = NetworkMock(
@@ -375,18 +308,18 @@ extension Browser {
                 headers: headers,
                 removeHeaders: removeHeaders
             )
-            try await session.cdp.addMock(mock)
+            try await session.cdp.fetch.addMock(mock)
             return Response(ok: true, sections: [.result("mocked \(pattern)")] + (await context(tab, in: workspace)))
 
         case "net mocks":
-            let body = session.cdp.mocks.isEmpty
+            let body = session.cdp.fetch.mocks.isEmpty
                 ? "(no active mocks)"
-                : session.cdp.mocks.map(\.summary).joined(separator: "\n")
+                : session.cdp.fetch.mocks.map(\.summary).joined(separator: "\n")
             return Response(ok: true, sections: [Section("Mocks", body, format: .lines)] + (await context(tab, in: workspace)))
 
         case "net unmock":
             let pattern = request.args.first
-            let removed = try await session.cdp.removeMock(pattern: pattern)
+            let removed = try await session.cdp.fetch.removeMock(pattern: pattern)
             let message: String
             if let pattern {
                 guard removed > 0 else { throw Failure("no active mock matches pattern '\(pattern)'") }

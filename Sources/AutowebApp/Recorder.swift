@@ -156,10 +156,9 @@ final class VideoRecorder {
             loop?.cancel()
             return
         }
-        let reply = try? await session.cdp.send("Page.captureScreenshot", ["format": "jpeg", "quality": 85], timeout: .seconds(5))
+        let jpeg = try? await session.cdp.captureScreenshot(format: "jpeg", quality: 85, timeout: .seconds(5))
         // stop() or cancel() may have run during the call.
-        guard state == .recording, failure == nil, let encoded = reply?["data"] as? String,
-              let jpeg = Data(base64Encoded: encoded) else { return }
+        guard state == .recording, failure == nil, let jpeg else { return }
         let wall = ProcessInfo.processInfo.systemUptime
         // A still picture with a still pointer is idle time: no frame, so the timeline can cut the gap.
         let ringsInFlight = !timeline.rings(at: timeline.videoTime(forWall: wall)).isEmpty
@@ -195,9 +194,7 @@ final class VideoRecorder {
 
     /// Image pixels per CSS pixel: the screenshot is in device pixels, the pointer in CSS pixels.
     private func measureScale(_ session: TabSession, imageSize: CGSize) async {
-        let metrics = try? await session.cdp.send("Page.getLayoutMetrics", timeout: .seconds(2))
-        let viewport = metrics?["cssVisualViewport"] as? JSONObject
-        if let width = (viewport?["clientWidth"] as? NSNumber)?.doubleValue, width > 0 {
+        if let width = try? await session.cdp.layoutMetrics(timeout: .seconds(2)).clientWidth, width > 0 {
             pixelsPerPoint = imageSize.width / width
         } else {
             pixelsPerPoint = session.view.window?.backingScaleFactor ?? 1
