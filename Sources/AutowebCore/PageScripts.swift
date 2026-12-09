@@ -731,4 +731,221 @@ public enum PageScripts {
         })(\(refSeed), \(jsString(framePrefix)))
         """
     }
+
+    // MARK: Input
+
+    /// Runs `body` with `core` in scope and `args` as `a`. The body returns JSON text; the expression awaits it.
+    public static func call(_ body: String, _ args: [String: Any] = [:], refSeed: Int = 0) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: args, options: [.withoutEscapingSlashes])) ?? Data("{}".utf8)
+        return """
+        (async (a, refSeed, framePrefix) => {
+        \(core)
+        \(body)
+        })(\(String(decoding: data, as: UTF8.self)), \(refSeed), "")
+        """
+    }
+
+    /// The element itself, not JSON, for CDP methods that take a remote object (`DOM.setFileInputFiles`).
+    public static func element(_ target: String, refSeed: Int = 0) -> String {
+        """
+        ((target, refSeed, framePrefix) => {
+        \(core)
+        return find(target);
+        })(\(jsString(target)), \(refSeed), "")
+        """
+    }
+
+    /// What an action needs to know about `a.target`. `click` is where a click should land, in the coordinates of the
+    /// topmost window this frame's scripts reach: the element, or for a checkbox styled down to nothing, its label.
+    public static let inspectBody = """
+    const el = find(a.target);
+    const r = rectOf(el);
+    const box = (rect) => ({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+    let click = box(r), byLabel = false;
+    if ((r.width < 1 || r.height < 1 || !visible(el)) && el.labels && el.labels.length) {
+      const label = [...el.labels].find(visible);
+      if (label) { click = box(rectOf(label)); byLabel = true; }
+    }
+    const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+    let draggable = false;
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) { if (n.getAttribute('draggable') === 'true') { draggable = true; break; } }
+    return JSON.stringify({
+      tag, type,
+      click,
+      visible: visible(el) || byLabel,
+      disabled: Boolean(el.matches?.(':disabled') || el.getAttribute('aria-disabled') === 'true'),
+      checked: 'checked' in el ? Boolean(el.checked) : el.getAttribute('aria-checked') === 'true',
+      draggable,
+    });
+    """
+
+    /// Brings `a.target` to the middle of the view when any of it is outside, in every scrolling box around it.
+    public static let revealBody = """
+    const el = find(a.target);
+    const r = el.getBoundingClientRect(), view = el.ownerDocument.defaultView;
+    const whole = r.top >= 0 && r.left >= 0 && r.bottom <= view.innerHeight && r.right <= view.innerWidth;
+    if (!whole) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    return JSON.stringify(!whole);
+    """
+
+    /// What would get a click at (`a.x`, `a.y`), in the coordinates `inspectBody` gives: null when it is `a.target`,
+    /// something inside it, or its own label.
+    public static let hitBody = """
+    const el = find(a.target);
+    const r = rectOf(el), local = r.local;
+    const x = a.x - (r.x - local.left), y = a.y - (r.y - local.top);
+    let hit = el.ownerDocument.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    if (!hit) return JSON.stringify({ covered: 'nothing: the point is outside the page' });
+    const inside = (outer, node) => {
+      for (let n = node; n; n = n.parentNode || n.host) { if (n === outer) return true; }
+      return false;
+    };
+    // A click on the target's own label reaches the target, as a click on a styled checkbox's label does.
+    const hitLabel = hit.closest?.('label');
+    const ownLabel = hitLabel && (hitLabel.control === el || inside(hitLabel, el));
+    if (inside(el, hit) || ownLabel || (el.tagName === 'LABEL' && el.control && inside(el.control, hit))) return JSON.stringify({ covered: null });
+    const role = roleOf(hit) || hit.tagName.toLowerCase();
+    const id = hit.id ? `#${hit.id}` : '';
+    const name = nameOf(hit) || clean(hit.innerText).slice(0, 40);
+    return JSON.stringify({ covered: `${role}${id}${name ? ' ' + JSON.stringify(name) : ''}` + (W.ids.has(hit) ? ` [ref=${refOf(hit)}]` : '') });
+    """
+
+    /// Focuses `a.target` and selects what it holds, so typing replaces it. `kind` says how fill must set it.
+    public static let focusBody = """
+    const el = find(a.target);
+    const tag = el.tagName, type = (el.getAttribute('type') || 'text').toLowerCase();
+    let kind = 'other';
+    if (tag === 'SELECT') kind = 'select';
+    else if (tag === 'TEXTAREA') kind = 'text';
+    else if (tag === 'INPUT') {
+      if (['checkbox', 'radio'].includes(type)) kind = 'checkbox';
+      else if (type === 'file') kind = 'file';
+      else if (['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'].includes(type)) kind = 'value';
+      else if (['button', 'submit', 'reset', 'image', 'hidden'].includes(type)) kind = 'other';
+      else kind = 'text';
+    } else if (el.isContentEditable) kind = 'editable';
+    if (kind === 'text' || kind === 'editable') {
+      el.focus();
+      if (kind === 'text') { try { el.select(); } catch {} }
+      else {
+        const range = el.ownerDocument.createRange();
+        range.selectNodeContents(el);
+        const selection = el.ownerDocument.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    }
+    const current = kind === 'editable' ? el.textContent : ('value' in el ? String(el.value) : '');
+    return JSON.stringify({ kind, type, empty: current === '' });
+    """
+
+    /// Sets `a.value` the way the page's own framework sees a person's edit: through the prototype's setter, then
+    /// input and change. A date, color or range input has no keyboard path that works the same in every locale.
+    public static let setValueBody = """
+    const el = find(a.target);
+    const proto = Object.getPrototypeOf(el);
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    el.focus();
+    if (setter) setter.call(el, a.value); else el.value = a.value;
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    if (String(el.value) !== String(a.value)) throw new Error(`${a.target} did not take ${JSON.stringify(a.value)}; it holds ${JSON.stringify(String(el.value))}`);
+    return JSON.stringify(String(el.value));
+    """
+
+    /// Chooses the options of a `<select>` whose value or label is each of `a.values` (exact first, then any case).
+    public static let selectBody = """
+    const el = find(a.target);
+    if (el.tagName !== 'SELECT') throw new Error(`${a.target} is a ${el.tagName.toLowerCase()}, not a <select>; use fill or click`);
+    const options = [...el.options];
+    const picked = a.values.map(value => {
+      const want = String(value), low = want.toLowerCase();
+      const option = options.find(o => o.value === want) || options.find(o => clean(o.label) === want)
+        || options.find(o => clean(o.label).toLowerCase() === low) || options.find(o => o.value.toLowerCase() === low);
+      if (!option) throw new Error(`${a.target} has no option ${JSON.stringify(want)}; its options are ${options.slice(0, 20).map(o => JSON.stringify(clean(o.label))).join(', ')}`);
+      if (option.disabled) throw new Error(`option ${JSON.stringify(want)} of ${a.target} is disabled`);
+      return option;
+    });
+    if (picked.length > 1 && !el.multiple) throw new Error(`${a.target} takes one choice, not ${picked.length}`);
+    el.focus();
+    for (const option of options) option.selected = picked.includes(option);
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return JSON.stringify(picked.map(o => clean(o.label)));
+    """
+
+    /// Marks a field as holding a secret, so snapshots show its value as <hidden>.
+    public static let markSecretBody = """
+    const el = find(a.target);
+    (W.secrets || (W.secrets = new WeakSet())).add(el);
+    return 'true';
+    """
+
+    /// Outlines `a.target` for about two seconds. The outline takes no clicks and has no role, so snapshots and
+    /// the occlusion check never see it.
+    public static let highlightBody = """
+    const el = find(a.target);
+    const doc = el.ownerDocument, r = el.getBoundingClientRect();
+    const box = doc.createElement('div');
+    box.setAttribute('aria-hidden', 'true');
+    box.style.cssText = `position:fixed;left:${r.left - 3}px;top:${r.top - 3}px;width:${r.width + 2}px;height:${r.height + 2}px;` +
+      'border:2px solid #ff3d7f;border-radius:4px;background:rgba(255,61,127,0.12);pointer-events:none;z-index:2147483647;' +
+      'box-shadow:0 0 0 4px rgba(255,61,127,0.25);transition:opacity 0.4s';
+    (doc.body || doc.documentElement).appendChild(box);
+    setTimeout(() => { box.style.opacity = '0'; }, 1600);
+    setTimeout(() => box.remove(), 2000);
+    return JSON.stringify(true);
+    """
+
+    /// Notes whether a drop event happens in this document from now on.
+    public static let watchDropBody = """
+    W.dropped = false;
+    document.addEventListener('drop', () => { W.dropped = true; }, { capture: true, once: true });
+    return 'true';
+    """
+
+    public static let droppedBody = "return JSON.stringify(Boolean(W.dropped));"
+
+    /// HTML5 drag and drop as DOM events, for a draggable source the pointer drag did not drop.
+    public static let html5DragBody = """
+    const from = find(a.from), to = find(a.to);
+    const data = new DataTransfer();
+    const at = (el) => { const r = el.getBoundingClientRect(); return { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }; };
+    const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, dataTransfer: data, ...at(el) }));
+    fire(from, 'dragstart');
+    fire(to, 'dragenter');
+    fire(to, 'dragover');
+    const dropped = !fire(to, 'drop');
+    fire(from, 'dragend');
+    return JSON.stringify(dropped);
+    """
+
+    /// Whether the page's text shows `a.text`.
+    public static let hasTextBody = """
+    const body = document.body;
+    return JSON.stringify(Boolean(body && (body.innerText || '').includes(a.text)));
+    """
+
+    /// The document's load state and how many resources it has fetched, for a quiet-network check.
+    public static let loadStateBody = """
+    return JSON.stringify({ ready: document.readyState, resources: performance.getEntriesByType('resource').length });
+    """
+
+    /// The current document's bytes as base64, for a PDF Chrome shows inline instead of downloading.
+    public static let documentBytesBody = """
+    const response = await fetch(location.href, { credentials: 'include' });
+    const blob = await response.blob();
+    const encoded = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+    return JSON.stringify({ type: document.contentType, data: encoded });
+    """
 }

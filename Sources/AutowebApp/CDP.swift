@@ -33,6 +33,14 @@ final class CDP {
     private var pageTarget: String?
     /// `Authorization` values by origin, added to the tab's requests there and nowhere else.
     private var authorizations: [String: String] = [:]
+    /// Calls to the page's own session that wait for an answer, so a JavaScript dialog can end them.
+    private var inflight: [ObjectIdentifier: Once] = [:]
+    /// A JavaScript dialog holds the page: the renderer answers nothing until it closes, so calls fail at once.
+    var blockedByDialog = false
+    /// Focus emulation is on for this DevTools session (Input.swift).
+    var inputReady = false
+    /// The drag data Chrome handed over instead of starting a drag of its own (Input.setInterceptDrags).
+    var interceptedDrag: JSONObject?
 
     private struct Child {
         /// Runtime.enable in the child session; frame lookups wait for it.
@@ -64,6 +72,8 @@ final class CDP {
         started = nil
         contexts = [:]
         pageSession = nil
+        inputReady = false
+        interceptedDrag = nil
         authorizations = [:]
         for session in Array(children.keys) { dropChild(session, reason: reason) }
     }
@@ -72,9 +82,16 @@ final class CDP {
 
     /// Sends one method to the page, or into a child session, and returns its result.
     func send(_ method: String, _ params: JSONObject = [:], session: String = "", timeout: Duration = .seconds(30)) async throws -> JSONObject {
+        // The browser process answers Fetch and Target itself; a request held for its Authorization header must
+        // still go on.
+        if blockedByDialog, !method.hasPrefix("Fetch."), !method.hasPrefix("Target.") { throw DialogOpened() }
         let json = try Self.encode(params)
+        var key: ObjectIdentifier?
+        defer { if let key { inflight[key] = nil } }
         let text: String = try await withCheckedThrowingContinuation { continuation in
             let once = Once(continuation)
+            key = ObjectIdentifier(once)
+            inflight[key!] = once
             once.timer = Task { @MainActor in
                 try? await Task.sleep(for: timeout)
                 guard !Task.isCancelled else { return }
@@ -136,6 +153,34 @@ final class CDP {
             return String(decoding: data, as: UTF8.self)
         }
         return "undefined"
+    }
+
+    /// Every call waiting on the page fails with `error`: a JavaScript dialog opened, and the page answers none of
+    /// them until it closes.
+    func interrupt(_ error: Error) {
+        let all = Array(inflight.values) + waiting.values.flatMap(\.values)
+        inflight = [:]
+        waiting = waiting.mapValues { _ in [:] }
+        for once in all { once.fail(error) }
+    }
+
+    /// Runs `expression` and keeps its value in the page as a remote object, for methods that take an `objectId`.
+    /// The caller releases it.
+    func remoteObject(_ expression: String, in frame: FrameHandle? = nil) async throws -> (id: String, session: String) {
+        var params: JSONObject = ["expression": expression, "returnByValue": false]
+        var session = ""
+        if let frame {
+            guard let context = contexts[frame.session]?[frame.frameID] else { throw Failure("the frame is gone") }
+            session = frame.session
+            params["contextId"] = context
+        }
+        let reply = try await send("Runtime.evaluate", params, session: session)
+        if let details = reply["exceptionDetails"] as? JSONObject {
+            let text = ((details["exception"] as? JSONObject)?["description"] as? String) ?? (details["text"] as? String) ?? "the script threw"
+            throw Failure(text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? text)
+        }
+        guard let id = (reply["result"] as? JSONObject)?["objectId"] as? String else { throw Failure("the script returned no element") }
+        return (id, session)
     }
 
     /// Sends a method that Chrome answers inside the very call that sends it, such as Page.getNavigationHistory.
@@ -219,6 +264,8 @@ final class CDP {
             contexts[session] = contexts[session]?.filter { $0.value != id }
         case "Runtime.executionContextsCleared":
             contexts[session] = [:]
+        case "Input.dragIntercepted":
+            interceptedDrag = params["data"] as? JSONObject
         case "Target.attachedToTarget" where session.isEmpty:
             guard let child = params["sessionId"] as? String, let info = params["targetInfo"] as? JSONObject else { return }
             if info["type"] as? String == "page", let target = info["targetId"] as? String, target == pageTarget {

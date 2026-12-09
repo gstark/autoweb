@@ -1,4 +1,5 @@
 import AppKit
+import AutowebCore
 import CEFBridge
 import Observation
 
@@ -77,6 +78,9 @@ final class Workspace {
 
     /// When an agent command last sent input to a page. Input can open a popup just after the command returns.
     @ObservationIgnored var lastAgentInputAt = Date.distantPast
+    /// The `download` command waiting for a file. On the workspace, not a tab: a link with target=_blank downloads
+    /// in the popup it opens.
+    @ObservationIgnored var download: DownloadWait?
 
     init(name: String, profileName: String?, profile: AWProfile) {
         self.name = name
@@ -130,6 +134,8 @@ enum LoadOutcome: Equatable {
     case finished
     case failed(code: Int, text: String)
     case closed
+    /// A JavaScript dialog opened and holds the page; the load goes on once it is answered.
+    case dialog
 }
 
 /// One browser. Its page state mirrors CEF's callbacks; commands wait on its attach, load and close signals.
@@ -168,6 +174,16 @@ final class Tab {
     @ObservationIgnored let closed = Signal<Void>()
     /// Fires when the person answers the ask bar, or with false when the tab closes first.
     @ObservationIgnored let askAnswered = Signal<Bool>()
+    /// The agent's pointer in viewport coordinates; nil until the first move, which comes in from an edge.
+    @ObservationIgnored var pointer: CGPoint?
+    @ObservationIgnored var motion = Motion()
+    /// Mouse buttons and modifier keys the agent holds down (mouse down, key down), as CDP's bit masks.
+    @ObservationIgnored var heldButtons = 0
+    @ObservationIgnored var heldModifiers = 0
+    /// The JavaScript dialog the page waits on, until `dialog accept` or `dialog dismiss`.
+    @ObservationIgnored var dialog: PendingDialog?
+    /// Files for the page's next file chooser (`upload` on a button that opens one).
+    @ObservationIgnored var uploadFiles: [String]?
     /// Set once loading starts, so a waiter is answered by the end of a load and not by an earlier idle state.
     @ObservationIgnored private var sawLoadingStart = false
     @ObservationIgnored private var loadFailure: LoadOutcome?
@@ -302,6 +318,10 @@ final class Tab {
             askAnswered.fire(false)
         }
         cancelLogin()
+        // CEF waits on the dialog's callback even while the browser closes.
+        dialog?.resolve(accept: dialog?.type == .beforeUnload, text: nil)
+        dialog = nil
+        cdp.blockedByDialog = false
         cdp.reset("tab \(id) closed")
         // Every command waiting on this tab returns now instead of at its timeout.
         attached.fire(false)
@@ -413,6 +433,27 @@ private final class TabDelegate: NSObject, AWBrowserViewDelegate {
 
     func browserViewDidDetachDevTools(_ view: AWBrowserView) {
         _ = onTab { $0.devToolsDetached() }
+    }
+
+    func browserView(_ view: AWBrowserView, handleJSDialogOf type: AWJSDialogType, originURL: String, message: String,
+                     defaultPrompt: String, completion: @escaping AWJSDialogCompletion) -> Bool {
+        // Without a tab, CEFBridge dismisses it; no native dialog ever shows.
+        onTab { $0.openDialog(type: type, message: message, defaultPrompt: defaultPrompt, completion: completion) } ?? false
+    }
+
+    func browserView(_ view: AWBrowserView, handleFileDialogMode mode: Int, title: String, acceptFilters filters: [String],
+                     completion: @escaping AWFileDialogCompletion) -> Bool {
+        onTab { $0.fileChooser(completion: completion) } ?? false
+    }
+
+    func browserView(_ view: AWBrowserView, destinationPathForDownloadID downloadID: UInt32, url: String, suggestedName: String,
+                     mimeType: String, totalBytes: Int64) -> String? {
+        onTab { $0.downloadDestination(id: downloadID, url: url, suggestedName: suggestedName) }
+    }
+
+    func browserView(_ view: AWBrowserView, downloadDidUpdate downloadID: UInt32, fullPath: String, receivedBytes: Int64,
+                     totalBytes: Int64, isComplete: Bool, isCanceled: Bool) {
+        _ = onTab { $0.downloadUpdated(id: downloadID, path: fullPath, bytes: receivedBytes, complete: isComplete, canceled: isCanceled) }
     }
 
     func browserView(_ view: AWBrowserView, handleAuthForHost host: String, port: Int, realm: String, scheme: String,

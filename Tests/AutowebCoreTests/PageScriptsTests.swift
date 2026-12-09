@@ -287,3 +287,27 @@ private func evalJSON(_ context: JSContext, _ script: String) throws -> [String:
     #expect(context.evaluateScript(PageScripts.defuddleLoader(stubDefuddle))?.toBool() == true)
     #expect(context.evaluateScript("window.__loadCount")?.toInt32() == 1)
 }
+
+// MARK: - Input scripts
+
+/// Each input body shares a scope with `core`, so a name declared twice is a SyntaxError before anything runs.
+@Test func inputScriptsParse() throws {
+    let bodies = [
+        PageScripts.inspectBody, PageScripts.revealBody, PageScripts.hitBody, PageScripts.focusBody, PageScripts.setValueBody,
+        PageScripts.selectBody, PageScripts.markSecretBody, PageScripts.highlightBody, PageScripts.watchDropBody,
+        PageScripts.droppedBody, PageScripts.html5DragBody, PageScripts.hasTextBody, PageScripts.loadStateBody,
+        PageScripts.documentBytesBody,
+    ]
+    for source in bodies.map({ PageScripts.call($0, ["target": "e1"]) }) + [PageScripts.element("e1")] {
+        let context = try #require(JSContext())
+        // Compiled, not run: the page globals (document, window) are not here.
+        context.evaluateScript("new Function(\(PageScripts.jsString("return " + source)))")
+        #expect(context.exception == nil, "\(context.exception?.toString() ?? "") in \(source.prefix(200))")
+    }
+}
+
+@Test func callPassesArgumentsAsJSON() {
+    let script = PageScripts.call("return a;", ["values": ["a\"b"]], refSeed: 7)
+    #expect(script.contains(##"{"values":["a\"b"]}"##))
+    #expect(script.hasSuffix(", 7, \"\")"))
+}

@@ -204,7 +204,7 @@ extension Browser {
     }
 
     /// Runs a page script in a frame. A ref whose frame has gone (it navigated or was removed) reads as a stale ref.
-    private func run(_ tab: Tab, _ script: String, in frame: FrameHandle?, ref: String?, timeout: Duration = .seconds(30)) async throws -> String {
+    func run(_ tab: Tab, _ script: String, in frame: FrameHandle?, ref: String?, timeout: Duration = .seconds(30)) async throws -> String {
         do {
             return try await tab.cdp.evaluate(script, in: frame, timeout: timeout)
         } catch let failure as Failure where frame != nil && failure.description == "the frame is gone" {

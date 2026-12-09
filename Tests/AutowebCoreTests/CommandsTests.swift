@@ -242,3 +242,31 @@ private func error(_ argv: String...) -> String? {
     #expect(error("eval") == "usage: autoweb eval <script> [target]")
     #expect(error("eval", "a", "b", "c") == "usage: autoweb eval <script> [target]")
 }
+
+@Test func forceGoesOnTargetedActions() throws {
+    for verb in ["click", "check", "uncheck", "hover"] {
+        #expect(try run(verb, "e3", "--force").options == ["force": ""])
+    }
+    #expect(try run("drag", "e1", "e2", "--force").options == ["force": ""])
+    #expect(try run("select", "e1", "a", "b", "--force").options == ["force": ""])
+    let fill = try run("fill", "e3", "x", "--force", "--submit")
+    #expect(fill.options == ["force": "", "submit": ""])
+    #expect(error("type", "x", "--force") == "type does not take --force; run autoweb help type")
+    #expect(error("press", "Enter", "--force") == "press does not take --force; run autoweb help press")
+}
+
+@Test func enabledGoesOnWait() throws {
+    let wait = try run("wait", "e3", "--enabled", "--timeout", "5")
+    #expect(wait.options == ["enabled": ""])
+    #expect(wait.timeout == 5)
+    #expect(error("click", "e3", "--enabled") == "click does not take --enabled; run autoweb help click")
+    #expect(try CommandRegistry.help(["wait"]).contains("--enabled"))
+    #expect(try CommandRegistry.help(["click"]).contains("--force"))
+}
+
+@Test func instantTravelsInTheRequest() throws {
+    var invocation = try run("click", "e3")
+    #expect(invocation.request(defaultWorkspace: "w").options["instant"] == nil)
+    invocation.instant = true
+    #expect(invocation.request(defaultWorkspace: "w").options["instant"] == "")
+}

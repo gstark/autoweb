@@ -26,6 +26,9 @@ final class Browser {
     private var deleting: Set<String> = []
     private var activityCount = 0
     private var activity: NSObjectProtocol?
+    /// Each workspace's secrets (fill --secret-cmd, --secret-file), hidden from every reply for as long as it is open:
+    /// a page can show a secret back long after it was filled (a field's value, an eval, an error).
+    private var secrets: [String: Set<String>] = [:]
 
     /// Commands that never wait behind a workspace's queue: they end things or only read the app's state. The close
     /// commands also fail every command still queued for the workspaces they close.
@@ -56,13 +59,21 @@ final class Browser {
         let started = Date()
         beginActivity()
         defer { endActivity() }
-        let response: Response
+        if request.command == "fill", request.options["secret"] != nil, request.args.count == 2 {
+            secrets[request.workspace, default: []].insert(request.args[1])
+        }
+        var response: Response
         if !Self.known.contains(request.command) {
             response = .failure(CommandRegistry.unknownCommand(request.command).description)
         } else if Self.immediate.contains(request.command) {
             response = await execute(request)
         } else {
             response = await enqueue(request)
+        }
+        if let known = secrets[request.workspace], !known.isEmpty {
+            let redactor = SecretRedactor(known)
+            response.sections = redactor.hide(in: response.sections)
+            response.error = response.error.map { redactor.hide(in: $0) }
         }
         log(request, response, started: started)
         return response
@@ -177,6 +188,12 @@ final class Browser {
         }
         do {
             return try await run(request)
+        } catch is DialogOpened {
+            // The command's page call was cut short by a dialog; the reply shows the page and the dialog.
+            guard let workspace = model.workspace(named: key), let tab = workspace.currentTab else {
+                return .failure(DialogOpened().description)
+            }
+            return dialogResponse(tab, in: workspace)
         } catch {
             return .failure("\(error)")
         }
@@ -184,6 +201,7 @@ final class Browser {
 
     private func run(_ request: Request) async throws -> Response {
         let args = request.args
+        if !Self.immediate.contains(request.command) { dismissForgottenDialogs(request) }
         switch request.command {
         case "version":
             return Response(ok: true, sections: [.bare("Autoweb \(Autoweb.version)")])
@@ -201,6 +219,17 @@ final class Browser {
             return try await markdown(request)
         case "eval":
             return try await evaluate(request)
+        case "click", "check", "uncheck", "hover", "drag", "fill", "select", "type", "press", "scroll", "highlight",
+             "mouse move", "mouse down", "mouse up", "mouse click", "mouse wheel", "key down", "key up", "key press":
+            return try await input(request)
+        case "wait":
+            return try await wait(request)
+        case "dialog accept", "dialog dismiss", "dialog status":
+            return try await dialog(request)
+        case "upload":
+            return try await upload(request)
+        case "download":
+            return try await download(request)
         case "tab new":
             return try await newTab(request)
         case "tab list":
@@ -302,6 +331,7 @@ final class Browser {
     private func closeWorkspaces(_ workspaces: [Workspace]) async {
         for workspace in workspaces {
             model.remove(workspace)
+            secrets[workspace.name] = nil
         }
         let tabs = workspaces.flatMap(\.tabs)
         await withTaskGroup(of: Void.self) { group in
@@ -465,6 +495,8 @@ final class Browser {
             return .failure("could not load \(tab.url): \(text) (\(code))", sections: context(tab, in: workspace))
         case .closed?:
             return .failure("tab \(tab.id) closed while it loaded")
+        case .dialog?:
+            return dialogResponse(tab, in: workspace, answer: answer)
         case nil:
             let note = "the page was still loading after \(loadSeconds(request)) s"
             return Response(ok: true, sections: answer + context(tab, in: workspace, note: note))

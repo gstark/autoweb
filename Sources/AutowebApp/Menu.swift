@@ -5,7 +5,7 @@ import AppKit
 @MainActor
 enum MainMenu {
     static func install(for main: MainWindow) {
-        let bar = NSMenu()
+        let bar = MenuBar()
 
         let app = submenu(bar, "Autoweb")
         app.addItem(withTitle: "About Autoweb", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
@@ -58,6 +58,14 @@ enum MainMenu {
 
         NSApp.mainMenu = bar
         NSApp.windowsMenu = window
+    }
+
+    /// Drops the keys agents send, which Chrome hands back when the page leaves them alone (AgentKeys).
+    private final class MenuBar: NSMenu {
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            // AppKit calls menus on the main thread.
+            MainActor.assumeIsolated { AgentKeys.owns } || super.performKeyEquivalent(with: event)
+        }
     }
 
     private static func submenu(_ bar: NSMenu, _ title: String) -> NSMenu {

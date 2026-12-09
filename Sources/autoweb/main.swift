@@ -21,6 +21,8 @@ case .help(let topic):
 case .run(let run):
     invocation = run
 }
+// For a session of runs that should all skip human pacing, without --instant on each.
+if env["AUTOWEB_INSTANT"] == "1" { invocation.instant = true }
 
 let paths = Autoweb.paths
 let socket = paths.socket
