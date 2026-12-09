@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 guard CommandLine.arguments.count == 4 else {
-    fputs("usage: selftest <app path> <test page path> <extension dir>  (SUITE=focus|profiles|extensions|playwright|runtime runs one suite)\n", stderr)
+    fputs("usage: selftest <app path> <test page path> <extension dir>  (SUITE=focus|profiles|extensions|playwright|runtime|ui runs one suite)\n", stderr)
     exit(2)
 }
 
@@ -11,8 +11,8 @@ let testPagePath = URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFi
 let extensionPath = URL(fileURLWithPath: CommandLine.arguments[3]).standardizedFileURL.path
 let appID = appBundleID(appPath: appPath)
 let suite = ProcessInfo.processInfo.environment["SUITE"] ?? ""
-guard ["", "focus", "profiles", "extensions", "playwright", "runtime"].contains(suite) else {
-    fputs("selftest: SUITE must be focus, profiles, extensions, playwright or runtime, not '\(suite)'\n", stderr)
+guard ["", "focus", "profiles", "extensions", "playwright", "runtime", "ui"].contains(suite) else {
+    fputs("selftest: SUITE must be focus, profiles, extensions, playwright, runtime or ui, not '\(suite)'\n", stderr)
     exit(2)
 }
 
@@ -40,6 +40,9 @@ if suite == "" || suite == "playwright" {
 }
 if suite == "" || suite == "runtime" {
     runRuntimeSuite(appPath: appPath, appID: appID)
+}
+if suite == "" || suite == "ui" {
+    runUISuite(appPath: appPath, appID: appID)
 }
 
 print("SUMMARY: \(passedCount) passed, \(failedCount) failed")

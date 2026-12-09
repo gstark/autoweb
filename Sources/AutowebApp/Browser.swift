@@ -6,8 +6,10 @@ import Darwin
 /// Runs the CLI's requests against the model. Every method runs on the main actor, where CEF calls back too.
 @MainActor
 final class Browser {
-    let model = BrowserModel()
+    let model: BrowserModel
     private let window: NSWindow
+    /// Holds every tab's view, stacked: MainWindow's content area, or the plain window's content view.
+    private let tabContainer: NSView
     private let profiles: ProfileStore
     private let logsFolder: URL
     private var nextTabID = 1
@@ -39,8 +41,10 @@ final class Browser {
     static let closeTimeout: Duration = .seconds(5)
     static let profileReleaseDelay: Duration = .seconds(2)
 
-    init(window: NSWindow, profiles: ProfileStore, logsFolder: URL) {
+    init(model: BrowserModel, window: NSWindow, tabContainer: NSView, profiles: ProfileStore, logsFolder: URL) {
+        self.model = model
         self.window = window
+        self.tabContainer = tabContainer
         self.profiles = profiles
         self.logsFolder = logsFolder
     }
@@ -75,7 +79,11 @@ final class Browser {
             if let reason = turn.gaveUp { return .failure(reason) }
             turn.started = true
             self.running[key] = (request.command, Date())
-            defer { self.running[key] = nil }
+            self.model.workspace(named: key)?.isWorking = true
+            defer {
+                self.running[key] = nil
+                self.model.workspace(named: key)?.isWorking = false
+            }
             return await self.execute(request)
         }
         queues[key] = work
@@ -242,9 +250,15 @@ final class Browser {
         if let profile = request.profile, deleting.contains(profile) {
             throw Failure("profile \(profile) is being deleted; open it again once autoweb profile delete returns")
         }
-        try Self.checkWorkspaceName(request.workspace)
-        let profile = try request.profile.map(profiles.named) ?? AWProfile.ephemeral()
-        let workspace = Workspace(name: request.workspace, profileName: request.profile, profile: profile)
+        return try createWorkspace(name: request.workspace, profileName: request.profile)
+    }
+
+    private func createWorkspace(name: String, profileName: String?) throws -> Workspace {
+        try Self.checkWorkspaceName(name)
+        let profile = try profileName.map(profiles.named) ?? AWProfile.ephemeral()
+        let workspace = Workspace(name: name, profileName: profileName, profile: profile)
+        // A command that opens its workspace is already running on it.
+        workspace.isWorking = running[name] != nil
         model.add(workspace)
         return workspace
     }
@@ -356,10 +370,10 @@ final class Browser {
     }
 
     private func makeTab(in workspace: Workspace, url: String) -> Tab {
-        let content = window.contentView!
-        let view = AWBrowserView(frame: content.bounds, url: url, profile: workspace.profile)
+        // A closed workspace gets no new tabs; should one slip through, it must never fall back to CEF's global context.
+        let view = AWBrowserView(frame: tabContainer.bounds, url: url, profile: workspace.profile ?? AWProfile.ephemeral())
         // CreateBrowser only posted the creation, so the view is in the window before CEF attaches to it.
-        content.addSubview(view)
+        tabContainer.addSubview(view)
         let tab = add(view, url: url, to: workspace, after: nil)
         tab.beginLoadWait()
         return tab
@@ -418,10 +432,9 @@ final class Browser {
     /// only while an agent command runs for the workspace or just sent input; a person's click shows it without
     /// moving the agent. A popup without a gesture (an ad, a pop-under, a script on load) never opens.
     private func popup(from opener: Tab, url: String, userGesture: Bool) -> AWBrowserView? {
-        guard userGesture, let workspace = opener.workspace, model.workspace(named: workspace.name) === workspace,
-              let content = window.contentView else { return nil }
-        let view = AWBrowserView(forPopupWithFrame: content.bounds)
-        content.addSubview(view)
+        guard userGesture, let workspace = opener.workspace, model.workspace(named: workspace.name) === workspace else { return nil }
+        let view = AWBrowserView(forPopupWithFrame: tabContainer.bounds)
+        tabContainer.addSubview(view)
         let tab = add(view, url: url, to: workspace, after: opener)
         let byAgent = (activeCommands[workspace.name] ?? 0) > 0
             || Date().timeIntervalSince(workspace.lastAgentInputAt) < Workspace.agentInputGrace
@@ -482,6 +495,60 @@ final class Browser {
         }
         display(tab)
         return Response(ok: true, sections: [.bare("showing workspace \(workspace.name)"), pageSection(tab), tabsSection(workspace)])
+    }
+
+    // MARK: Person actions
+
+    // From the window's sidebar, menus and palette. They skip the workspaces' queues, so a click never waits behind a
+    // long agent command, and they leave each workspace's current tab, the one its agent drives, where it was.
+
+    func personShow(_ id: Int) {
+        guard let tab = model.tab(id: id) else { return }
+        display(tab)
+    }
+
+    /// A tab in `workspace`, or in a new ephemeral workspace when none is open. It becomes the workspace's current tab
+    /// only when the workspace had none.
+    @discardableResult
+    func personNewTab(in workspace: Workspace?, url: String) -> Tab? {
+        let target: Workspace
+        if let workspace, model.workspace(named: workspace.name) === workspace {
+            target = workspace
+        } else if let last = model.workspaces.last {
+            target = last
+        } else {
+            let taken = Set(model.workspaces.map(\.name))
+            guard let name = (1...).lazy.map({ "workspace-\($0)" }).first(where: { !taken.contains($0) }),
+                  let created = try? createWorkspace(name: name, profileName: nil) else { return nil }
+            target = created
+        }
+        let tab = makeTab(in: target, url: url)
+        if target.currentTabID == nil { target.currentTabID = tab.id }
+        display(tab)
+        return tab
+    }
+
+    func personNewWorkspace(name: String, profile: String?) throws {
+        if let profile {
+            try ProfileStore.checkName(profile)
+            if deleting.contains(profile) { throw Failure("profile \(profile) is being deleted") }
+        }
+        guard model.workspace(named: name) == nil else { throw Failure("workspace \(name) is already open") }
+        let workspace = try createWorkspace(name: name, profileName: profile)
+        personNewTab(in: workspace, url: "about:blank")
+    }
+
+    func personLoad(_ url: String, in tab: Tab) {
+        tab.load(url)
+        display(tab)
+    }
+
+    func personClose(_ tab: Tab) {
+        Task { await closeTab(tab) }
+    }
+
+    func personCloseWorkspace(_ workspace: Workspace) {
+        Task { _ = await closeWorkspace(named: workspace.name) }
     }
 
     // MARK: Profiles

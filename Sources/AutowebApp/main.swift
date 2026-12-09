@@ -60,20 +60,29 @@ guard AWCEFRuntime.start(
 }
 let profiles = ProfileStore(cacheRoot: cefRoot, config: ConfigStore(file: Autoweb.paths.configFile))
 
-let window = NSWindow(
-    contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
-    styleMask: [.titled, .closable, .miniaturizable, .resizable],
-    backing: .buffered,
-    defer: false)
-window.title = "Autoweb"
-// Swift holds the window; AppKit must not release it a second time on close.
-window.isReleasedWhenClosed = false
-window.center()
+// The CDP and extension selftests drive a fixed example.com browser through TestControl in a plain window whose
+// content is that browser alone. Every other launch, test builds included, gets the full window, starts empty and
+// leaves its tabs to the CLI and the person.
+let isSpike = isTestBundle && (cdpPort > 0 || testExtensionPath != nil)
+let model = MainActor.assumeIsolated { BrowserModel() }
+let mainWindow: MainWindow? = isSpike ? nil : MainActor.assumeIsolated {
+    MainWindow(model: model, frameKey: MainWindow.frameKey(root: resolvedRoot))
+}
+let window: NSWindow = mainWindow?.window ?? {
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered,
+        defer: false)
+    window.title = "Autoweb"
+    // Swift holds the window; AppKit must not release it a second time on close.
+    window.isReleasedWhenClosed = false
+    window.center()
+    return window
+}()
 
-// The CDP and extension selftests drive a fixed example.com browser through TestControl. Every other launch, test
-// builds included, starts empty and leaves its tabs to the CLI.
 let testControl: TestControl? = {
-    guard isTestBundle, cdpPort > 0 || testExtensionPath != nil else { return nil }
+    guard isSpike else { return nil }
     // The main browser uses CEF's global context.
     let mainView = AWBrowserView(frame: window.contentView!.bounds, url: "https://example.com", profile: nil)
     window.contentView!.addSubview(mainView)
@@ -83,7 +92,15 @@ let testControl: TestControl? = {
 
 // Top-level code runs on the main thread, but Swift does not treat it as the main actor.
 let browser = MainActor.assumeIsolated {
-    Browser(window: window, profiles: profiles, logsFolder: Autoweb.paths.logsFolder)
+    Browser(model: model, window: window, tabContainer: mainWindow?.tabContainer ?? window.contentView!,
+            profiles: profiles, logsFolder: Autoweb.paths.logsFolder)
+}
+MainActor.assumeIsolated {
+    if let mainWindow {
+        mainWindow.browser = browser
+        MainMenu.install(for: mainWindow)
+        appDelegate.onReopen = { mainWindow.showForPerson(nil) }
+    }
 }
 // orderBack shows the window without making it key or activating the app, so the person keeps their focus.
 window.orderBack(nil)

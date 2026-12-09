@@ -8,6 +8,8 @@ import Observation
 final class BrowserModel {
     var workspaces: [Workspace] = []
     private(set) var displayedTabID: Int?
+    /// Tab IDs, the most recently displayed first, for the ⌃⇥ switcher. Closed tabs drop out in `recentTabs`.
+    private(set) var mruTabIDs: [Int] = []
 
     /// Called after the displayed tab changes, with the new ID.
     @ObservationIgnored var onDisplay: ((Int?) -> Void)?
@@ -26,9 +28,22 @@ final class BrowserModel {
 
     var displayedTab: Tab? { displayedTabID.flatMap(tab(id:)) }
 
+    /// Open tabs, the most recently displayed first; tabs never displayed come last, in sidebar order.
+    var recentTabs: [Tab] {
+        let tabs = allTabs
+        let byID = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
+        let seen = mruTabIDs.compactMap { byID[$0] }
+        let seenIDs = Set(seen.map(\.id))
+        return seen + tabs.filter { !seenIDs.contains($0.id) }
+    }
+
     func display(_ id: Int?) {
         guard displayedTabID != id else { return }
         displayedTabID = id
+        if let id {
+            let open = Set(allTabs.map(\.id))
+            mruTabIDs = [id] + mruTabIDs.filter { $0 != id && open.contains($0) }
+        }
         onDisplay?(id)
     }
 
@@ -39,6 +54,7 @@ final class BrowserModel {
 
     func remove(_ workspace: Workspace) {
         workspaces.removeAll { $0 === workspace }
+        workspace.releaseProfile()
         onWorkspacesChange?()
     }
 }
@@ -50,10 +66,14 @@ final class Workspace {
     /// nil: a fresh in-memory profile that this workspace owns and drops on close. Otherwise a named persistent
     /// profile, shared with every other workspace that names it.
     let profileName: String?
-    @ObservationIgnored let profile: AWProfile
+    /// nil once the workspace closes. The window's views can outlive a closed workspace, and CEF lets go of a named
+    /// profile (and writes it to disk) only after its last reference goes, which `profile delete` waits for.
+    @ObservationIgnored private(set) var profile: AWProfile?
     var tabs: [Tab] = []
     /// The tab the agent's commands act on.
     var currentTabID: Int?
+    /// An agent command runs on this workspace now; the sidebar shows a green dot.
+    var isWorking = false
 
     /// When an agent command last sent input to a page. Input can open a popup just after the command returns.
     @ObservationIgnored var lastAgentInputAt = Date.distantPast
@@ -66,10 +86,43 @@ final class Workspace {
 
     var currentTab: Tab? { currentTabID.flatMap { id in tabs.first { $0.id == id } } }
 
+    func releaseProfile() {
+        profile = nil
+    }
+
     var profileLabel: String { profileName ?? "ephemeral" }
 
     /// How long after an agent's input a popup still counts as the agent's.
     static let agentInputGrace: TimeInterval = 2
+}
+
+/// An HTTP Basic or Digest challenge from a site, answered once from the login bar.
+@MainActor
+final class LoginChallenge {
+    let host: String
+    let port: Int
+    let realm: String
+    let scheme: String
+    private var completion: AWAuthCompletion?
+
+    init(host: String, port: Int, realm: String, scheme: String, completion: @escaping AWAuthCompletion) {
+        (self.host, self.port, self.realm, self.scheme) = (host, port, realm, scheme)
+        self.completion = completion
+    }
+
+    /// `host` or `host:port` when the port is not the scheme's default.
+    var site: String { [0, 80, 443].contains(port) ? host : "\(host):\(port)" }
+
+    func submit(username: String, password: String) {
+        completion?(username, password)
+        completion = nil
+    }
+
+    /// CEF cancels the challenge when both values are nil.
+    func cancel() {
+        completion?(nil, nil)
+        completion = nil
+    }
 }
 
 /// How a page load ended.
@@ -91,12 +144,18 @@ final class Tab {
     var canGoBack = false
     var canGoForward = false
     var isClosed = false
+    /// The agent's question while it waits for the person (the ask bar); nil when nobody waits.
+    private(set) var askMessage: String?
+    /// A site's HTTP login waiting for the person (the login bar).
+    private(set) var loginChallenge: LoginChallenge?
 
     /// The CEF delegate. AWBrowserView holds its delegate weakly, so the tab keeps it alive.
     @ObservationIgnored private var adapter: TabDelegate?
     @ObservationIgnored let attached = Signal<Bool>()
     @ObservationIgnored let loaded = Signal<LoadOutcome>()
     @ObservationIgnored let closed = Signal<Void>()
+    /// Fires when the person answers the ask bar, or with false when the tab closes first.
+    @ObservationIgnored let askAnswered = Signal<Bool>()
     /// Set once loading starts, so a waiter is answered by the end of a load and not by an earlier idle state.
     @ObservationIgnored private var sawLoadingStart = false
     @ObservationIgnored private var loadFailure: LoadOutcome?
@@ -121,6 +180,36 @@ final class Tab {
     }
 
     var isAttached: Bool { view.isAttached }
+
+    /// Shows the ask bar over this tab. Only the model changes: the window stays where it is and nothing takes focus.
+    func ask(_ message: String) {
+        askMessage = message
+    }
+
+    /// The person pressed Done.
+    func completeAsk() {
+        guard askMessage != nil else { return }
+        askMessage = nil
+        askAnswered.fire(true)
+    }
+
+    /// Shows the login bar over this tab. A challenge still open is cancelled, so its completion runs exactly once.
+    func requestLogin(_ challenge: LoginChallenge) {
+        loginChallenge?.cancel()
+        loginChallenge = challenge
+    }
+
+    func submitLogin(username: String, password: String) {
+        let challenge = loginChallenge
+        loginChallenge = nil
+        challenge?.submit(username: username, password: password)
+    }
+
+    func cancelLogin() {
+        let challenge = loginChallenge
+        loginChallenge = nil
+        challenge?.cancel()
+    }
 
     /// Starts a load. Call `waitForLoad` afterwards to learn how it ended.
     func load(_ url: String) {
@@ -181,6 +270,11 @@ final class Tab {
         isClosed = true
         isLoading = false
         view.removeFromSuperview()
+        if askMessage != nil {
+            askMessage = nil
+            askAnswered.fire(false)
+        }
+        cancelLogin()
         // Every command waiting on this tab returns now instead of at its timeout.
         attached.fire(false)
         loaded.fire(.closed)
