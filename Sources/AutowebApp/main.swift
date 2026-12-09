@@ -1,33 +1,40 @@
 import AppKit
+import AutowebCore
 import CEFBridge
+import Darwin
 
 // CEF needs its CefAppProtocol subclass to be the shared application, so it must exist before anything else
 // touches NSApp.
 let app = AWApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
+let appDelegate = AppDelegate()
+app.delegate = appDelegate
 
-let defaultRoot = FileManager.default.homeDirectoryForCurrentUser
-    .appending(path: "Library/Application Support/autoweb")
-let root = ProcessInfo.processInfo.environment["AUTOWEB_ROOT"].flatMap { $0.isEmpty ? nil : URL(filePath: $0) }
-    ?? defaultRoot
+func die(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("autoweb: \(message)\n".utf8))
+    exit(1)
+}
 
-let isTestBundle = Bundle.main.bundleIdentifier?.hasSuffix(".test") == true
+let isTestBundle = Autoweb.isTestBuild(Autoweb.bundleIdentifier)
+let root = Autoweb.root
 
 // A test build sharing the default root would read and write the person's real profile.
-if isTestBundle,
-   root.resolvingSymlinksInPath().standardizedFileURL == defaultRoot.resolvingSymlinksInPath().standardizedFileURL {
-    FileHandle.standardError.write(Data("autoweb: test builds need AUTOWEB_ROOT\n".utf8))
-    exit(1)
+if isTestBundle, Autoweb.isDefaultRoot {
+    die("test builds need AUTOWEB_ROOT")
 }
-
+if let problem = Autoweb.validateRoot(root, isDefault: Autoweb.isDefaultRoot) {
+    die(problem)
+}
 do {
-    try FileManager.default.createDirectory(
-        at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try PrivateFile.createDirectory(root)
 } catch {
-    FileHandle.standardError.write(Data("autoweb: cannot create \(root.path): \(error)\n".utf8))
-    exit(1)
+    die("cannot create \(root.path): \(error)")
 }
+// One instance per root. The CLI waits on this lock while the app starts, so it never launches a second copy. The
+// descriptor stays open, and the lock held, until the process exits.
+guard let ownershipLock = Autoweb.lockOwnership(of: Autoweb.paths.socket) else {
+    die("another Autoweb already runs on \(root.path)")
+}
+Autoweb.markRoot(root)
 
 // Production will expose CDP through its own proxy later, so a raw debugging port must never open outside .test builds.
 let cdpPort: Int32 = isTestBundle
@@ -49,10 +56,9 @@ let testExtensionPath: String? = isTestBundle
     : nil
 guard AWCEFRuntime.start(
     rootCachePath: cefRoot.path, remoteDebuggingPort: cdpPort, unpackedExtensionPath: testExtensionPath) else {
-    FileHandle.standardError.write(Data("autoweb: CEF failed to start\n".utf8))
-    exit(1)
+    die("CEF failed to start")
 }
-let profiles = ProfileStore(cacheRoot: cefRoot)
+let profiles = ProfileStore(cacheRoot: cefRoot, config: ConfigStore(file: Autoweb.paths.configFile))
 
 let window = NSWindow(
     contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
@@ -63,14 +69,32 @@ window.title = "Autoweb"
 // Swift holds the window; AppKit must not release it a second time on close.
 window.isReleasedWhenClosed = false
 window.center()
-// The main browser uses CEF's global context.
-let mainView = AWBrowserView(frame: window.contentView!.bounds, url: "https://example.com", profile: nil)
-window.contentView!.addSubview(mainView)
-mainView.isActive = true
-// Held in a global because the notification center does not retain its observer.
-let testControl = TestControl.start(window: window, mainView: mainView, profiles: profiles)
+
+// The CDP and extension selftests drive a fixed example.com browser through TestControl. Every other launch, test
+// builds included, starts empty and leaves its tabs to the CLI.
+let testControl: TestControl? = {
+    guard isTestBundle, cdpPort > 0 || testExtensionPath != nil else { return nil }
+    // The main browser uses CEF's global context.
+    let mainView = AWBrowserView(frame: window.contentView!.bounds, url: "https://example.com", profile: nil)
+    window.contentView!.addSubview(mainView)
+    mainView.isActive = true
+    return TestControl.start(window: window, mainView: mainView, profiles: profiles)
+}()
+
+// Top-level code runs on the main thread, but Swift does not treat it as the main actor.
+let browser = MainActor.assumeIsolated {
+    Browser(window: window, profiles: profiles, logsFolder: Autoweb.paths.logsFolder)
+}
 // orderBack shows the window without making it key or activating the app, so the person keeps their focus.
 window.orderBack(nil)
+
+do {
+    try SocketServer.serve(path: Autoweb.paths.socket) { request in
+        await browser.handle(request)
+    }
+} catch {
+    die("\(error)")
+}
 
 // autoweb quit, pkill, and logout must close browsers and run CefShutdown instead of killing CEF mid-write.
 signal(SIGTERM, SIG_IGN)
@@ -82,5 +106,8 @@ sigtermSource.resume()
 
 AWCEFRuntime.runMessageLoop()
 sigtermSource.cancel()
+// A CLI that finds no socket file knows at once that nobody serves; the lock goes with the process.
+unlink(Autoweb.paths.socket)
 AWCEFRuntime.shutdown()
+_ = ownershipLock
 FileHandle.standardError.write(Data("autoweb: shutdown\n".utf8))

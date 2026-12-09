@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds build/Autoweb.app: the Swift host, the CEF framework, and the four CEF helper apps, signed inside out.
+# Builds build/Autoweb.app: the Swift host, the autoweb CLI, the CEF framework, and the four CEF helper apps, signed
+# inside out.
 # --test [DIR] builds a throwaway copy in DIR (default /tmp/awtest) with the bundle id com.gstark.autoweb.test,
 # signs it ad hoc, and prints the app path. Run it with AUTOWEB_ROOT set; a test build refuses the default root.
 #   APP=$(scripts/build.sh --test /tmp/aw-x) && open -g -n --env AUTOWEB_ROOT=/tmp/aw-x/root "$APP"
@@ -33,10 +34,13 @@ frameworks=$contents/Frameworks
 framework="$frameworks/Chromium Embedded Framework.framework"
 # A stale helper or framework from an earlier build would keep its old signature and fail verification.
 /bin/rm -rf "$app"
-/bin/mkdir -p "$contents/MacOS" "$frameworks"
+/bin/mkdir -p "$contents/MacOS" "$contents/Helpers" "$frameworks"
 /bin/cp -f Resources/Info.plist "$contents/Info.plist"
 /usr/bin/plutil -replace CFBundleIdentifier -string "$app_id" "$contents/Info.plist"
 /bin/cp -f "$bin/AutowebApp" "$contents/MacOS/Autoweb"
+# The CLI ships inside the app so it finds the bundle it came with (three levels up from its own path). Not in
+# MacOS: macOS volumes ignore case by default, so MacOS/autoweb would overwrite MacOS/Autoweb.
+/bin/cp -f "$bin/autoweb" "$contents/Helpers/autoweb"
 # ditto keeps the framework's symlinks and extended attributes.
 /usr/bin/ditto ".cef/Release/Chromium Embedded Framework.framework" "$framework"
 
@@ -73,6 +77,7 @@ done
 printf %s "$helper_bundles" | while IFS= read -r helper; do
     /usr/bin/codesign --force --sign "$identity" "$helper" >&2
 done
+/usr/bin/codesign --force --sign "$identity" "$contents/Helpers/autoweb" >&2
 /usr/bin/codesign --force --sign "$identity" "$app" >&2
 
 if $test; then echo "$app"; exit; fi

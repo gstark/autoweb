@@ -9,19 +9,28 @@ final class TestHTTPServer: @unchecked Sendable {
 
     private let queue: DispatchQueue
     private let listener: NWListener
-    private let respond: (String) -> Reply
+    private let respond: (_ requestLine: String, _ headers: [String: String]) -> Reply
+    private let delay: (String) -> TimeInterval
     private let lock = NSLock()
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var recorded: [String] = []
     private(set) var port = 0
 
     // respond gets the request line, such as "GET /?b=a1 HTTP/1.1".
-    init(name: String, respond: @escaping (String) -> Reply) throws {
+    convenience init(name: String, respond: @escaping (String) -> Reply) throws {
+        try self.init(name: name, delay: { _ in 0 }, respondWithHeaders: { line, _ in respond(line) })
+    }
+
+    // respondWithHeaders also gets the request headers, keyed by lowercased name. delay holds a reply back for that
+    // many seconds without blocking other requests, so a slow page cannot stall the server.
+    init(name: String, delay: @escaping (String) -> TimeInterval,
+         respondWithHeaders: @escaping (_ requestLine: String, _ headers: [String: String]) -> Reply) throws {
         queue = DispatchQueue(label: "autoweb.selftest.\(name)")
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: params)
-        self.respond = respond
+        self.respond = respondWithHeaders
+        self.delay = delay
     }
 
     var requests: [String] {
@@ -114,8 +123,20 @@ final class TestHTTPServer: @unchecked Sendable {
             }
             if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
                 let head = String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self)
-                let requestLine = head.components(separatedBy: "\r\n").first ?? ""
-                self.reply(on: connection, self.respond(requestLine))
+                let lines = head.components(separatedBy: "\r\n")
+                let requestLine = lines.first ?? ""
+                var headers: [String: String] = [:]
+                for line in lines.dropFirst() {
+                    guard let colon = line.firstIndex(of: ":") else { continue }
+                    headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                }
+                let reply = self.respond(requestLine, headers)
+                let wait = self.delay(requestLine)
+                if wait > 0 {
+                    self.queue.asyncAfter(deadline: .now() + wait) { self.reply(on: connection, reply) }
+                } else {
+                    self.reply(on: connection, reply)
+                }
             } else if isComplete || error != nil {
                 connection.cancel()
             } else {

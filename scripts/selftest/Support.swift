@@ -557,6 +557,8 @@ final class AppInstance {
     // Returns an error message, or nil once the app runs and its ASN is known.
     func launch() -> String? {
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        // The stderr log lives in the root, and Autoweb refuses a non-empty root that it does not recognize as its own.
+        FileManager.default.createFile(atPath: "\(root)/.autoweb-root", contents: Data("autoweb\n".utf8))
         var args = ["-g", "-n", "--env", "AUTOWEB_ROOT=\(root)", "--env", "AUTOWEB_TEST_CDP_PORT=\(cdpPort)"]
         for (key, value) in extraEnv.sorted(by: { $0.key < $1.key }) {
             args += ["--env", "\(key)=\(value)"]

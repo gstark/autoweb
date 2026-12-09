@@ -1,0 +1,558 @@
+import AppKit
+import AutowebCore
+import CEFBridge
+import Darwin
+
+/// Runs the CLI's requests against the model. Every method runs on the main actor, where CEF calls back too.
+@MainActor
+final class Browser {
+    let model = BrowserModel()
+    private let window: NSWindow
+    private let profiles: ProfileStore
+    private let logsFolder: URL
+    private var nextTabID = 1
+
+    /// Each workspace's last queued command; the next one starts when it ends.
+    private var queues: [String: Task<Response, Never>] = [:]
+    /// Each workspace's running command and when it started, for a queued one that gives up.
+    private var running: [String: (command: String, since: Date)] = [:]
+    /// Each workspace's queued commands, in order, until their turn.
+    private var waiting: [String: [Turn]] = [:]
+    /// Agent commands running per workspace name, for popups.
+    private var activeCommands: [String: Int] = [:]
+    /// Named profiles whose delete is waiting for CEF to let go of them; nothing may open them meanwhile.
+    private var deleting: Set<String> = []
+    private var activityCount = 0
+    private var activity: NSObjectProtocol?
+
+    /// Commands that never wait behind a workspace's queue: they end things or only read the app's state. The close
+    /// commands also fail every command still queued for the workspaces they close.
+    static let immediate: Set<String> = [
+        "version", "ws list", "close", "ws close", "ws close-all", "quit",
+        "profile list", "profile delete", "profile proxy set", "profile proxy unset",
+    ]
+    static let known = Set(CommandRegistry.commands.map(\.name))
+    /// Without --timeout, the CLI waits 120 s for an answer, then 10 s more.
+    static let defaultTimeout = 120
+    /// How long a load may take when the request gives no --timeout.
+    static let defaultLoadSeconds = 30
+    static let closeTimeout: Duration = .seconds(5)
+    static let profileReleaseDelay: Duration = .seconds(2)
+
+    init(window: NSWindow, profiles: ProfileStore, logsFolder: URL) {
+        self.window = window
+        self.profiles = profiles
+        self.logsFolder = logsFolder
+    }
+
+    // MARK: Queue
+
+    /// Commands for one workspace run one at a time, in arrival order; different workspaces run concurrently.
+    func handle(_ request: Request) async -> Response {
+        let started = Date()
+        beginActivity()
+        defer { endActivity() }
+        let response: Response
+        if !Self.known.contains(request.command) {
+            response = .failure(CommandRegistry.unknownCommand(request.command).description)
+        } else if Self.immediate.contains(request.command) {
+            response = await execute(request)
+        } else {
+            response = await enqueue(request)
+        }
+        log(request, response, started: started)
+        return response
+    }
+
+    private func enqueue(_ request: Request) async -> Response {
+        let key = request.workspace
+        let turn = Turn(command: request.command)
+        let previous = queues[key]
+        waiting[key, default: []].append(turn)
+        let work = Task { @MainActor () -> Response in
+            _ = await previous?.value
+            self.waiting[key]?.removeAll { $0 === turn }
+            if let reason = turn.gaveUp { return .failure(reason) }
+            turn.started = true
+            self.running[key] = (request.command, Date())
+            defer { self.running[key] = nil }
+            return await self.execute(request)
+        }
+        queues[key] = work
+        Task { @MainActor in
+            _ = await work.value
+            if self.queues[key] == work { self.queues[key] = nil }
+        }
+        // Nothing ahead: it runs at once and bounds its own waits by the timeout.
+        guard running[key] != nil || (waiting[key]?.count ?? 0) > 1 else { return await work.value }
+        // Queued behind a long command, it would outlast the CLI, which then knows only that no answer came. It
+        // gives up instead, without running, and says what holds the workspace.
+        let timeout = request.timeout ?? Self.defaultTimeout
+        let deadline = Task { _ = try? await Task.sleep(for: .seconds(timeout)) }
+        turn.deadline = deadline
+        Task { _ = await work.value; deadline.cancel() }
+        _ = await deadline.value
+        // All on the main actor: nothing starts between these checks and giving up.
+        if let reason = turn.gaveUp { return .failure(reason) }
+        if turn.started || running[key] == nil { return await work.value }
+        let what = running[key].map { "its \($0.command) has run \(Int(Date().timeIntervalSince($0.since))) s" } ?? "it is busy"
+        let reason = "workspace \(key) is busy (\(what)), so \(request.command) did not run within \(timeout) s: "
+            + "a workspace runs one command at a time, in order; run it again after that one ends"
+        turn.gaveUp = reason
+        // The ones queued behind it would run on a page it never prepared.
+        for later in (waiting[key] ?? []).drop(while: { $0 !== turn }).dropFirst() where later.gaveUp == nil {
+            later.gaveUp = "workspace \(key) is busy, and \(request.command) queued before \(later.command) did not run, so neither did it"
+            later.deadline?.cancel()
+        }
+        return .failure(reason)
+    }
+
+    /// Fails every command still queued for `workspace`; the running one ends when its tabs close.
+    private func cancelQueued(_ workspace: String, because reason: String) {
+        for turn in waiting[workspace] ?? [] where !turn.started && turn.gaveUp == nil {
+            turn.gaveUp = "\(reason), so \(turn.command) did not run"
+            turn.deadline?.cancel()
+        }
+    }
+
+    /// A queued command's place: it runs when the one before ends, unless it gave up first (and why).
+    private final class Turn {
+        let command: String
+        var started = false
+        var gaveUp: String?
+        var deadline: Task<Void, Never>?
+        init(command: String) { self.command = command }
+    }
+
+    /// App Nap would slow the main thread and its timers while autoweb works in the background. Held only while a
+    /// command waits or runs, so idle pages may still nap.
+    private func beginActivity() {
+        activityCount += 1
+        if activityCount == 1 {
+            activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "autoweb command")
+        }
+    }
+
+    private func endActivity() {
+        activityCount -= 1
+        if activityCount == 0, let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+    }
+
+    private func log(_ request: Request, _ response: Response, started: Date) {
+        let line = CommandLog.line(request, ok: response.ok, error: response.error, at: started,
+                                   seconds: Date().timeIntervalSince(started)) + "\n"
+        do {
+            try PrivateFile.createDirectory(logsFolder)
+        } catch {
+            return
+        }
+        let fd = Darwin.open(logsFolder.appending(path: "commands.log").path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        // open's mode passes through the umask.
+        fchmod(fd, 0o600)
+        SocketClient.writeAll(fd, Data(line.utf8))
+    }
+
+    // MARK: Commands
+
+    private func execute(_ request: Request) async -> Response {
+        let key = request.workspace
+        activeCommands[key, default: 0] += 1
+        defer {
+            activeCommands[key, default: 1] -= 1
+            if activeCommands[key] == 0 { activeCommands[key] = nil }
+        }
+        do {
+            return try await run(request)
+        } catch {
+            return .failure("\(error)")
+        }
+    }
+
+    private func run(_ request: Request) async throws -> Response {
+        let args = request.args
+        switch request.command {
+        case "version":
+            return Response(ok: true, sections: [.bare("Autoweb \(Autoweb.version)")])
+        case "open":
+            return try await open(request)
+        case "tab new":
+            return try await newTab(request)
+        case "tab list":
+            let workspace = try existingWorkspace(request)
+            return Response(ok: true, sections: [Section("Tabs", tabLines(workspace), format: .lines)])
+        case "tab select":
+            return try selectTab(request)
+        case "tab close":
+            return try await closeTab(request)
+        case "ws list":
+            return Response(ok: true, sections: [Section("Workspaces", workspaceLines(), format: .lines)])
+        case "close":
+            return Response(ok: true, sections: [.bare(await closeWorkspace(named: request.workspace))])
+        case "ws close":
+            return Response(ok: true, sections: [.bare(await closeWorkspace(named: args[0]))])
+        case "ws close-all":
+            let names = model.workspaces.map(\.name)
+            for name in names {
+                cancelQueued(name, because: "workspace \(name) was closed")
+            }
+            await closeWorkspaces(model.workspaces)
+            return Response(ok: true, sections: [.bare(names.isEmpty ? "no workspaces were open" : "closed \(names.count) workspace(s): \(names.joined(separator: ", "))")])
+        case "show":
+            return show(request)
+        case "quit":
+            for name in waiting.keys {
+                cancelQueued(name, because: "Autoweb is quitting")
+            }
+            // The reply goes out first: terminate closes every browser and the process exits soon after. The short
+            // delay lets the socket thread write the answer before CEF starts tearing down.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                NSApp.terminate(nil)
+            }
+            return Response(ok: true, sections: [.bare("Autoweb is quitting")])
+        case "profile list":
+            return Response(ok: true, sections: [Section("Profiles", profileLines(), format: .lines)])
+        case "profile delete":
+            return try await deleteProfile(args[0])
+        case "profile proxy set":
+            return try setProxy(args[0], url: args[1], password: request.options["proxy-password"])
+        case "profile proxy unset":
+            return try unsetProxy(args[0])
+        default:
+            return .failure("command '\(request.command)' is not implemented yet")
+        }
+    }
+
+    // MARK: Workspaces
+
+    private static func checkWorkspaceName(_ name: String) throws {
+        guard name.wholeMatch(of: #/[A-Za-z0-9._-]{1,64}/#) != nil else {
+            throw Failure("a workspace name is 1 to 64 letters, digits, dots, dashes or underscores; not '\(name)'")
+        }
+    }
+
+    private func existingOrNewWorkspace(_ request: Request) throws -> Workspace {
+        if let profile = request.profile { try ProfileStore.checkName(profile) }
+        if let workspace = try existing(request) { return workspace }
+        if let profile = request.profile, deleting.contains(profile) {
+            throw Failure("profile \(profile) is being deleted; open it again once autoweb profile delete returns")
+        }
+        try Self.checkWorkspaceName(request.workspace)
+        let profile = try request.profile.map(profiles.named) ?? AWProfile.ephemeral()
+        let workspace = Workspace(name: request.workspace, profileName: request.profile, profile: profile)
+        model.add(workspace)
+        return workspace
+    }
+
+    private func existingWorkspace(_ request: Request) throws -> Workspace {
+        guard let workspace = try existing(request) else {
+            throw Failure("workspace \(request.workspace) is not open; start it with: autoweb -w \(request.workspace) open [url]")
+        }
+        return workspace
+    }
+
+    private func existing(_ request: Request) throws -> Workspace? {
+        guard let workspace = model.workspace(named: request.workspace) else { return nil }
+        if let profile = request.profile, profile != workspace.profileName {
+            throw Failure("workspace \(workspace.name) uses profile \(workspace.profileLabel), not \(profile); "
+                + "close it first (autoweb ws close \(workspace.name)) to open it on \(profile)")
+        }
+        return workspace
+    }
+
+    private func closeWorkspace(named name: String) async -> String {
+        cancelQueued(name, because: "workspace \(name) was closed")
+        guard let workspace = model.workspace(named: name) else { return "workspace \(name) was not open" }
+        await closeWorkspaces([workspace])
+        return "closed workspace \(name)"
+    }
+
+    /// Removes the workspaces first, so nothing new lands in them, then closes every tab and waits for CEF.
+    private func closeWorkspaces(_ workspaces: [Workspace]) async {
+        for workspace in workspaces {
+            model.remove(workspace)
+        }
+        let tabs = workspaces.flatMap(\.tabs)
+        await withTaskGroup(of: Void.self) { group in
+            for tab in tabs {
+                group.addTask { await self.closeTab(tab) }
+            }
+        }
+        if let displayed = model.displayedTabID, tabs.contains(where: { $0.id == displayed }) {
+            display(model.workspaces.last?.currentTab)
+        }
+    }
+
+    private func workspaceLines() -> String {
+        guard !model.workspaces.isEmpty else { return "no workspaces are open" }
+        return model.workspaces.map { workspace in
+            let current = workspace.currentTab.map { " " + $0.url } ?? ""
+            return "- \(workspace.name): profile \(workspace.profileLabel), \(workspace.tabs.count) tab(s)\(current)"
+        }.joined(separator: "\n")
+    }
+
+    // MARK: Tabs
+
+    private func open(_ request: Request) async throws -> Response {
+        let url = try request.args.first.map { try Address.url($0).absoluteString }
+        let workspace = try existingOrNewWorkspace(request)
+        let tab: Tab
+        if let current = workspace.currentTab {
+            tab = current
+            if let url { tab.load(url) }
+        } else {
+            tab = makeTab(in: workspace, url: url ?? "about:blank")
+            workspace.currentTabID = tab.id
+        }
+        display(tab)
+        return await pageResponse(tab, in: workspace, request, waitForLoad: url != nil)
+    }
+
+    private func newTab(_ request: Request) async throws -> Response {
+        let url = try request.args.first.map { try Address.url($0).absoluteString }
+        let workspace = try existingOrNewWorkspace(request)
+        let tab = makeTab(in: workspace, url: url ?? "about:blank")
+        workspace.currentTabID = tab.id
+        display(tab)
+        return await pageResponse(tab, in: workspace, request, waitForLoad: url != nil)
+    }
+
+    private func selectTab(_ request: Request) throws -> Response {
+        let workspace = try existingWorkspace(request)
+        let tab = try findTab(request.args[0], in: workspace)
+        workspace.currentTabID = tab.id
+        display(tab)
+        return Response(ok: true, sections: [pageSection(tab), tabsSection(workspace)])
+    }
+
+    private func closeTab(_ request: Request) async throws -> Response {
+        let workspace = try existingWorkspace(request)
+        let tab: Tab
+        if let id = request.args.first {
+            tab = try findTab(id, in: workspace)
+        } else if let current = workspace.currentTab {
+            tab = current
+        } else {
+            throw Failure("workspace \(workspace.name) has no current tab")
+        }
+        await closeTab(tab)
+        guard model.workspace(named: workspace.name) === workspace, let current = workspace.currentTab else {
+            return Response(ok: true, sections: [.bare("closed tab \(tab.id); workspace \(workspace.name) had no tabs left and closed")])
+        }
+        return Response(ok: true, sections: [.bare("closed tab \(tab.id)"), pageSection(current), tabsSection(workspace)])
+    }
+
+    private func findTab(_ text: String, in workspace: Workspace) throws -> Tab {
+        guard let id = Int(text), let tab = workspace.tabs.first(where: { $0.id == id }) else {
+            let ids = workspace.tabs.map { String($0.id) }.joined(separator: ", ")
+            throw Failure("workspace \(workspace.name) has no tab \(text); its tabs are \(ids)")
+        }
+        return tab
+    }
+
+    private func makeTab(in workspace: Workspace, url: String) -> Tab {
+        let content = window.contentView!
+        let view = AWBrowserView(frame: content.bounds, url: url, profile: workspace.profile)
+        // CreateBrowser only posted the creation, so the view is in the window before CEF attaches to it.
+        content.addSubview(view)
+        let tab = add(view, url: url, to: workspace, after: nil)
+        tab.beginLoadWait()
+        return tab
+    }
+
+    private func add(_ view: AWBrowserView, url: String, to workspace: Workspace, after opener: Tab?) -> Tab {
+        let tab = Tab(id: nextTabID, workspace: workspace, view: view, initialURL: url)
+        nextTabID += 1
+        tab.onClose = { [weak self] tab in self?.forget(tab) }
+        tab.onPopup = { [weak self] opener, url, userGesture in self?.popup(from: opener, url: url, userGesture: userGesture) }
+        tab.proxyCredentials = { [weak self, weak workspace] in
+            guard let name = workspace?.profileName, let proxy = self?.profiles.config.proxy(for: name),
+                  let username = proxy.username, let password = proxy.password else { return nil }
+            return (username, password)
+        }
+        if let opener, let index = workspace.tabs.firstIndex(where: { $0 === opener }) {
+            workspace.tabs.insert(tab, at: index + 1)
+        } else {
+            workspace.tabs.append(tab)
+        }
+        return tab
+    }
+
+    /// Closes the browser and waits for CEF, then drops the tab even if CEF never answered.
+    private func closeTab(_ tab: Tab) async {
+        await tab.close(timeout: Self.closeTimeout)
+        tab.finishClose()
+    }
+
+    /// Takes a closed tab out of its workspace: a close that autoweb asked for, or one the page made itself
+    /// (window.close()). A workspace left with no tabs closes too.
+    private func forget(_ tab: Tab) {
+        guard let workspace = tab.workspace, let index = workspace.tabs.firstIndex(where: { $0 === tab }) else { return }
+        workspace.tabs.remove(at: index)
+        if workspace.currentTabID == tab.id {
+            workspace.currentTabID = workspace.tabs.isEmpty ? nil : workspace.tabs[min(index, workspace.tabs.count - 1)].id
+        }
+        if workspace.tabs.isEmpty, model.workspace(named: workspace.name) === workspace {
+            model.remove(workspace)
+        }
+        if model.displayedTabID == tab.id {
+            display(workspace.currentTab ?? model.workspaces.last?.currentTab)
+        }
+    }
+
+    /// Shows one tab's view and hides the rest. AWBrowserView never changes the key window or the active app.
+    private func display(_ tab: Tab?) {
+        for other in model.allTabs where other !== tab {
+            other.view.isActive = false
+        }
+        tab?.view.isActive = true
+        model.display(tab?.id)
+    }
+
+    /// A popup with a user gesture (a click) opens as a tab next to its opener. It becomes the agent's current tab
+    /// only while an agent command runs for the workspace or just sent input; a person's click shows it without
+    /// moving the agent. A popup without a gesture (an ad, a pop-under, a script on load) never opens.
+    private func popup(from opener: Tab, url: String, userGesture: Bool) -> AWBrowserView? {
+        guard userGesture, let workspace = opener.workspace, model.workspace(named: workspace.name) === workspace,
+              let content = window.contentView else { return nil }
+        let view = AWBrowserView(forPopupWithFrame: content.bounds)
+        content.addSubview(view)
+        let tab = add(view, url: url, to: workspace, after: opener)
+        let byAgent = (activeCommands[workspace.name] ?? 0) > 0
+            || Date().timeIntervalSince(workspace.lastAgentInputAt) < Workspace.agentInputGrace
+        if byAgent {
+            workspace.currentTabID = tab.id
+        }
+        if model.displayedTabID == opener.id || model.displayedTabID == nil {
+            display(tab)
+        }
+        return view
+    }
+
+    private func pageResponse(_ tab: Tab, in workspace: Workspace, _ request: Request, waitForLoad: Bool) async -> Response {
+        let seconds = request.timeout.map { max(1, $0 - 1) } ?? Self.defaultLoadSeconds
+        var note: String?
+        if waitForLoad {
+            switch await tab.waitForLoad(timeout: .seconds(seconds)) {
+            case .finished?:
+                break
+            case .failed(let code, let text)?:
+                return .failure("could not load \(tab.url): \(text) (\(code))", sections: [pageSection(tab), tabsSection(workspace)])
+            case .closed?:
+                return .failure("tab \(tab.id) closed while it loaded")
+            case nil:
+                note = "the page was still loading after \(seconds) s"
+            }
+        } else if await tab.waitForAttach(timeout: Self.closeTimeout) == false {
+            return .failure("tab \(tab.id) closed before it opened")
+        }
+        return Response(ok: true, sections: [pageSection(tab, note: note), tabsSection(workspace)])
+    }
+
+    private func pageSection(_ tab: Tab, note: String? = nil) -> Section {
+        var lines = ["- URL: \(tab.url)", "- Title: \(tab.title)", "- Tab: \(tab.id)"]
+        if let note { lines.append("- Note: \(note)") }
+        return Section("Page", lines.joined(separator: "\n"), format: .fields, context: true)
+    }
+
+    private func tabsSection(_ workspace: Workspace) -> Section {
+        Section("Tabs", tabLines(workspace), format: .lines, context: true)
+    }
+
+    /// One line per tab; `*` marks the agent's current tab.
+    private func tabLines(_ workspace: Workspace) -> String {
+        workspace.tabs.map { tab in
+            let marker = tab.id == workspace.currentTabID ? "*" : " "
+            return "\(marker) \(tab.id): \(tab.title.isEmpty ? "(untitled)" : tab.title) <\(tab.url)>"
+        }.joined(separator: "\n")
+    }
+
+    private func show(_ request: Request) -> Response {
+        // orderBack shows the window without making it key or activating the app, so the person keeps their focus.
+        if !window.isVisible {
+            window.orderBack(nil)
+        }
+        guard let workspace = model.workspace(named: request.workspace), let tab = workspace.currentTab else {
+            return Response(ok: true, sections: [.bare("the window is showing; workspace \(request.workspace) is not open")])
+        }
+        display(tab)
+        return Response(ok: true, sections: [.bare("showing workspace \(workspace.name)"), pageSection(tab), tabsSection(workspace)])
+    }
+
+    // MARK: Profiles
+
+    private func users(of profile: String) -> [Workspace] {
+        model.workspaces.filter { $0.profileName == profile }
+    }
+
+    private func profileLines() -> String {
+        let names = Set(profiles.config.profileNames + profiles.namesOnDisk() + model.workspaces.compactMap(\.profileName))
+        guard !names.isEmpty else { return "no named profiles" }
+        return names.sorted().map { name in
+            let open = users(of: name).map(\.name)
+            let state = open.isEmpty ? "not open" : "open in \(open.joined(separator: ", "))"
+            // ProxySpec.description never holds the password.
+            let proxy = profiles.config.proxy(for: name).map { "proxy \($0.description)" } ?? "direct"
+            return "- \(name): \(state), \(proxy)"
+        }.joined(separator: "\n")
+    }
+
+    private func deleteProfile(_ name: String) async throws -> Response {
+        try ProfileStore.checkName(name)
+        guard !deleting.contains(name) else { throw Failure("profile \(name) is already being deleted") }
+        let open = users(of: name).map(\.name)
+        guard open.isEmpty else {
+            throw Failure("profile \(name) is open in workspace \(open.joined(separator: ", ")); close it first (autoweb ws close \(open[0]))")
+        }
+        let directory = profiles.directory(of: name)
+        let onDisk = FileManager.default.fileExists(atPath: directory.path)
+        let configured = profiles.config.profileNames.contains(name)
+        guard onDisk || configured || profiles.loaded(name) != nil else {
+            throw Failure("there is no profile named \(name)")
+        }
+        if configured { try profiles.config.removeProfile(name) }
+        deleting.insert(name)
+        defer { deleting.remove(name) }
+        if profiles.loaded(name) != nil {
+            profiles.drop(name)
+            // Chrome writes a profile's preferences and cache index when CEF lets go of it, a moment after the last
+            // reference goes. Deleting before that leaves a half-written profile behind.
+            try? await Task.sleep(for: Self.profileReleaseDelay)
+        }
+        if FileManager.default.fileExists(atPath: directory.path) {
+            do {
+                try FileManager.default.removeItem(at: directory)
+            } catch {
+                throw Failure("could not delete \(directory.path): \(error.localizedDescription)")
+            }
+        }
+        return Response(ok: true, sections: [.result("deleted profile \(name)")])
+    }
+
+    private func setProxy(_ name: String, url: String, password: String?) throws -> Response {
+        try ProfileStore.checkName(name)
+        var proxy = try ProxySpec.parse(url)
+        if let password { proxy.password = password }
+        try proxy.validate()
+        try profiles.config.setProxy(proxy, for: name)
+        if let profile = profiles.loaded(name) {
+            try profiles.apply(proxy, to: profile)
+        }
+        return Response(ok: true, sections: [.result("profile \(name) uses proxy \(proxy.description)")])
+    }
+
+    private func unsetProxy(_ name: String) throws -> Response {
+        try ProfileStore.checkName(name)
+        let had = profiles.config.proxy(for: name) != nil
+        try profiles.config.setProxy(nil, for: name)
+        if let profile = profiles.loaded(name) {
+            try profiles.apply(nil, to: profile)
+        }
+        return Response(ok: true, sections: [.result(had ? "profile \(name) goes direct" : "profile \(name) had no proxy; it goes direct")])
+    }
+}

@@ -16,7 +16,7 @@ let cefLink: [LinkerSetting] = [
 let cefTargets: [Target] = [
     .target(name: "CEFBridge", cxxSettings: cefCFlags, linkerSettings: cefLink),
     .executableTarget(name: "CEFHelper", cxxSettings: cefCFlags, linkerSettings: cefLink),
-    .executableTarget(name: "AutowebApp", dependencies: ["CEFBridge"]),
+    .executableTarget(name: "AutowebApp", dependencies: ["CEFBridge", "AutowebCore"]),
 ]
 
 // Pure Swift: the CLI and its unit tests must build and run on a machine or worktree without a CEF checkout.

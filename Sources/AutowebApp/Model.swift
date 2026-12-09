@@ -1,0 +1,320 @@
+import AppKit
+import CEFBridge
+import Observation
+
+/// What the window shows: the open workspaces and the one tab on screen. The window UI binds to this; the Browser
+/// changes it only through display(_:), so the hooks see every change.
+@Observable @MainActor
+final class BrowserModel {
+    var workspaces: [Workspace] = []
+    private(set) var displayedTabID: Int?
+
+    /// Called after the displayed tab changes, with the new ID.
+    @ObservationIgnored var onDisplay: ((Int?) -> Void)?
+    /// Called after a workspace is added or removed.
+    @ObservationIgnored var onWorkspacesChange: (() -> Void)?
+
+    func workspace(named name: String) -> Workspace? {
+        workspaces.first { $0.name == name }
+    }
+
+    var allTabs: [Tab] { workspaces.flatMap(\.tabs) }
+
+    func tab(id: Int) -> Tab? {
+        allTabs.first { $0.id == id }
+    }
+
+    var displayedTab: Tab? { displayedTabID.flatMap(tab(id:)) }
+
+    func display(_ id: Int?) {
+        guard displayedTabID != id else { return }
+        displayedTabID = id
+        onDisplay?(id)
+    }
+
+    func add(_ workspace: Workspace) {
+        workspaces.append(workspace)
+        onWorkspacesChange?()
+    }
+
+    func remove(_ workspace: Workspace) {
+        workspaces.removeAll { $0 === workspace }
+        onWorkspacesChange?()
+    }
+}
+
+/// An agent's set of tabs on one profile. Commands for a workspace run one at a time (Browser's queue).
+@Observable @MainActor
+final class Workspace {
+    let name: String
+    /// nil: a fresh in-memory profile that this workspace owns and drops on close. Otherwise a named persistent
+    /// profile, shared with every other workspace that names it.
+    let profileName: String?
+    @ObservationIgnored let profile: AWProfile
+    var tabs: [Tab] = []
+    /// The tab the agent's commands act on.
+    var currentTabID: Int?
+
+    /// When an agent command last sent input to a page. Input can open a popup just after the command returns.
+    @ObservationIgnored var lastAgentInputAt = Date.distantPast
+
+    init(name: String, profileName: String?, profile: AWProfile) {
+        self.name = name
+        self.profileName = profileName
+        self.profile = profile
+    }
+
+    var currentTab: Tab? { currentTabID.flatMap { id in tabs.first { $0.id == id } } }
+
+    var profileLabel: String { profileName ?? "ephemeral" }
+
+    /// How long after an agent's input a popup still counts as the agent's.
+    static let agentInputGrace: TimeInterval = 2
+}
+
+/// How a page load ended.
+enum LoadOutcome: Equatable {
+    case finished
+    case failed(code: Int, text: String)
+    case closed
+}
+
+/// One browser. Its page state mirrors CEF's callbacks; commands wait on its attach, load and close signals.
+@Observable @MainActor
+final class Tab {
+    let id: Int
+    @ObservationIgnored weak var workspace: Workspace?
+    @ObservationIgnored let view: AWBrowserView
+    var title = ""
+    var url = ""
+    var isLoading = false
+    var canGoBack = false
+    var canGoForward = false
+    var isClosed = false
+
+    /// The CEF delegate. AWBrowserView holds its delegate weakly, so the tab keeps it alive.
+    @ObservationIgnored private var adapter: TabDelegate?
+    @ObservationIgnored let attached = Signal<Bool>()
+    @ObservationIgnored let loaded = Signal<LoadOutcome>()
+    @ObservationIgnored let closed = Signal<Void>()
+    /// Set once loading starts, so a waiter is answered by the end of a load and not by an earlier idle state.
+    @ObservationIgnored private var sawLoadingStart = false
+    @ObservationIgnored private var loadFailure: LoadOutcome?
+    /// How the load since the last beginLoadWait ended, for a waiter that arrives after it did.
+    @ObservationIgnored private var loadOutcome: LoadOutcome?
+    /// Close was asked for before CEF created the browser; it closes on attach instead.
+    @ObservationIgnored private var closeRequested = false
+
+    /// Calls Browser back for popups and for closes the page started itself.
+    @ObservationIgnored var onPopup: ((Tab, String, Bool) -> AWBrowserView?)?
+    @ObservationIgnored var onClose: ((Tab) -> Void)?
+    @ObservationIgnored var proxyCredentials: (() -> (username: String, password: String)?)?
+
+    init(id: Int, workspace: Workspace, view: AWBrowserView, initialURL: String) {
+        self.id = id
+        self.workspace = workspace
+        self.view = view
+        self.url = initialURL
+        let adapter = TabDelegate(tab: self)
+        self.adapter = adapter
+        view.delegate = adapter
+    }
+
+    var isAttached: Bool { view.isAttached }
+
+    /// Starts a load. Call `waitForLoad` afterwards to learn how it ended.
+    func load(_ url: String) {
+        beginLoadWait()
+        self.url = url
+        view.loadURL(url)
+    }
+
+    /// Resets the load tracking before a navigation that this tab starts or that CEF starts on creation.
+    func beginLoadWait() {
+        sawLoadingStart = false
+        loadFailure = nil
+        loadOutcome = nil
+    }
+
+    /// nil when `timeout` ran out first.
+    func waitForLoad(timeout: Duration) async -> LoadOutcome? {
+        if isClosed { return .closed }
+        if let loadOutcome { return loadOutcome }
+        return await loaded.wait(timeout: timeout)
+    }
+
+    /// true once CEF created the browser; false when the tab closed first; nil on timeout.
+    func waitForAttach(timeout: Duration) async -> Bool? {
+        if isClosed { return false }
+        if view.isAttached { return true }
+        return await attached.wait(timeout: timeout)
+    }
+
+    /// Closes the browser and waits until CEF has torn it down, or `timeout` runs out.
+    func close(timeout: Duration) async {
+        if isClosed { return }
+        if view.isAttached {
+            view.closeBrowserForce(true)
+        } else {
+            closeRequested = true
+        }
+        _ = await closed.wait(timeout: timeout)
+    }
+
+    // MARK: CEF callbacks, through TabDelegate
+
+    fileprivate func didAttach() {
+        if closeRequested {
+            view.closeBrowserForce(true)
+        }
+        attached.fire(true)
+    }
+
+    fileprivate func willClose() {
+        finishClose()
+    }
+
+    /// Marks the tab closed and answers every waiter. CEF's close callback calls it; so does a close that CEF never
+    /// confirmed, so no command waits on a tab that is gone.
+    func finishClose() {
+        guard !isClosed else { return }
+        isClosed = true
+        isLoading = false
+        view.removeFromSuperview()
+        // Every command waiting on this tab returns now instead of at its timeout.
+        attached.fire(false)
+        loaded.fire(.closed)
+        closed.fire(())
+        onClose?(self)
+    }
+
+    fileprivate func loadingStateChanged(isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
+        self.isLoading = isLoading
+        self.canGoBack = canGoBack
+        self.canGoForward = canGoForward
+        if isLoading {
+            sawLoadingStart = true
+        } else if sawLoadingStart {
+            sawLoadingStart = false
+            let outcome = loadFailure ?? .finished
+            loadFailure = nil
+            loadOutcome = outcome
+            loaded.fire(outcome)
+        }
+    }
+
+    fileprivate func failed(code: Int, text: String) {
+        // ERR_ABORTED: a newer navigation replaced this one, which is not a failure of the page the agent asked for.
+        guard code != -3 else { return }
+        loadFailure = .failed(code: code, text: text)
+    }
+
+    fileprivate func titleChanged(_ title: String) { self.title = title }
+    fileprivate func urlChanged(_ url: String) { self.url = url }
+
+    fileprivate func popup(url: String, userGesture: Bool) -> AWBrowserView? {
+        onPopup?(self, url, userGesture)
+    }
+
+    fileprivate func credentials(isProxy: Bool) -> (username: String, password: String)? {
+        // Only the proxy's own challenge gets the stored login; a site asking for one never sees it.
+        guard isProxy else { return nil }
+        return proxyCredentials?()
+    }
+}
+
+/// Answers CEF's delegate calls for one tab. A separate NSObject because Tab is an @Observable Swift class.
+/// CEFBridge calls every delegate method on the main thread.
+private final class TabDelegate: NSObject, AWBrowserViewDelegate {
+    weak var tab: Tab?
+
+    init(tab: Tab) {
+        self.tab = tab
+    }
+
+    private func onTab<T: Sendable>(_ body: @MainActor (Tab) -> T?) -> T? {
+        MainActor.assumeIsolated {
+            guard let tab else { return nil }
+            return body(tab)
+        }
+    }
+
+    func browserViewDidAttach(_ view: AWBrowserView) {
+        _ = onTab { $0.didAttach() }
+    }
+
+    func browserViewWillClose(_ view: AWBrowserView) {
+        _ = onTab { $0.willClose() }
+    }
+
+    func browserView(_ view: AWBrowserView, createPopupViewForURL targetURL: String, userGesture: Bool) -> AWBrowserView? {
+        onTab { $0.popup(url: targetURL, userGesture: userGesture) }
+    }
+
+    func browserView(_ view: AWBrowserView, loadingStateDidChange isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
+        _ = onTab { $0.loadingStateChanged(isLoading: isLoading, canGoBack: canGoBack, canGoForward: canGoForward) }
+    }
+
+    func browserView(_ view: AWBrowserView, didFailLoadingURL url: String, errorCode: Int, errorText: String) {
+        _ = onTab { $0.failed(code: errorCode, text: errorText) }
+    }
+
+    func browserView(_ view: AWBrowserView, didChangeTitle title: String) {
+        _ = onTab { $0.titleChanged(title) }
+    }
+
+    func browserView(_ view: AWBrowserView, didChangeURL url: String) {
+        _ = onTab { $0.urlChanged(url) }
+    }
+
+    func browserView(_ view: AWBrowserView, didStartLoadingURL url: String) {
+        _ = onTab { $0.urlChanged(url) }
+    }
+
+    func browserView(_ view: AWBrowserView, didFinishLoadingURL url: String, httpStatusCode statusCode: Int) {
+        _ = onTab { $0.urlChanged(url) }
+    }
+
+    func browserView(_ view: AWBrowserView, handleAuthForHost host: String, port: Int, realm: String, scheme: String,
+                     isProxy: Bool, completion: @escaping AWAuthCompletion) -> Bool {
+        // Returning false cancels the challenge; no native sheet ever opens.
+        guard let login = onTab({ $0.credentials(isProxy: isProxy) }) else { return false }
+        completion(login.username, login.password)
+        return true
+    }
+}
+
+/// One-shot waits on a repeating event: each waiter gets the next value fired, or nil when its timeout runs out
+/// first. Every continuation resumes exactly once, so a closed tab never leaks a waiting command.
+@MainActor
+final class Signal<Value> {
+    private var waiters: [Int: (continuation: CheckedContinuation<Value?, Never>, timer: Task<Void, Never>)] = [:]
+    private var nextID = 0
+
+    func wait(timeout: Duration) async -> Value? {
+        let id = nextID
+        nextID += 1
+        return await withCheckedContinuation { continuation in
+            let timer = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                self?.resume(id, with: nil)
+            }
+            waiters[id] = (continuation, timer)
+        }
+    }
+
+    func fire(_ value: Value) {
+        let all = waiters
+        waiters.removeAll()
+        for (_, waiter) in all {
+            waiter.timer.cancel()
+            waiter.continuation.resume(returning: value)
+        }
+    }
+
+    private func resume(_ id: Int, with value: Value?) {
+        guard let waiter = waiters.removeValue(forKey: id) else { return }
+        waiter.continuation.resume(returning: value)
+    }
+}
