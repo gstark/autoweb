@@ -75,6 +75,45 @@ private func close(_ a: Double, _ b: Double, _ tolerance: Double = 1e-9) -> Bool
     #expect(timeline.events.map(\.time) == [1, 2])
 }
 
+@Test func videoOverlaysCanBeHiddenIndependently() {
+    let move = VideoCursorEvent(time: 0.5, x: 10, y: 20, kind: .move)
+    let click = VideoCursorEvent(time: 1, x: 20, y: 30, kind: .down)
+    var ringsOnly = VideoTimeline(showCursor: false)
+    ringsOnly.add(move)
+    ringsOnly.add(click)
+    #expect(ringsOnly.events.map(\.kind) == [.down])
+    #expect(ringsOnly.cursor(at: 0.1) == nil)
+    #expect(ringsOnly.rings(at: 0.1).first?.center == click.point)
+
+    var cursorOnly = VideoTimeline(showClicks: false)
+    cursorOnly.add(move)
+    cursorOnly.add(click)
+    #expect(cursorOnly.events.map(\.kind) == [.move, .down])
+    #expect(cursorOnly.cursor(at: 0.6) == click.point)
+    #expect(cursorOnly.rings(at: 0.6).isEmpty)
+
+    var hidden = VideoTimeline(showCursor: false, showClicks: false)
+    hidden.addFrame(at: 0)
+    hidden.add(move)
+    hidden.add(click)
+    #expect(hidden.events.isEmpty)
+    #expect(close(hidden.addFrame(at: 2), hidden.keptIdleSeconds))
+}
+
+@Test func videoResumeDropsOldOverlaysAndKeepsFrameTiming() {
+    var timeline = VideoTimeline()
+    var clock = ActiveClock(uptime: 10)
+    timeline.addFrame(at: clock.elapsed(at: 10))
+    timeline.add(VideoCursorEvent(time: clock.elapsed(at: 10.1), x: 10, y: 15, kind: .down))
+    clock.pause(at: 10.2)
+    clock.resume(at: 80)
+    timeline.clearPointerEvents()
+    let frame = timeline.addFrame(at: clock.elapsed(at: 80.1))
+    #expect(close(frame, 0.3))
+    #expect(timeline.cursor(at: frame) == nil)
+    #expect(timeline.rings(at: frame).isEmpty)
+}
+
 @Test func videoTimelineInterpolatesTheCursor() {
     var timeline = VideoTimeline()
     timeline.addFrame(at: 0)

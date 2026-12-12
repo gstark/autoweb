@@ -103,6 +103,8 @@ public enum RemotePolicy {
         "serve uninstall",
         "serve status",
         "video start",
+        "video pause",
+        "video resume",
         "video stop",
         "video status",
     ]

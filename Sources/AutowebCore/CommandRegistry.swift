@@ -26,6 +26,7 @@ public enum OptionKey: String, CaseIterable, Sendable {
     case accuracy, kind, rp, dest
     case port, service, token, allowUser = "allow-user"
     case baseline, diffOut = "diff-out"
+    case noCursor = "no-cursor", noClicks = "no-clicks"
     case scope
 
     /// The switch has no default, so a new key without help text does not compile.
@@ -97,6 +98,8 @@ public enum OptionKey: String, CaseIterable, Sendable {
         case .allowUser: OptionSpec(self, value: "logins", "comma-separated Tailscale-User-Login values allowed to execute commands")
         case .baseline: OptionSpec(self, value: "path", "compare the screenshot against this baseline PNG/JPEG and report pixel diff")
         case .diffOut: OptionSpec(self, value: "path", "write a highlighted diff PNG when --baseline is given")
+        case .noCursor: OptionSpec(self, "hide the moving cursor in the video")
+        case .noClicks: OptionSpec(self, "hide click rings in the video")
         case .scope: OptionSpec(self, value: "local|session", "which Web Storage area to use: local (default) or session")
         }
     }
@@ -290,9 +293,12 @@ public enum CommandRegistry {
                     args: 1...1, options: [.kind]),
         CommandSpec("media clear", "remove the fake camera and microphone"),
         CommandSpec("media get", "the fake camera and microphone the workspace's pages see"),
-        CommandSpec("video start", "[file]", "record the current tab to an MP4 (-o or file names it)", args: 0...1),
+        CommandSpec("video start", "[file]", "record the current tab to an MP4 with cursor and click rings by default",
+                    args: 0...1, options: [.noCursor, .noClicks]),
+        CommandSpec("video pause", "pause capture and omit the pause from the video"),
+        CommandSpec("video resume", "continue recording the same tab to the same MP4"),
         CommandSpec("video stop", "finish the recording and print its path, length and size"),
-        CommandSpec("video status", "whether the workspace records, and to which file"),
+        CommandSpec("video status", "show the recording state, tab and output file"),
         CommandSpec("passkey list", "stored passkeys (the workspace's profile, -p's, or all); never the private keys",
                     options: [.rp]),
         CommandSpec("passkey delete", "<id>", "delete a passkey by ID or a prefix of 8 or more characters", args: 1...1),

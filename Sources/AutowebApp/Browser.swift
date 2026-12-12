@@ -308,7 +308,7 @@ final class Browser {
         case "adblock status", "adblock update": return try await adblock(request)
         case "geo set", "geo clear", "geo get": return try await geo(request)
         case "media set", "media clear", "media get": return try await media(request)
-        case "video start", "video stop", "video status": return try await video(request)
+        case "video start", "video pause", "video resume", "video stop", "video status": return try await video(request)
         case "passkey list", "passkey delete": return try await passkey(request)
         case "install cli", "install skill", "update check", "update install",
              "serve start", "serve install", "serve uninstall", "serve status":

@@ -15,7 +15,8 @@ private func execute(_ exec: RemoteExecRequest, dir: TempDir, isRunning: @escapi
     let dir = TempDir("rb-policy")
     defer { dir.cleanup() }
     for argv in [["quit"], ["ws", "close-all"], ["profile", "delete", "work"], ["install", "cli"], ["update", "install"],
-                 ["ext", "load", "/tmp/ext"], ["serve", "start"], ["video", "start"]] {
+                 ["ext", "load", "/tmp/ext"], ["serve", "start"], ["video", "start"], ["video", "pause"],
+                 ["video", "resume"], ["video", "stop"], ["video", "status"]] {
         let resp = execute(RemoteExecRequest(argv: argv), dir: dir) { _, _ in
             Issue.record("blocked command \(argv) must never reach backend")
             return Response(ok: true, sections: [])

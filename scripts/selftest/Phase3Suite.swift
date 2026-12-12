@@ -129,8 +129,15 @@ func runPhase3Suite(_ args: SuiteArgs) {
         if let problem = ok(["-w", "dev", "goto", page]) { return problem }
         if let problem = ok(["-w", "dev", "video", "start", "-o", out]) { return problem }
         guard raw(["-w", "dev", "video", "status"]).contains(out) else { return "video status: \(raw(["-w", "dev", "video", "status"]))" }
-        if let problem = ok(["-w", "dev", "click", "#go"]) ?? ok(["-w", "dev", "fill", "#name", "recorded demo"])
+        if cli(["-w", "dev", "video", "resume"]).status == 0 { return "resumed an active recording" }
+        if let problem = ok(["-w", "dev", "click", "#go"]) ?? ok(["-w", "dev", "video", "pause"]) { return problem }
+        let paused = raw(["-w", "dev", "video", "status"])
+        guard paused.hasPrefix("paused"), paused.contains(out) else { return "paused status: \(paused)" }
+        if cli(["-w", "dev", "video", "pause"]).status == 0 { return "paused twice" }
+        if cli(["-w", "dev", "video", "start"]).status == 0 { return "started a second recording while paused" }
+        if let problem = ok(["-w", "dev", "video", "resume"]) ?? ok(["-w", "dev", "fill", "#name", "recorded demo"])
             ?? ok(["-w", "dev", "wait", "600"]) { return problem }
+        if let problem = ok(["-w", "dev", "video", "pause"]) { return problem }
         let stop = cli(["-w", "dev", "video", "stop"])
         guard stop.status == 0, stop.stdout.contains(out), stop.stdout.contains("Frames") else { return "video stop: \(stop.stdout) \(stop.stderr)" }
         guard fileMode(out) == 0o600 else { return "demo.mp4 mode is \(octal(fileMode(out)))" }

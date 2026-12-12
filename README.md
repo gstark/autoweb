@@ -75,6 +75,15 @@ CLI commands never activate Autoweb, raise its window, or steal keyboard input. 
 - **Visuals & exports**: Element or full-page `screenshot` (`--2x`, `--annotate` Set-of-Marks `[eN]` ref overlays), built-in visual diffs (`screenshot --baseline old.png --diff-out diff.png` reports the changed pixel count and percentage and marks the changed pixels), `pdf`, and 30 fps H.264 demo recordings (`video start`) with animated cursor, click rings, and idle trimming.
 - **Privacy, state & emulation**: Real Chromium `viewport emulate` with device presets (`iphone`, `ipad`, `pixel`, `desktop`, `off`) and `--color-scheme`, `--reduced-motion`, `--timezone`, `--locale`, and `--user-agent` overrides; browser `permissions grant|reset` (`geolocation`, `notifications`, `clipboard-read`, `camera`, `microphone`, and more); per-workspace EasyList/uBO `adblock`, fake `geo` location, fake camera/microphone `media` (test pattern or `.mp4`), `storage` (`localStorage` and `sessionStorage`), Playwright `state save|load`, cookie management, and CDP WebAuthn `passkey` management.
 
+### Record a tab
+
+Run `autoweb -w demo video start demo.mp4` on the Mac with the target tab selected.
+Add `--no-cursor` to hide the moving cursor. Add `--no-clicks` to hide click rings. You can use both flags.
+
+Use `video pause` and `video resume` in the same workspace to omit work from the MP4.
+Remove private content from the page before you resume. The recorder stays on the original tab.
+Use `video status` to check the state and path. Use `video stop` to save the MP4, even while paused.
+
 ### Native MCP server (stdio)
 Connect any Model Context Protocol (MCP) client directly to `autoweb mcp` with no external wrapper or Node.js process:
 
@@ -116,7 +125,7 @@ Run `autoweb help` for all flags or `autoweb help <command>` for detailed option
 | **Waiting & handoff** | `wait` (`--text`, `--url`, `--gone`, `--enabled`, `--load`, `--response` `[--status]`, `--fn`, `--console`), `ask`, `dialog accept\|dismiss\|status` |
 | **Files & state** | `upload`, `download`, `cookie`, `storage list\|get\|set\|delete\|clear` (`--scope local\|session`), `state save\|load`, `clipboard get\|set`, `passkey list\|delete` |
 | **Debugging & CDP** | `log`, `console list\|clear`, `net list\|show\|export\|clear\|mock\|mocks\|unmock`, `cdp url\|targets\|call`, `ext list\|load\|remove` |
-| **Emulation & media** | `viewport get\|resize\|emulate`, `permissions grant\|reset`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|stop\|status` |
+| **Emulation & media** | `viewport get\|resize\|emulate`, `permissions grant\|reset`, `adblock status\|update`, `geo set\|clear\|get`, `media set\|clear\|get`, `video start\|pause\|resume\|stop\|status` |
 | **App & remote** | `ws list\|status\|close\|close-all`, `profile list\|delete\|proxy`, `config get\|set\|unset\|list`, `dashboard`, `show`, `mcp`, `serve`, `install`, `update` |
 
 ---

@@ -506,10 +506,16 @@ private func expectError(_ argv: String..., contains needles: [String], sourceLo
     let out = try run("-w", "rec", "video", "start", "-o", "/tmp/x/demo.mp4")
     #expect(out.args.isEmpty)
     #expect(out.out == "/tmp/x/demo.mp4")
+    let hidden = try run("video", "start", "--no-cursor", "--no-clicks")
+    #expect(hidden.options == ["no-cursor": "", "no-clicks": ""])
+    #expect(try run("video", "pause").command == "video pause")
+    #expect(try run("video", "resume").command == "video resume")
+    expectError("video", "pause", "--no-cursor", contains: ["does not take --no-cursor"])
+    expectError("video", "resume", "file", contains: ["usage: autoweb video resume"])
     #expect(try run("video", "stop").command == "video stop")
     #expect(try run("video", "status").command == "video status")
     #expect(error("video", "start", "a.mp4", "b.mp4") == "usage: autoweb video start [file]")
-    #expect(error("video", "record") == "unknown video command 'record'; video takes start, stop, status")
+    expectError("video", "record", contains: ["unknown video command", "start, pause, resume, stop, status"])
 }
 
 @Test func passkeyCommandsParse() throws {

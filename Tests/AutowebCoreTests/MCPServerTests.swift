@@ -184,6 +184,26 @@ private func makeMinimalJPEG() -> Data {
     }
 }
 
+@Test func videoToolsForwardRecordingControls() throws {
+    let recorded = RecordedRequests()
+    let server = MCPServer(defaultWorkspace: "demo") { request in
+        recorded.append(request)
+        return Response(ok: true, sections: [])
+    }
+    let verbs = ["start", "pause", "status", "resume", "stop"]
+    for verb in verbs {
+        let flags = verb == "start" ? ["no-cursor": true, "no-clicks": false] : [:]
+        let line = try encodeLine([
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": ["name": "autoweb_video_\(verb)", "arguments": flags]
+        ])
+        _ = server.handleLine(line)
+    }
+    #expect(recorded.all.map(\.command) == verbs.map { "video \($0)" })
+    #expect(recorded.all.allSatisfy { $0.workspace == "demo" })
+    #expect(recorded.all.first?.options == ["no-cursor": ""])
+}
+
 // 5. tools/call executes requests and returns structured text content.
 @Test func toolsCallExecutesCommandAndReturnsTextResponse() throws {
     let recorded = RecordedRequests()

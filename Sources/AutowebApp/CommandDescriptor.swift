@@ -166,6 +166,8 @@ enum CommandDescriptors {
         "geo clear": workspace(dismissDialogs: true),
         "media set": workspace(dismissDialogs: true),
         "media clear": workspace(dismissDialogs: true),
+        "video pause": workspace(),
+        "video resume": workspace(),
         "video stop": workspace(),
 
         // Reads and app state

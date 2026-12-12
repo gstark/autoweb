@@ -166,14 +166,31 @@ autoweb ext list && autoweb ext remove <id>
 
 Playwright attaches through `cdp url` without activating Autoweb (`Page.bringToFront` is intercepted) and coexists with `autoweb` commands; `browser.close()` only disconnects.
 
-### Adblock, fake devices, video, passkeys, and dashboard
+### Record a tab on the Mac
+
+Start with the tab you want to record selected. Each workspace can record one tab.
+The recording stays on that tab when you switch tabs. The remote HTTP bridge blocks video commands.
+
+```sh
+autoweb -w demo video start demo.mp4
+autoweb -w demo video pause
+autoweb -w demo video status
+# Do the work to omit. Clear any private content from the tab before you resume.
+autoweb -w demo video resume
+autoweb -w demo video stop
+```
+
+The 30 fps H.264 MP4 shows the agent's moving cursor and click rings by default.
+Add `--no-cursor`, `--no-clicks`, or both to `video start` to hide them.
+Autoweb trims long idle periods and omits pauses. You can stop while paused.
+Stop before you close the tab to save the file.
+
+### Adblock, fake devices, passkeys, and dashboard
 
 ```sh
 autoweb -w t config set adblock on && autoweb -w t adblock status   # per-workspace EasyList/uBO blocking
 autoweb -w t geo set 37.7749 -122.4194                              # focus-safe fake geolocation; geo clear
 autoweb -w t media set pattern                                      # or media set ./clip.mp4; media clear
-autoweb -w demo video start demo.mp4                                # 30 fps H.264 MP4 with cursor, click rings, idle cut
-autoweb -w demo video stop
 autoweb -w t -p work passkey list                                   # CDP WebAuthn passkeys; passkey delete <id>
 autoweb dashboard -o grid.png                                       # thumbnail grid of all workspaces; dashboard --hide
 autoweb -w t show                                                   # reveal tab behind other windows without taking focus

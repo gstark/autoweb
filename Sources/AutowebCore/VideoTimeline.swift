@@ -18,6 +18,7 @@ public struct VideoCursorEvent: Sendable, Equatable {
     }
 
     public var point: CGPoint { CGPoint(x: x, y: y) }
+    var startsRing: Bool { kind == .click || kind == .down }
 }
 
 /// A click ring at one moment of the video: it grows from the click point and fades out.
@@ -48,6 +49,7 @@ public struct VideoTimeline: Sendable {
     public let keptIdleSeconds: Double
     public let ringSeconds: Double
     public let ringRadius: Double
+    private let showCursor: Bool
 
     /// Video seconds of each added frame, on the 1/30 s grid and strictly increasing.
     public private(set) var frameTimes: [Double] = []
@@ -58,11 +60,13 @@ public struct VideoTimeline: Sendable {
     private var anchors: [(wall: Double, video: Double)] = []
     private var lastSlot = -1
 
-    public init(maxIdleSeconds: Double = 1.2, keptIdleSeconds: Double = 0.4, ringSeconds: Double = 0.45, ringRadius: Double = 24) {
+    public init(maxIdleSeconds: Double = 1.2, keptIdleSeconds: Double = 0.4, ringSeconds: Double = 0.45,
+                ringRadius: Double = 24, showCursor: Bool = true, showClicks: Bool = true) {
         self.maxIdleSeconds = maxIdleSeconds
         self.keptIdleSeconds = min(keptIdleSeconds, maxIdleSeconds)
-        self.ringSeconds = ringSeconds
+        self.ringSeconds = showClicks ? ringSeconds : 0
         self.ringRadius = ringRadius
+        self.showCursor = showCursor
     }
 
     /// Records a captured frame and returns its video time in seconds. Two frames never share a 1/30 s slot: a frame
@@ -77,11 +81,18 @@ public struct VideoTimeline: Sendable {
         return time
     }
 
-    /// Records a pointer event.
-    public mutating func add(_ event: VideoCursorEvent) {
+    /// Hidden input must not interrupt idle trimming. Return true if the overlay needs a frame.
+    @discardableResult
+    public mutating func add(_ event: VideoCursorEvent) -> Bool {
+        guard showCursor || (event.startsRing && ringSeconds > 0) else { return false }
         var moved = event
         moved.time = record(event.time)
         events.append(moved)
+        return true
+    }
+
+    public mutating func clearPointerEvents() {
+        events.removeAll()
     }
 
     /// The video time of a wall time. Inside a cut gap, the first and the last half of the kept idle time run at real
@@ -107,6 +118,7 @@ public struct VideoTimeline: Sendable {
 
     /// The pointer position at a video time, moving in a straight line between events; nil before the first event.
     public func cursor(at video: Double) -> CGPoint? {
+        guard showCursor else { return nil }
         let after = events.partitionIndex { $0.time > video }
         guard after > 0 else { return nil }
         let a = events[after - 1]
@@ -127,7 +139,7 @@ public struct VideoTimeline: Sendable {
         guard start < end else { return [] }
         var active: [ActiveClickRing] = []
         for event in events[start..<end] {
-            guard event.kind == .click || event.kind == .down else { continue }
+            guard event.startsRing else { continue }
             let age = video - event.time
             guard age >= 0, age < ringSeconds else { continue }
             let u = age / ringSeconds

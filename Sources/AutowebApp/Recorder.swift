@@ -28,15 +28,17 @@ struct VideoRecordingResult: Equatable, Sendable {
 /// nobody else can read it at any moment and a failed recording leaves the target as it was.
 @MainActor
 final class VideoRecorder {
-    private enum State { case idle, recording, finishing, done }
+    private enum State { case idle, recording, paused, finishing, done }
 
     /// The recorded tab's session; it cancels the recording when it ends.
     private weak var session: TabSession?
     private let outputURL: URL
     /// Screenshots asked per second. Video times stay on `VideoTimeline`'s 30 fps grid.
     private let fps: Int
-    private var timeline = VideoTimeline()
+    private var timeline: VideoTimeline
+    private var clock = ActiveClock()
     private var state = State.idle
+    var isPaused: Bool { state == .paused }
     private var loop: Task<Void, Never>?
     /// The 0700 directory that holds the file while it is written; removed on commit, cancel and deinit.
     private var workDirectory: URL?
@@ -54,9 +56,10 @@ final class VideoRecorder {
     private var lastFrameHadRings = false
     private var failure: Error?
 
-    init(session: TabSession, outputURL: URL, fps: Int = 30) {
+    init(session: TabSession, outputURL: URL, showCursor: Bool, showClicks: Bool, fps: Int = 30) {
         self.session = session
         self.outputURL = outputURL.standardizedFileURL
+        self.timeline = VideoTimeline(showCursor: showCursor, showClicks: showClicks)
         self.fps = max(1, min(fps, Int(VideoTimeline.framesPerSecond)))
     }
 
@@ -87,6 +90,10 @@ final class VideoRecorder {
             temporaryFile: directory.appendingPathComponent("recording.mp4"),
             workDirectory: directory
         )
+        startCapture()
+    }
+
+    private func startCapture() {
         state = .recording
         let interval = 1.0 / Double(fps)
         loop = Task { @MainActor [weak self] in
@@ -102,18 +109,42 @@ final class VideoRecorder {
     /// A pointer move or click from the agent's input, in CSS pixels from the viewport's top left.
     func recordCursor(x: Double, y: Double, kind: VideoCursorEvent.Kind) {
         guard state == .recording else { return }
-        timeline.add(VideoCursorEvent(time: ProcessInfo.processInfo.systemUptime, x: x, y: y, kind: kind))
-        pointerMoved = true
+        let event = VideoCursorEvent(time: clock.elapsed(), x: x, y: y, kind: kind)
+        if timeline.add(event) { pointerMoved = true }
+    }
+
+    /// Drain any pending screenshot and encode before the agent can start off-camera work.
+    private func endCapture() async {
+        loop?.cancel()
+        await loop?.value
+        loop = nil
+        // Even a short segment gets a frame. A later stop while paused must never capture the page.
+        if lastJPEG == nil, failure == nil { await capture() }
+    }
+
+    func pause() async throws {
+        guard state == .recording else { throw Failure("the recording is already paused") }
+        await endCapture()
+        guard state == .recording else { throw Failure("the recording ended") }
+        clock.pause()
+        state = .paused
+        if let failure { throw failure }
+    }
+
+    func resume() throws {
+        guard isPaused else { throw Failure("the recording is not paused") }
+        if let failure { throw failure }
+        // Redraw even a still page without the previous segment's cursor or fading rings.
+        timeline.clearPointerEvents()
+        lastJPEG = nil
+        clock.resume()
+        startCapture()
     }
 
     /// Stops capture, finishes the MP4, makes it 0600 and moves it to the target.
     func stop() async throws -> VideoRecordingResult {
-        guard state == .recording else { throw Failure("the recorder is not recording") }
-        loop?.cancel()
-        await loop?.value
-        loop = nil
-        // Stopped right after starting: take one frame now rather than throw the recording away.
-        if recordedFrameCount == 0, failure == nil { await capture() }
+        guard state == .recording || isPaused else { throw Failure("the recorder is not recording") }
+        if !isPaused { await endCapture() }
         state = .finishing
         let activeEncoder = encoder
         defer { discard() }
@@ -150,7 +181,7 @@ final class VideoRecorder {
         let jpeg = try? await session.cdp.captureScreenshot(format: "jpeg", quality: 85, timeout: .seconds(5))
         // stop() or cancel() may have run during the call.
         guard state == .recording, failure == nil, let jpeg else { return }
-        let wall = ProcessInfo.processInfo.systemUptime
+        let wall = clock.elapsed()
         // A still picture with a still pointer and no active or just-finished click ring is idle time:
         // no frame, so the timeline can cut the gap without freezing a half-faded click ring in lastBuffer.
         let ringsInFlight = !timeline.rings(at: timeline.videoTime(forWall: wall)).isEmpty
@@ -173,6 +204,8 @@ final class VideoRecorder {
         let slot = Int((video * VideoTimeline.framesPerSecond).rounded())
         let cursor = timeline.cursor(at: video)
         let rings = timeline.rings(at: video)
+        // Events that arrive during encoding must still trigger the next frame.
+        pointerMoved = false
         do {
             let appended = try await encoder.appendFrame(
                 jpeg: jpeg,
@@ -188,7 +221,6 @@ final class VideoRecorder {
         }
         recordedFrameCount += 1
         lastJPEG = jpeg
-        pointerMoved = false
         lastFrameHadRings = !rings.isEmpty
     }
 
