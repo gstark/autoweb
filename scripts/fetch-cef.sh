@@ -7,16 +7,18 @@ cd "$(dirname "$0")/.."
 root=$PWD
 
 cef_version='158.0.7+g8900448+chromium-158.0.8127.108'
+cef_variant='codecs'
 cef_file="cef_binary_${cef_version}_macosarm64_minimal.tar.bz2"
-# Spotify's CEF CDN build index publishes SHA-1 checksums only. Set cef_sha256 if a pinned SHA-256 is also tracked.
-cef_sha1='065a3f6ef3b792f634a000043e66904435a40b9f'
-cef_sha256=''
-cef_url="https://cef-builds.spotifycdn.com/$(printf %s "$cef_file" | /usr/bin/sed 's/+/%2B/g')"
+# Prebuilt CEF with proprietary codecs (H.264, AAC, HEVC) from https://github.com/anomalyco/cef-builds.
+cef_sha256='cdf694e055f7158de553ce39f71d65f69cba7f315092114ae72fa6dba66a72da'
+cef_tag=$(printf %s "$cef_version" | /usr/bin/sed 's/+/%2B/g')
+cef_url="https://github.com/anomalyco/cef-builds/releases/download/${cef_tag}/${cef_file}"
 
 cache=${AUTOWEB_CEF_DIR:-$HOME/Library/Caches/autoweb/cef}
-cefdir=$cache/$cef_version
+cef_key="${cef_version}-${cef_variant}"
+cefdir=$cache/$cef_key
 wrapper=$cefdir/build/libcef_dll_wrapper/libcef_dll_wrapper.a
-lockdir="$cache/.fetch-${cef_version}.lock"
+lockdir="$cache/.fetch-${cef_key}.lock"
 
 find_tool() {
     tool=$1
@@ -91,26 +93,18 @@ ninja_bin=$(find_tool ninja) || {
 }
 
 if [ ! -d "$cefdir" ]; then
-    tarball=$cache/$cef_file
+    tarball=$cache/${cef_variant}-${cef_file}
     if [ ! -f "$tarball" ]; then
         # A partial download keeps the .part name, so it never passes for a complete tarball.
         echo "fetch-cef: downloading $cef_url" >&2
         /usr/bin/curl --fail --location --progress-bar --output "$tarball.part" "$cef_url"
         /bin/mv -f "$tarball.part" "$tarball"
     fi
-    actual=$(/usr/bin/shasum -a 1 "$tarball" | /usr/bin/cut -d' ' -f1)
-    if [ "$actual" != "$cef_sha1" ]; then
+    actual=$(/usr/bin/shasum -a 256 "$tarball" | /usr/bin/cut -d' ' -f1)
+    if [ "$actual" != "$cef_sha256" ]; then
         /bin/rm -f "$tarball"
-        echo "fetch-cef: SHA-1 mismatch for $cef_file: expected $cef_sha1, got $actual; deleted the download" >&2
+        echo "fetch-cef: SHA-256 mismatch for $cef_file: expected $cef_sha256, got $actual; deleted the download" >&2
         exit 1
-    fi
-    if [ -n "$cef_sha256" ]; then
-        actual256=$(/usr/bin/shasum -a 256 "$tarball" | /usr/bin/cut -d' ' -f1)
-        if [ "$actual256" != "$cef_sha256" ]; then
-            /bin/rm -f "$tarball"
-            echo "fetch-cef: SHA-256 mismatch for $cef_file: expected $cef_sha256, got $actual256; deleted the download" >&2
-            exit 1
-        fi
     fi
     # Unpack beside the final dir and rename it in one step, so an interrupted run never leaves a dir that looks
     # complete.
